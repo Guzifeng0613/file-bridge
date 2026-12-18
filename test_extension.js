@@ -559,8 +559,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   await calls.webviewMsgCb({ type: 'op', op: 'test', id: 'deepseek' });
   const conn49 = calls.webviewPosts.filter(p => p.type === 'conn' && p.id === 'deepseek').pop();
   ok('S49 假密钥连通判失败', !!conn49 && conn49.ok === false);
-  const barA2 = calls.statusItems.find(s => s.command === 'termuxFileBridge.openAiPanel');
-  ok('S50 AI 按钮纯图标相邻', !!barA2 && barA2.text === '$(zap)' && Math.abs(barA2.prio - 98) === 1);
+  ok('S50 v0.10.3 移除状态栏 AI ⚡ 图标（无 $(zap) / openAiPanel 状态栏项），AI 命令仍注册', !calls.statusItems.some(s => s.command === 'termuxFileBridge.openAiPanel' || String(s.text || '').includes('$(zap)')) && typeof registered.get('termuxFileBridge.openAiPanel') === 'function' && typeof registered.get('termuxFileBridge.openAiClaude') === 'function');
 
   // S51-S58 预设参数（上下文k/思考/输出/超时）与全自定义
   as = calls.webviewPosts.filter(p => p.type === 'aiState').pop();
@@ -1046,7 +1045,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   const pkg89 = JSON.parse(read(path.join(__dirname, 'package.json')));
   const cmds89 = pkg89.contributes.commands.map(c => c.command);
   const props89 = pkg89.contributes.configuration.properties;
-  ok('S89 package.json 0.10.2 命令/配置齐全', pkg89.version === '0.10.2' && cmds89.includes('termuxFileBridge.openWorkspaceManager') && cmds89.includes('termuxFileBridge.setWorkspaceRoot') && cmds89.length === 19 && cmds89.includes('termuxFileBridge.setMirrorRoot') && props89['termuxFileBridge.workspaceRoot'].default === '~/projects' && props89['termuxFileBridge.autoOpenWorkspace'].default === true && pkg89.contributes.menus.commandPalette.some(x => x.command === 'termuxFileBridge.openWorkspaceManager' && x.when === 'false') && pkg89.contributes.commands.find(c => c.command === 'termuxFileBridge.openFolderPicker').title.includes('打开工作区管理'));
+  ok('S89 package.json 0.10.3 命令/配置齐全', pkg89.version === '0.10.3' && cmds89.includes('termuxFileBridge.openWorkspaceManager') && cmds89.includes('termuxFileBridge.setWorkspaceRoot') && cmds89.length === 19 && cmds89.includes('termuxFileBridge.setMirrorRoot') && props89['termuxFileBridge.workspaceRoot'].default === '~/projects' && props89['termuxFileBridge.autoOpenWorkspace'].default === true && pkg89.contributes.menus.commandPalette.some(x => x.command === 'termuxFileBridge.openWorkspaceManager' && x.when === 'false') && pkg89.contributes.commands.find(c => c.command === 'termuxFileBridge.openFolderPicker').title.includes('打开工作区管理'));
   const fldHtml89 = panelOf('termuxFileBridgeFolder').webview.html;
   ok('S89 面板标题与操作按钮', fldHtml89.includes('工作区管理') && fldHtml89.includes('bNewProject') && fldHtml89.includes('bNewFolder') && fldHtml89.includes('bSetRoot') && fldHtml89.includes('bBrowse') && fldHtml89.includes('bBackWs') && !fldHtml89.includes('选择文件夹'));
 
@@ -1226,7 +1225,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   const pkg95 = JSON.parse(read(path.join(__dirname, 'package.json')));
   const rd95 = read(path.join(__dirname, 'README.md'));
   const bv95 = read(path.join(__dirname, 'build_vsix.py'));
-  ok('S95 版本 0.10.2 与 README/build_vsix.py 同步', pkg95.version === '0.10.2' && rd95.includes('v0.10.2') && rd95.includes('termux-file-bridge-0.10.2.vsix') && bv95.includes('termux-file-bridge-0.10.2.vsix') && bv95.includes('Version="0.10.2"') && pkg95.description.includes('v0.10.2') && rd95.includes('Git 面板') && rd95.includes('镜像目录'));
+  ok('S95 版本 0.10.3 与 README/build_vsix.py 同步', pkg95.version === '0.10.3' && rd95.includes('v0.10.3') && rd95.includes('termux-file-bridge-0.10.3.vsix') && bv95.includes('termux-file-bridge-0.10.3.vsix') && bv95.includes('Version="0.10.3"') && pkg95.description.includes('v0.10.3') && rd95.includes('Git 面板') && rd95.includes('镜像目录'));
   ok('S95 README 写明面板不再用原生框、键盘确定可提交', rd95.includes('enterkeyhint="done"') && rd95.includes('手机软键盘「确定」') && rd95.includes('弹层不关、已输入内容保留'));
 
   // ================================================================
@@ -1376,15 +1375,15 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   // S100 原生输入框清零 + 版本号可见
   ok('S100 extension.js 全文 showInputBox 0 处（注释也清零）', (extSrc03.match(/showInputBox/g) || []).length === 0 && !extSrc03.includes('askWorkspaceRoot'));
   ok('S100 修改工作区目录命令走 openFolderModalInPanel(root) 面板弹层', extSrc03.includes("async function setWorkspaceRootCommand() {\n  return openFolderModalInPanel('root');") && extSrc03.includes("msgType = kind === 'root' ? 'openRoot'"));
-  ok('S100 EXT_VERSION / package.json 版本 0.10.2', T03.EXT_VERSION === '0.10.2' && pkg03.version === '0.10.2');
+  ok('S100 EXT_VERSION / package.json 版本 0.10.3', T03.EXT_VERSION === '0.10.3' && pkg03.version === '0.10.3');
   const lastPanel03 = id => calls.panels.filter(p => p.id === id).pop();
   const htmlMgr03 = lastPanel03('termuxFileBridgeManager').webview.html;
   const htmlFld03 = lastPanel03('termuxFileBridgeFolder').webview.html;
   const htmlGit03 = lastPanel03('termuxFileBridgeGit').webview.html;
   const htmlAi03 = lastPanel03('termuxFileBridgeAi').webview.html;
-  ok('S100 四个面板页头均显示当前版本 v0.10.2', htmlMgr03.includes('📱 手机文件管理 · v0.10.2') && htmlFld03.includes('📂 工作区管理 · v0.10.2') && htmlGit03.includes('🌿 Git 仓库 · v0.10.2') && htmlAi03.includes('⚡ AI 模型切换 · v0.10.2'));
-  ok('S100 四个面板标签标题含 v0.10.2', ['termuxFileBridgeManager','termuxFileBridgeFolder','termuxFileBridgeGit','termuxFileBridgeAi'].every(id => lastPanel03(id).title.includes('v0.10.2')) && extSrc03.includes("文件桥·Git 仓库可视化 · v' + EXT_VERSION") && extSrc03.includes("文件桥·手机文件管理 · v' + EXT_VERSION") && extSrc03.includes("文件桥·工作区管理 · v' + EXT_VERSION") && extSrc03.includes("文件桥·AI 模型切换 · v' + EXT_VERSION"));
-  ok('S100 Git 面板 render 保留版本号（EXT_VER 追加）', htmlGit03.includes("const EXT_VER = '0.10.2'") && htmlGit03.includes("' · v' + EXT_VER") && htmlGit03.includes("'🌿 ' + (s.repoName || '（未打开工作区）') + ' · v' + EXT_VER"));
+  ok('S100 四个面板页头均显示当前版本 v0.10.3', htmlMgr03.includes('📱 手机文件管理 · v0.10.3') && htmlFld03.includes('📂 工作区管理 · v0.10.3') && htmlGit03.includes('🌿 Git 仓库 · v0.10.3') && htmlAi03.includes('⚡ AI 模型切换 · v0.10.3'));
+  ok('S100 四个面板标签标题含 v0.10.3', ['termuxFileBridgeManager','termuxFileBridgeFolder','termuxFileBridgeGit','termuxFileBridgeAi'].every(id => lastPanel03(id).title.includes('v0.10.3')) && extSrc03.includes("文件桥·Git 仓库可视化 · v' + EXT_VERSION") && extSrc03.includes("文件桥·手机文件管理 · v' + EXT_VERSION") && extSrc03.includes("文件桥·工作区管理 · v' + EXT_VERSION") && extSrc03.includes("文件桥·AI 模型切换 · v' + EXT_VERSION"));
+  ok('S100 Git 面板 render 保留版本号（EXT_VER 追加）', htmlGit03.includes("const EXT_VER = '0.10.3'") && htmlGit03.includes("' · v' + EXT_VER") && htmlGit03.includes("'🌿 ' + (s.repoName || '（未打开工作区）') + ' · v' + EXT_VER"));
 
   // S101 统一弹层交互：Esc 取消 + 确认弹层（删除/覆盖/删除远程/克隆完成）
   ok('S101 四个面板自绘弹层均支持 Esc 取消', [htmlMgr03, htmlFld03, htmlGit03, htmlAi03].every(h => h.includes("e.key === 'Escape'") && h.includes("$('ov').classList.contains('show')") && h.includes('ovClose()')));
@@ -1457,18 +1456,18 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
 
   // S103 Git 面板 HTML 与 gitState 扩展 / 远程块 / 协议切换 / 删除远程 / 身份图形化设置
   ok('S103 Git 面板含远程块与协议徽章标记', ['id="gconn"','id="gRemoteRow"','id="gNoRemote"','id="gRemoteBtns"','id="gHostRow"','badge','SSH','HTTPS','本地路径','id="bGrEdit"','id="bGrClone"','id="bGrCopy"','id="bGrDel"','复制 URL','删除远程'].every(x => htmlGit03.includes(x)));
-  ok('S103 Git 面板含 SSH 与 GitHub 图形化管理块', ['<h3>SSH 与 GitHub</h3>','id="gSshBox"','id="gSshKey"','id="gSshPub"','id="bSshGen"','id="bSshCopy"','id="bSshTest"','id="bSsh443"','id="gSshConn"','id="gIdentRow"','id="bIdSet"','生成 SSH 密钥','复制公钥','测试 GitHub SSH','GitHub 走 443 端口','设置 Git 身份','已认证为','正在测试 ssh -T git@github.com','GitHub → Settings → SSH and GPG keys'].every(x => htmlGit03.includes(x)));
-  ok('S103 Git 面板含 GitHub HTTPS 提示与协议选择/一键换 SSH 逻辑', ['GitHub HTTPS 需用户名+个人令牌 PAT','换成 SSH 地址','bGToSsh','id="ovTip"','ghExtract','ghAutoConvert','type: \'proto\'','SSH（推荐）','HTTPS（需令牌 PAT）','owner/repo 简写','默认走 SSH','默认 HTTPS','openRemoteOv','openCloneOv','updateGhTip'].every(x => htmlGit03.includes(x)));
-  ok('S103 Git 面板消息：sshText/SSH 身份/cloneDone/ssh 操作', ['m.sshText','SSH 身份：','cloneDone','openFolder','sshGenerate','sshCopyPub','sshTest','sshToggle443','gitIdentitySet','sshInfo'].every(x => htmlGit03.includes(x)) || ['m.sshText','SSH 身份：','cloneDone','openFolder','sshGenerate','sshCopyPub','sshTest','sshToggle443','gitIdentitySet'].every(x => htmlGit03.includes(x)));
+  ok('S103 Git 面板含 SSH 与 GitHub / Gitee 图形化管理块（3 个主按钮）', ['<h3>SSH 与 GitHub / Gitee</h3>','id="gSshBox"','id="gSshKey"','id="gSshPub"','id="bSshGen"','id="bSshTest"','id="bIdSet"','id="gSshConn"','id="gIdentRow"','id="gIdentLocal"','id="bSsh443Undo"','生成密钥并复制','复制公钥','测试连通','设置账户','已认证为','正在测试 GitHub 与 Gitee','GitHub / Gitee 的 SSH 公钥设置页'].every(x => htmlGit03.includes(x)) && (htmlGit03.match(/class="sshMain"/g) || []).length === 3 && !htmlGit03.includes('id="bSshCopy"') && !htmlGit03.includes('id="bSsh443"') && !htmlGit03.includes('测试 GitHub SSH') && !htmlGit03.includes('设置 Git 身份') && !htmlGit03.includes('GitHub 走 443 端口'));
+  ok('S103 Git 面板含 GitHub/Gitee HTTPS 提示、平台单选、协议选择/一键换 SSH 逻辑', ['GitHub HTTPS 需用户名+个人令牌 PAT','Gitee HTTPS 需用户名+密码/私人令牌','换成 SSH 地址','bGToSsh','id="ovTip"','repoExtract','repoBuild','repoAutoConvert','key: \'platform\'','type: \'radio\'','GitHub (github.com)','Gitee (gitee.com)','type: \'proto\'','SSH（推荐）','HTTPS（需令牌 PAT）','owner/repo 简写','默认走 SSH','默认 HTTPS','openRemoteOv','openCloneOv','updateGhTip'].every(x => htmlGit03.includes(x)));
+  ok('S103 Git 面板消息：sshText/SSH 身份/cloneDone/sshGenCopy/双平台 sshTest/gitIdentitySet', ['m.sshText','SSH 身份','cloneDone','openFolder','sshGenCopy','sshTest','sshToggle443','gitIdentitySet','m.type === \'sshTest\'','m.okAny'].every(x => htmlGit03.includes(x)));
   const gitOpBody03 = extSrc03.slice(extSrc03.indexOf('async function gitOp('), extSrc03.indexOf('function gitHtml('));
   const gitTestBody03 = extSrc03.slice(extSrc03.indexOf('async function gitTest('), extSrc03.indexOf('async function gitOp('));
-  ok('S103 gitOp 归一化远程/克隆并按 GitHub HTTPS 提醒；含 remoteRemove', gitOpBody03.includes('normalizeGitUrl') && gitOpBody03.includes('m.proto') && gitOpBody03.includes("case 'remoteRemove'") && gitOpBody03.includes('isGithubHttpsUrl(url)') && gitOpBody03.includes("postGit({ type: 'cloneDone'"));
-  ok('S103 gitTest 仅 GitHub SSH 附带 sshProbeGithub 并回 sshText', gitTestBody03.includes('isGithubSshUrl(s.remote.url)') && gitTestBody03.includes('sshProbeGithub()') && gitTestBody03.includes('Promise.all') && gitTestBody03.includes('sshText') && gitTestBody03.includes('SSH 身份：'));
+  ok('S103 gitOp 归一化远程/克隆（平台+协议）并按 GitHub/Gitee HTTPS 提醒；含 remoteRemove', gitOpBody03.includes('normalizeGitUrl') && gitOpBody03.includes('m.proto') && gitOpBody03.includes("m.platform || 'github'") && gitOpBody03.includes("case 'remoteRemove'") && gitOpBody03.includes('httpsToSshFor(url)') && gitOpBody03.includes("plName === 'Gitee'") && gitOpBody03.includes("postGit({ type: 'cloneDone'"));
+  ok('S103 gitTest 遇 GitHub/Gitee SSH 远程均探测对应平台并回 sshText', gitTestBody03.includes('isGithubSshUrl(s.remote.url)') && gitTestBody03.includes('isGiteeSshUrl(s.remote.url)') && gitTestBody03.includes('sshProbePlatform(sshPlat)') && gitTestBody03.includes('Promise.all') && gitTestBody03.includes('sshText') && gitTestBody03.includes('SSH 身份（'));
   // gitState 行为：本地协议 → SSH 协议（简写）→ HTTPS 协议提醒 → 删除远程 → 恢复 + 身份图形化设置
   setWs(proj);
   await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: path.join(HOME, 'remote2.git') });
   let gs103 = lastPost('gitState');
-  ok('S103 gitState 返回协议/身份/SSH 密钥/版本（本地路径）', gs103.remote && gs103.remoteProto === 'local' && gs103.remoteProtoLabel === '本地路径' && gs103.remoteIsGithub === false && gs103.version === '0.10.2' && gs103.sshKeys && typeof gs103.sshKeys.hasKey === 'boolean' && gs103.sshKeys.pub && gs103.identity);
+  ok('S103 gitState 返回协议/双作用域身份/SSH 密钥/平台/版本（本地路径）', gs103.remote && gs103.remoteProto === 'local' && gs103.remoteProtoLabel === '本地路径' && gs103.remoteIsGithub === false && gs103.remoteIsGitee === false && gs103.remotePlatform === '' && gs103.version === '0.10.3' && gs103.sshKeys && typeof gs103.sshKeys.hasKey === 'boolean' && gs103.sshKeys.pub && gs103.identity && gs103.identityGlobal && gs103.identityLocal && typeof gs103.sshSuggested === 'string');
   await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: 'Guzifeng0613/EditHere', proto: 'ssh' });
   gs103 = lastPost('gitState');
   ok('S103 改远程：owner/repo 简写 + SSH 协议 → git@github.com 地址', gs103.remote && gs103.remote.url === 'git@github.com:Guzifeng0613/EditHere.git' && gs103.remoteProto === 'ssh' && gs103.remoteProtoLabel === 'SSH' && gs103.remoteIsGithub === true && gs103.githubSshSuggested === '');
@@ -1485,7 +1484,11 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   let e103 = errPosts().length; let n103 = calls.webviewPosts.length;
   await sendTo('termuxFileBridgeGit', { type: 'gitIdentitySet', name: 'Tester', email: 'tester@example.com' });
   gs103 = lastPost('gitState');
-  ok('S103 图形化设置 Git 身份（name+email）写入并回 ovClose/toast', gs103.identity && gs103.identity.ok && gs103.identity.name === 'Tester' && gs103.identity.email === 'tester@example.com' && calls.webviewPosts.slice(n103).some(p => p.type === 'ovClose') && errPosts().length === e103);
+  ok('S103 设置账户（全局 scope）：写 git config --global，identityGlobal 更新、回 ovClose/toast，本项目 identityLocal 来自仓库 local 配置', gs103.identityGlobal && gs103.identityGlobal.ok && gs103.identityGlobal.name === 'Tester' && gs103.identityGlobal.email === 'tester@example.com' && gs103.identityLocal && gs103.identityLocal.name === 'Tester' && gs103.identityLocal.email === 't@t.local' && gs103.identity && gs103.identity.email === 't@t.local' && calls.webviewPosts.slice(n103).some(p => p.type === 'ovClose') && errPosts().length === e103);
+  n103 = calls.webviewPosts.length; e103 = errPosts().length;
+  await sendTo('termuxFileBridgeGit', { type: 'gitIdentitySet', name: 'LocalDev', email: 'local@example.com', scope: 'local' });
+  gs103 = lastPost('gitState');
+  ok('S103 设置账户（本项目 scope）：写 git config --local，identityLocal 与生效身份更新、全局不变、toast 含「本项目」并回 ovClose', gs103.identityLocal && gs103.identityLocal.ok && gs103.identityLocal.name === 'LocalDev' && gs103.identityLocal.email === 'local@example.com' && gs103.identityGlobal && gs103.identityGlobal.name === 'Tester' && gs103.identityGlobal.email === 'tester@example.com' && gs103.identity && gs103.identity.name === 'LocalDev' && gs103.identity.email === 'local@example.com' && calls.webviewPosts.slice(n103).some(p => p.type === 'ovClose') && calls.webviewPosts.slice(n103).some(p => p.type === 'toast' && String(p.msg).includes('本项目')) && errPosts().length === e103);
   e103 = errPosts().length; n103 = calls.webviewPosts.length;
   await sendTo('termuxFileBridgeGit', { type: 'gitIdentitySet', name: 'Tester', email: 'bad-email' });
   ok('S103 身份邮箱非法被拒且不关弹层', errPosts().length === e103 + 1 && String(lastPost('error').msg).includes('user.email') && !calls.webviewPosts.slice(n103).some(p => p.type === 'ovClose'));
@@ -1497,8 +1500,8 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   for (let i = 0; i < 60; i++) { await sleep(100); conn105 = calls.webviewPosts.slice(n103).filter(p => p.type === 'conn').pop(); if (conn105) break; }
   ok('S105 测连通本地 bare 仓库成功并显示耗时、无 sshText（非 GitHub SSH 不跑 ssh）', !!conn105 && conn105.ok === true && typeof conn105.ms === 'number' && conn105.msg === '远程可达' && !conn105.sshText && extSrc03.includes("if (!r.err) { postGit({ type: 'conn', ok: true, ms, msg: '远程可达', ssh: sshInfo, sshText }); return; }"));
   ok('S105 Git 面板探测 SSH 身份提示（超时建议 443 / ssh 密钥生成建议）', T03.gitTestHint('git@github.com:u/r.git', { err: { killed: true, message: 'x' }, errText: '' }).includes('ssh.github.com:443') && T03.gitTestHint('git@github.com:u/r.git', { err: { message: 'x' }, errText: 'Permission denied (publickey)' }).includes('ssh-keygen'));
-  ok('S105 版本/文档/打包脚本同步 v0.10.2', pkg03.version === '0.10.2' && rd03.includes('v0.10.2') && rd03.includes('termux-file-bridge-0.10.2.vsix') && bv03.includes('termux-file-bridge-0.10.2.vsix') && bv03.includes('Version="0.10.2"'));
-  ok('S105 README 写明 SSH/GitHub 图形化管理、443 开关、身份设置与已知局限', ['SSH 与 GitHub','生成 SSH 密钥','复制公钥','GitHub 走 443 端口','设置 Git 身份','owner/repo','默认走 SSH','已知局限（v0.10.2）','覆盖'].every(x => rd03.includes(x)) && rd03.includes('GitHub HTTPS 需用户名+个人令牌 PAT'));
+  ok('S105 版本/文档/打包脚本同步 v0.10.3', pkg03.version === '0.10.3' && rd03.includes('v0.10.3') && rd03.includes('termux-file-bridge-0.10.3.vsix') && bv03.includes('termux-file-bridge-0.10.3.vsix') && bv03.includes('Version="0.10.3"'));
+  ok('S105 README 写明 SSH 与 GitHub / Gitee 三按钮、生成并复制、双平台测试连通、设置账户与已知局限', ['SSH 与 GitHub / Gitee','生成密钥并复制','复制公钥','测试连通','设置账户','GitHub 与 Gitee','经 443 端口','owner/repo','默认走 SSH','已知局限（v0.10.3）','覆盖'].every(x => rd03.includes(x)) && rd03.includes('GitHub HTTPS 需用户名+个人令牌 PAT'));
   ok('S105 showQuickPick 仅纯点选列表（无输入框；全文件 0 处 showInputBox）', (extSrc03.match(/showQuickPick/g) || []).length >= 6 && !extSrc03.includes('showInputBox'));
 
 
@@ -1514,7 +1517,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   // S106 默认设置 + 基线读写 + 首次内容握手（不把单边文件当删除）
   delete configStore['twoWay']; delete configStore['pollMs']; delete configStore['conflictPolicy']; delete configStore['mirrorRoot']; delete configStore['appendProjectName'];
   ok('S106 twoWay 默认 true + pollMs 默认 2500 + conflictPolicy 默认 newer', TX.twoWayOn() === true && TX.pollMs() === 2500 && TX.conflictPolicy() === 'newer');
-  ok('S106 package.json 声明 twoWay 默认 true / pollMs / conflictPolicy / showSyncProgress 命令', pkg10.version === '0.10.2' && pkg10.contributes.configuration.properties['termuxFileBridge.twoWay'].default === true && pkg10.contributes.configuration.properties['termuxFileBridge.pollMs'].default === 2500 && pkg10.contributes.configuration.properties['termuxFileBridge.conflictPolicy'].enum.join(',') === 'newer,workspace,mirror' && pkg10.contributes.commands.some(c => c.command === 'termuxFileBridge.showSyncProgress' && c.title.includes('同步记录')) && pkg10.contributes.commands.find(c => c.command === 'termuxFileBridge.syncNow').title.includes('双向'));
+  ok('S106 package.json 声明 twoWay 默认 true / pollMs / conflictPolicy / showSyncProgress 命令', pkg10.version === '0.10.3' && pkg10.contributes.configuration.properties['termuxFileBridge.twoWay'].default === true && pkg10.contributes.configuration.properties['termuxFileBridge.pollMs'].default === 2500 && pkg10.contributes.configuration.properties['termuxFileBridge.conflictPolicy'].enum.join(',') === 'newer,workspace,mirror' && pkg10.contributes.commands.some(c => c.command === 'termuxFileBridge.showSyncProgress' && c.title.includes('同步记录')) && pkg10.contributes.commands.find(c => c.command === 'termuxFileBridge.syncNow').title.includes('双向'));
   fs.rmSync(tenth, { recursive: true, force: true }); fs.rmSync(tenthMir, { recursive: true, force: true });
   fs.rmSync(path.join(HOME, '.termux-file-bridge', 'sync-state'), { recursive: true, force: true });
   write(path.join(tenth, 'keep.txt'), 'same');
@@ -1533,7 +1536,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   ok('S106 首次握手：仅工作区文件复制到镜像、仅镜像文件回传到工作区、相同内容记基线（不当删除）', r106 && r106.firstHandshake === true && read(path.join(tenthMir, 'ws_only.txt')) === 'w1' && read(path.join(tenth, 'mir_only.txt')) === 'm1' && read(path.join(tenthMir, 'keep.txt')) === 'same' && read(path.join(tenth, 'keep.txt')) === 'same' && r106.deleted === 0 && r106.conflicts === 0 && r106.pulled === 1 && r106.updated === 1);
   const state106 = JSON.parse(read(stPath10));
   ok('S106 握手后写下基线：含每个文件的 size/mtimeMs/sha256', ['keep.txt', 'ws_only.txt', 'mir_only.txt'].every(k => state106.files[k] && typeof state106.files[k].size === 'number' && typeof state106.files[k].mtimeMs === 'number' && /^[0-9a-f]{64}$/.test(state106.files[k].sha256)) && state106.mirror === path.resolve(tenthMir));
-  ok('S106 同步进度面板自动打开：标题 v0.10.2 + 大进度条 + 完成汇总 + 历史', calls.panels.some(p => p.id === 'termuxFileBridgeSync' && p.title.includes('文件桥·同步进度') && p.title.includes('v0.10.2') && p.webview.html.includes('id="fill"') && p.webview.html.includes('阶段') === false && p.webview.html.includes('最近同步记录') && p.webview.html.includes('扫描') && p.webview.html.includes('已是最新')) && pr106.phase === 'done' && pr106.summary && pr106.summary.scanned === 3 && pr106.summary.updated === 1 && pr106.summary.pulled === 1 && TX.getHistory().length >= 1);
+  ok('S106 同步进度面板自动打开：标题 v0.10.3 + 大进度条 + 完成汇总 + 历史', calls.panels.some(p => p.id === 'termuxFileBridgeSync' && p.title.includes('文件桥·同步进度') && p.title.includes('v0.10.3') && p.webview.html.includes('id="fill"') && p.webview.html.includes('阶段') === false && p.webview.html.includes('最近同步记录') && p.webview.html.includes('扫描') && p.webview.html.includes('已是最新')) && pr106.phase === 'done' && pr106.summary && pr106.summary.scanned === 3 && pr106.summary.updated === 1 && pr106.summary.pulled === 1 && TX.getHistory().length >= 1);
   const sp10 = calls.panels.filter(p => p.id === 'termuxFileBridgeSync').pop();
   await sp10._msgCb({ type: 'ready' });
   const readyPost10 = calls.webviewPosts.filter(p => p.type === 'syncProgress').pop();
@@ -1667,7 +1670,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   ok('S110 状态栏 tooltip 显示双向同步上次时间与结果', !!bar110 && String(bar110.tooltip).includes('双向同步') && String(bar110.tooltip).includes('上次结果') && String(bar110.tooltip).includes('更新') && String(bar110.tooltip).includes('冲突'));
   const sp110 = calls.panels.filter(p => p.id === 'termuxFileBridgeSync').pop();
   await sp110._msgCb({ type: 'ready' });
-  ok('S110 启动自动打开同步进度面板并显示完成汇总（扫描/更新/回传/删除/冲突/耗时）', !!sp110 && sp110.title.includes('v0.10.2') && calls.webviewPosts.filter(p => p.type === 'syncProgress').some(p => p.state && p.state.phase === 'done' && p.state.summary && p.state.summary.scanned >= 3 && typeof p.state.summary.updated === 'number' && typeof p.state.summary.pulled === 'number'));
+  ok('S110 启动自动打开同步进度面板并显示完成汇总（扫描/更新/回传/删除/冲突/耗时）', !!sp110 && sp110.title.includes('v0.10.3') && calls.webviewPosts.filter(p => p.type === 'syncProgress').some(p => p.state && p.state.phase === 'done' && p.state.summary && p.state.summary.scanned >= 3 && typeof p.state.summary.updated === 'number' && typeof p.state.summary.pulled === 'number'));
   await cmd('termuxFileBridge.showSyncProgress');
   ok('S110 命令「查看同步记录/进度」可复用/打开同步进度面板（reveal）', calls.reveals >= 1);
   // 设置菜单开关 twoWay（纯点选列表，无输入框）
@@ -1731,7 +1734,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   while (w113 < 7000 && !(TX.getLastResult() && TX.getLastResult() !== prevLast113 && TX.getLastResult().trigger === 'startup' && TX.getSyncProgress().phase === 'done')) { await sleep(100); w113 += 100; }
   const r113start = TX.getLastResult();
   ok('S113 启动自动校验+双向同步一次保留（自动握手：ws→mirror、mirror→ws）', !!r113start && r113start.trigger === 'startup' && r113start.firstHandshake === true && read(path.join(manualMir, 'a.txt')) === 'base' && read(path.join(manualMir, 'mir-b.txt')) === 'mirror-base' && read(path.join(manual, 'mir-b.txt')) === 'mirror-base' && read(path.join(manual, 'pdel.txt')) === 'pdel');
-  ok('S113 启动校验进度条/面板照旧，面板页头 v0.10.2 且有明显「立即同步」按钮（#bSyncNow）', calls.progressCalls.some(o => o.location === 15 && String(o.title).includes('启动校验')) && TX.getSyncProgress().phase === 'done' && (() => { const sp = calls.panels.filter(p => p.id === 'termuxFileBridgeSync').pop(); return !!sp && sp.title.includes('v0.10.2') && sp.webview.html.includes('id="bSyncNow"') && sp.webview.html.includes('立即同步') && sp.webview.html.includes("type: 'syncNow'") && sp.webview.html.includes('同步中…'); })());
+  ok('S113 启动校验进度条/面板照旧，面板页头 v0.10.3 且有明显「立即同步」按钮（#bSyncNow）', calls.progressCalls.some(o => o.location === 15 && String(o.title).includes('启动校验')) && TX.getSyncProgress().phase === 'done' && (() => { const sp = calls.panels.filter(p => p.id === 'termuxFileBridgeSync').pop(); return !!sp && sp.title.includes('v0.10.3') && sp.webview.html.includes('id="bSyncNow"') && sp.webview.html.includes('立即同步') && sp.webview.html.includes("type: 'syncNow'") && sp.webview.html.includes('同步中…'); })());
   const bar113 = calls.statusItems.filter(s => s.command === 'termuxFileBridge.syncNow').pop();
   ok('S113 状态栏 tooltip 明示「保存自动更新：关（手动点此同步）」', !!bar113 && String(bar113.tooltip).includes('双向同步') && String(bar113.tooltip).includes('保存自动更新：关（手动点此同步）') && String(bar113.tooltip).includes('点击 = 立即双向同步一次'));
   // 镜像侧改动（改/增/删）在 autoSync=false 下静置不自动同步（即使 pollMs=500 也没有轮询定时器）
@@ -1800,13 +1803,13 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   ok('S114 关闭后镜像再改不自动回传（静置 >1.5s）', read(path.join(manual, 'auto-m.txt')) === 'auto-from-phone' && TX.getLastResult() === r114off && TX.isMirrorPolling() === false);
 
   // S112 文档/打包/状态版本与升级说明
-  ok('S112 版本 0.10.2：README/build_vsix.py/package.json 同步', pkg10.version === '0.10.2' && rd10.startsWith('# Termux 文件桥（termux-file-bridge）v0.10.2') && rd10.includes('termux-file-bridge-0.10.2.vsix') && bv10.includes('termux-file-bridge-0.10.2.vsix') && bv10.includes('Version="0.10.2"') && pkg10.description.includes('v0.10.2'));
-  ok('S112 README 写明双向同步契约、启动校验进度条/面板、twoWay=false 退回与已知局限', ['双向同步','twoWay','sync-state','conflicts','启动自动校验','withProgress','文件桥·同步进度','查看同步记录/进度','twoWay=false','已知局限（v0.10.2）','首次升级握手','pollMs','conflictPolicy'].every(k => rd10.includes(k)) && !rd10.includes('只出不进。**') );
+  ok('S112 版本 0.10.3：README/build_vsix.py/package.json 同步', pkg10.version === '0.10.3' && rd10.startsWith('# Termux 文件桥（termux-file-bridge）v0.10.3') && rd10.includes('termux-file-bridge-0.10.3.vsix') && bv10.includes('termux-file-bridge-0.10.3.vsix') && bv10.includes('Version="0.10.3"') && pkg10.description.includes('v0.10.3'));
+  ok('S112 README 写明双向同步契约、启动校验进度条/面板、twoWay=false 退回与已知局限', ['双向同步','twoWay','sync-state','conflicts','启动自动校验','withProgress','文件桥·同步进度','查看同步记录/进度','twoWay=false','已知局限（v0.10.3）','首次升级握手','pollMs','conflictPolicy'].every(k => rd10.includes(k)) && !rd10.includes('只出不进。**') );
   ok('S112 代码含进度面板/轮询/基线纯函数与 twoWay 判定（静态）', extSrc10.includes('function runTwoWaySync') && extSrc10.includes('syncPanelHtml') && extSrc10.includes('mirrorPollTick') && extSrc10.includes('startupAutoValidate') && extSrc10.includes('withProgress') && extSrc10.includes("trigger: 'startup'") && extSrc10.includes('saveBaseline') && extSrc10.includes('backupConflict') && extSrc10.includes("cfg().get('twoWay', true)") && !extSrc10.includes('showInputBox'));
   // S115 v0.10.1 文档/静态：默认手动同步说明、面板按钮、轮询只在 autoSync 开启时运行
   ok('S115 README 写明 v0.10.1 默认手动同步：仅启动一次、按钮/命令手动、tooltip 文案与 autoSync=false', ['零点零零一、v0.10.1','默认手动同步优先','仅启动时自动一次','立即同步','保存自动更新：关（手动点此同步）','#bSyncNow','`termuxFileBridge.autoSync` 默认改为 `false`','不启动轮询定时器','想恢复自动同步'].every(k => rd10.includes(k)));
   ok('S115 代码静态：autoSync 默认 false / 轮询门控 / 面板立即同步按钮与消息 / tooltip / 开关启停轮询', extSrc10.includes("cfg().get('autoSync', false)") && extSrc10.includes("if (!autoSync() || !twoWayOn()) { stopMirrorPolling(); return; }") && extSrc10.includes('id="bSyncNow"') && extSrc10.includes("m.type === 'syncNow'") && extSrc10.includes('保存自动更新：${autoSync() ?') && extSrc10.includes('if (autoSync()) startMirrorPolling(); else stopMirrorPolling();') && !extSrc10.includes('showInputBox'));
-  ok('S115 build_vsix.py 0.10.2 描述写明默认手动同步/结构化模型编辑器 + README 文档与断言计数同步', bv10.includes('v0.10.1 起默认手动同步') && bv10.includes('v0.10.2 AI 自定义供应商弹层结构化模型编辑器') && bv10.includes('Version="0.10.2"') && rd10.includes('当前 452 项断言') && ['零点零零二、v0.10.2','结构化模型编辑器','32k / 64k / 128k / 200k / 256k / 512k / 1000k / 2000k','关(off) / 低(low) / 中(medium) / 高(high)','1 分钟（60000 ms）','自定义…'].every(k => rd10.includes(k)));
+  ok('S115 build_vsix.py 0.10.3 描述写明默认手动同步/结构化模型编辑器 + README 文档与断言计数同步', bv10.includes('v0.10.1 起默认手动同步') && bv10.includes('v0.10.2 AI 自定义供应商弹层结构化模型编辑器') && bv10.includes('Version="0.10.3"') && rd10.includes('当前 475 项断言') && ['零点零零二、v0.10.2','结构化模型编辑器','32k / 64k / 128k / 200k / 256k / 512k / 1000k / 2000k','关(off) / 低(low) / 中(medium) / 高(high)','1 分钟（60000 ms）','自定义…'].every(k => rd10.includes(k)));
 
   // ============ v0.10.2：AI 自定义供应商弹层结构化模型编辑器（点选，不再手输 spec） ============
   // S116 弹层 HTML/前端纯函数：模型行模板、上下文 select/自定义、思考 radio、最大输出 select、超时 select、增删按钮
@@ -1910,6 +1913,231 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   await sendTo('termuxFileBridgeAi', { type: 'op', op: 'addCustom', app: 'claude', fields: { name: 'LegacyCo', base: 'https://legacy.example.com/anthropic', models: 'l1:128:low:16000, l2:64:off:8000', timeoutMs: '60000' } });
   const lc117 = lastPost('aiState').providers.find(p => p.name === 'LegacyCo');
   ok('S117 旧 spec 字符串兼容仍可用：逗号分隔 名称:上下文k:思考:最大输出 正常解析入数组', !!lc117 && lc117.models.length === 2 && lc117.models[0].name === 'l1' && lc117.models[0].contextK === 128 && lc117.models[0].thinking === 'low' && lc117.models[0].maxOutput === 16000 && lc117.timeoutMs === 60000);
+
+
+  // ============ v0.10.3：去状态栏 ⚡ + SSH 与 GitHub/Gitee 三主按钮 + 设置账户 + Gitee 远程/克隆 ============
+
+  // S118 状态栏仅 4 个文件桥图标、无 aiBar；AI 面板入口仍在设置菜单/命令
+  const fbCmds118 = new Set(['termuxFileBridge.syncNow', 'termuxFileBridge.openSettings', 'termuxFileBridge.openGitPanel', 'termuxFileBridge.openFolderPicker']);
+  ok('S118 状态栏仅 4 个文件桥图标（云同步/设置/Git/📂），无 $(zap)/openAiPanel 状态栏项，AI 命令与菜单入口仍在',
+    !calls.statusItems.some(s => s.command === 'termuxFileBridge.openAiPanel' || String(s.text || '').includes('$(zap)'))
+    && !!(calls.statusItems.find(s => s.command === 'termuxFileBridge.syncNow'))
+    && !!(calls.statusItems.find(s => s.command === 'termuxFileBridge.openSettings'))
+    && !!(calls.statusItems.find(s => s.command === 'termuxFileBridge.openGitPanel'))
+    && !!(calls.statusItems.find(s => s.command === 'termuxFileBridge.openFolderPicker'))
+    && [...fbCmds118].every(c => typeof registered.get(c) === 'function')
+    && ['termuxFileBridge.openAiPanel', 'termuxFileBridge.openAiClaude', 'termuxFileBridge.openAiCodex', 'termuxFileBridge.openAiGemini', 'termuxFileBridge.quickSwitchAi'].every(c => typeof registered.get(c) === 'function')
+    && extSrc03.includes("'打开 AI 模型切换面板（三应用）', 'termuxFileBridge.openAiPanel'")
+    && !extSrc03.includes("createStatusBarItem") === false
+    && !/aiBar\.show\(/.test(extSrc03));
+
+  // S119 SSH 双平台解析 / 文案 / 443 回退 / Gitee URL 与前端拼装 / 弹层结构
+  const giteeAuth1 = T03.parseSshAuth('Welcome to Gitee.com, gitee_user!\n');
+  const giteeAuth2 = T03.parseSshAuth('Hi gitee_user! You\'ve successfully authenticated, but Gitee.com does not provide shell access.');
+  ok('S119 Gitee SSH 输出解析：Hi xxx! 与 Welcome to Gitee.com, xxx! 都归一化为已认证用户',
+    giteeAuth1.ok === true && giteeAuth1.greeting === 'Hi gitee_user!' && giteeAuth2.ok === true && giteeAuth2.greeting === 'Hi gitee_user!'
+    && T03.sshAuthUser('Welcome to Gitee.com, gitee_user!') === 'gitee_user' && T03.sshAuthUser('Hi github_one!') === 'github_one'
+    && T03.sshAuthUser('\x1b[36;01mHi gitee_color!\x1b[0m') === 'gitee_color'
+    && T03.parseSshAuth('Hi \x1b[36;01mgitee_color(@uid)\x1b[0m!\n').greeting === 'Hi gitee_color(@uid)!'
+    && T03.formatSshProbeLine('gitee', { ok: true, greeting: 'Hi \x1b[36;01mgitee_color(@uid)\x1b[0m!' }) === 'Gitee：已认证为 gitee_color(@uid)'
+    && T03.parseSshAuth('git@gitee.com: Permission denied (publickey).').ok === false);
+  ok('S119 formatSshProbeLine：GitHub/Gitee 成功行、经 443 标注、失败中文原因',
+    T03.formatSshProbeLine('github', { ok: true, greeting: 'Hi Alice!', ms: 123 }) === 'GitHub：已认证为 Alice（123 ms）'
+    && T03.formatSshProbeLine('github', { ok: true, greeting: 'Hi Alice!', ms: 88, via443: true }) === 'GitHub：已认证为 Alice（88 ms）（经 443 端口）成功'
+    && T03.formatSshProbeLine('gitee', { ok: true, greeting: 'Hi bob!' }) === 'Gitee：已认证为 bob'
+    && T03.formatSshProbeLine('gitee', { ok: true, greeting: 'Welcome to Gitee.com, bob!' }) === 'Gitee：已认证为 bob'
+    && T03.formatSshProbeLine('github', { ok: false, msg: '连接超时', detail: 'timed out' }) === 'GitHub：连接失败：连接超时｜timed out'
+    && T03.formatSshProbeLine('gitee', { ok: false, msg: '认证失败（publickey）', detail: 'Permission denied (publickey)' }).includes('Gitee：连接失败：')
+    && extSrc03.includes("sshShouldFallback443(r)") && extSrc03.includes("ssh.github.com") && extSrc03.includes('via443: true') && extSrc03.includes('sshSet443(true)'));
+  ok('S119 sshShouldFallback443：超时/连接被拒/网络不可达 true；publickey/hostkey 认证类 false',
+    T03.sshShouldFallback443({ timeout: true }) === true
+    && T03.sshShouldFallback443({ errText: 'ssh: connect to host github.com port 22: Connection refused' }) === true
+    && T03.sshShouldFallback443({ errText: 'ssh: connect to host github.com port 22: Connection timed out' }) === true
+    && T03.sshShouldFallback443({ errText: 'ssh: connect to host github.com port 22: No route to host' }) === true
+    && T03.sshShouldFallback443({ errText: 'git@github.com: Permission denied (publickey).' }) === false
+    && T03.sshShouldFallback443({ errText: 'Host key verification failed.' }) === false
+    && T03.sshShouldFallback443({ errText: 'Authentication failed for user' }) === false);
+  ok('S119 Gitee URL 转换/平台识别/平台+协议拼装，GitHub 旧行为不回归',
+    T03.remotePlatformFromUrl('git@gitee.com:o/r.git') === 'gitee'
+    && T03.remotePlatformFromUrl('https://gitee.com/o/r') === 'gitee'
+    && T03.remotePlatformFromUrl('https://github.com/o/r') === 'github'
+    && T03.platformHost('gitee') === 'gitee.com' && T03.platformHost('github') === 'github.com'
+    && T03.giteeHttpsToSsh('https://gitee.com/o/r.git') === 'git@gitee.com:o/r.git'
+    && T03.giteeSshToHttps('git@gitee.com:o/r.git') === 'https://gitee.com/o/r.git'
+    && T03.isGiteeHttpsUrl('https://gitee.com/o/r.git') && T03.isGiteeSshUrl('git@gitee.com:o/r.git')
+    && !T03.isGiteeHttpsUrl('https://github.com/o/r.git') && !T03.isGiteeSshUrl('git@github.com:o/r.git')
+    && JSON.stringify(T03.extractGiteeRepo('https://gitee.com/o/r.git')) === JSON.stringify({ owner: 'o', repo: 'r' })
+    && JSON.stringify(T03.extractRepoFor('someone/proj', 'gitee')) === JSON.stringify({ owner: 'someone', repo: 'proj', platform: 'gitee' })
+    && T03.normalizeGitUrl('someone/proj', 'ssh', 'gitee') === 'git@gitee.com:someone/proj.git'
+    && T03.normalizeGitUrl('someone/proj', 'https', 'gitee') === 'https://gitee.com/someone/proj.git'
+    && T03.normalizeGitUrl('https://gitee.com/someone/proj.git', 'ssh', 'github') === 'git@gitee.com:someone/proj.git'
+    && T03.normalizeGitUrl('https://github.com/someone/proj.git', 'ssh', 'gitee') === 'git@github.com:someone/proj.git'
+    && T03.normalizeGitUrl('someone/proj', 'ssh', 'github') === 'git@github.com:someone/proj.git'
+    && T03.githubHttpsToSsh('https://github.com/o/r.git') === 'git@github.com:o/r.git');
+  const repoJs119 = htmlGit03.slice(htmlGit03.indexOf('function repoExtract(raw, platform){'), htmlGit03.indexOf('function updateGhTip(){'));
+  const RF119 = new Function(repoJs119 + '; return { repoExtract: repoExtract, repoBuild: repoBuild, repoAutoConvert: repoAutoConvert };')();
+  ok('S119 前端 repoExtract/repoBuild/repoAutoConvert：Gitee 简写按平台+协议拼、完整 URL 主机优先、非托管原样返回',
+    RF119.repoAutoConvert('guser/grepo', 'ssh', 'gitee') === 'git@gitee.com:guser/grepo.git'
+    && RF119.repoAutoConvert('guser/grepo', 'https', 'gitee') === 'https://gitee.com/guser/grepo.git'
+    && RF119.repoAutoConvert('guser/grepo', 'ssh', 'github') === 'git@github.com:guser/grepo.git'
+    && RF119.repoAutoConvert('https://gitee.com/guser/grepo.git', 'ssh', 'github') === 'git@gitee.com:guser/grepo.git'
+    && RF119.repoAutoConvert('https://github.com/a/b.git', 'https', 'gitee') === 'https://github.com/a/b.git'
+    && RF119.repoAutoConvert('https://gitlab.com/a/b.git', 'ssh', 'github') === 'https://gitlab.com/a/b.git'
+    && RF119.repoBuild({ owner: 'o', repo: 'r', platform: 'gitee' }, 'ssh', 'github') === 'git@gitee.com:o/r.git');
+  ok('S119 Git 面板设置账户弹层结构：作用范围 global/local 单选、预填生效值、非仓库禁用本项目与提示文案',
+    ['设置账户（Git 提交身份）', '作用范围', "key: 'scope', type: 'radio'", "v: 'global'", "v: 'local'", '全局', '本项目',
+     'git config --global，本机所有仓库', 'git config --local，仅当前仓库', '当前仓库不是 Git 仓库，不可用',
+     '提交到 GitHub / Gitee 都用这个作者身份', "scope: vals.scope || 'global'", 'disabled: !isRepo',
+     'const defScope = (isRepo && (l.name || l.email)) ? \'local\' : \'global\';',
+     'value: id.name || l.name || g.name || \'\'', 'value: id.email || l.email || g.email || \'\'',
+     "hasEd ? '复制公钥' : '生成密钥并复制'", 'gIdentLocal'].every(x => htmlGit03.includes(x))
+    && htmlGit03.includes('全局身份：') && htmlGit03.includes('本项目身份：') && htmlGit03.includes('当前工作区不是 Git 仓库（仅可用全局身份）')
+    && htmlGit03.includes('gitIdentitySet') && extSrc03.includes("m.type === 'gitIdentitySet'"));
+
+  // S120 生成密钥并复制：已有分支 / 无密钥分支 / 面板消息
+  const oldHome120 = process.env.HOME;
+  try {
+    const hHas = fs.mkdtempSync(path.join(ROOT, 'v103-has-'));
+    process.env.HOME = hHas;
+    fs.mkdirSync(path.join(hHas, '.ssh'), { recursive: true });
+    const priv120 = 'ED25519-PRIVATE-KEY-NOT-LEAK\n';
+    const pub120 = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIV103TESTKEY test@phone\n';
+    write(path.join(hHas, '.ssh', 'id_ed25519'), priv120);
+    write(path.join(hHas, '.ssh', 'id_ed25519.pub'), pub120);
+    calls.clipboard = null;
+    const rHas120 = await T03.sshGenerateAndCopy();
+    ok('S120 已有密钥：不覆盖私钥，直接复制公钥并提示「密钥已存在，已复制公钥」',
+      rHas120.ok === true && rHas120.generated === false && rHas120.copied === true && rHas120.msg === '密钥已存在，已复制公钥'
+      && calls.clipboard === pub120.trim() && read(path.join(hHas, '.ssh', 'id_ed25519')) === priv120
+      && !String(calls.clipboard).includes('PRIVATE'));
+
+    const hNo = fs.mkdtempSync(path.join(ROOT, 'v103-gen-'));
+    process.env.HOME = hNo;
+    calls.clipboard = null;
+    const rNo120 = await T03.sshGenerateAndCopy();
+    const pubNo120 = read(path.join(hNo, '.ssh', 'id_ed25519.pub')).trim();
+    ok('S120 无密钥：一键生成 ed25519 后立刻复制公钥并提示粘贴到 GitHub / Gitee',
+      rNo120.ok === true && rNo120.generated === true && rNo120.copied === true
+      && rNo120.msg === '已生成并复制公钥，请粘贴到 GitHub / Gitee 的 SSH 公钥设置页'
+      && calls.clipboard === pubNo120 && pubNo120.startsWith('ssh-ed25519 ') && fs.existsSync(path.join(hNo, '.ssh', 'id_ed25519')));
+    const rNoAgain120 = await T03.sshGenerateAndCopy();
+    ok('S120 生成后再次点击：走已有分支不覆盖，仍返回「密钥已存在，已复制公钥」',
+      rNoAgain120.ok === true && rNoAgain120.generated === false && rNoAgain120.msg === '密钥已存在，已复制公钥' && calls.clipboard === pubNo120);
+
+    process.env.HOME = hHas; calls.clipboard = null;
+    const n120 = calls.webviewPosts.length;
+    await sendTo('termuxFileBridgeGit', { type: 'sshGenCopy' });
+    const toast120 = calls.webviewPosts.slice(n120).filter(p => p.type === 'toast').pop();
+    ok('S120 面板消息 sshGenCopy：已有密钥时复制公钥并 toast「密钥已存在，已复制公钥」，随后刷新 gitState',
+      !!toast120 && toast120.msg === '密钥已存在，已复制公钥' && calls.clipboard === pub120.trim()
+      && calls.webviewPosts.slice(n120).some(p => p.type === 'gitState')
+      && extSrc03.includes("m.type === 'sshGenCopy'") && extSrc03.includes('sshGenerateAndCopy()'));
+  } finally { process.env.HOME = oldHome120; }
+
+  // S121 设置账户：读取/写入 global 与 local、校验、非仓库禁用；Gitee 远程改地址/提示
+  const oldHome121 = process.env.HOME;
+  try {
+    const hId = fs.mkdtempSync(path.join(ROOT, 'v103-id-'));
+    process.env.HOME = hId;
+    const repoId = path.join(hId, 'repo');
+    fs.mkdirSync(repoId, { recursive: true });
+    execSync(`git -C "${repoId}" init -q`);
+    const nonRepo = path.join(hId, 'plain'); fs.mkdirSync(nonRepo, { recursive: true });
+    const gW = await T03.gitSetIdentity('GlobalOne', 'g1@example.com', 'global');
+    const lNoRoot = await T03.gitSetIdentity('X', 'x@example.com', 'local', undefined);
+    const lNonRepo = await T03.gitSetIdentity('X', 'x@example.com', 'local', nonRepo);
+    const lBadName = await T03.gitSetIdentity('  ', 'x@example.com', 'global');
+    const lBadMail = await T03.gitSetIdentity('X', 'bad-mail', 'local', repoId);
+    const lW = await T03.gitSetIdentity('LocalOne', 'l1@example.com', 'local', repoId);
+    const rG = await T03.gitReadIdentity('global');
+    const rL = await T03.gitReadIdentity('local', repoId);
+    ok('S121 gitSetIdentity 双作用域：global 写 ~/.gitconfig；local 写当前仓库 .git/config 且不动 global；空名/坏邮箱/无仓库/非仓库均拒',
+      gW.ok === true && gW.msg.includes('全局 Git 身份已保存') && lW.ok === true && lW.msg.includes('本项目 Git 身份已保存')
+      && rG.name === 'GlobalOne' && rG.email === 'g1@example.com' && rL.name === 'LocalOne' && rL.email === 'l1@example.com'
+      && read(path.join(hId, '.gitconfig')).includes('GlobalOne') && read(path.join(hId, '.gitconfig')).includes('g1@example.com')
+      && read(path.join(repoId, '.git', 'config')).includes('LocalOne')
+      && !read(path.join(hId, '.gitconfig')).includes('LocalOne')
+      && !lNoRoot.ok && lNoRoot.msg.includes('请先打开一个 Git 仓库')
+      && !lNonRepo.ok && lNonRepo.msg.includes('当前工作区不是 Git 仓库')
+      && !lBadName.ok && lBadName.msg.includes('user.name 不能为空')
+      && !lBadMail.ok && lBadMail.msg.includes('user.email'));
+    const rG2 = await T03.gitReadIdentity('global');
+    ok('S121 gitReadIdentity 分别读取全局/本项目（未配置 local 时返回空）；local 优先的生效身份由 gitState 计算',
+      rG2.ok === true && rG2.name === 'GlobalOne' && rG2.email === 'g1@example.com'
+      && (await T03.gitReadIdentity('local', nonRepo)).ok === false
+      && (await T03.gitReadIdentity('local', nonRepo)).name === '');
+  } finally { process.env.HOME = oldHome121; }
+
+  // 面板行为：非仓库工作区 → 设置账户 local 被拒、不关弹层；刷新 gitState 显示 isRepo=false / identityLocal 空
+  const nonRepoWs = path.join(ROOT, 'projects', 'not-a-repo-103');
+  fs.mkdirSync(nonRepoWs, { recursive: true });
+  setWs(nonRepoWs);
+  let n121 = calls.webviewPosts.length; let e121 = errPosts().length;
+  await sendTo('termuxFileBridgeGit', { type: 'gitIdentitySet', name: 'Nope', email: 'nope@example.com', scope: 'local' });
+  ok('S121 面板非仓库工作区设置本项目账户：中文报错、不关弹层、不写入身份',
+    errPosts().length === e121 + 1 && String(lastPost('error').msg).includes('当前工作区不是 Git 仓库') && String(lastPost('error').msg).includes('git config --local')
+    && !calls.webviewPosts.slice(n121).some(p => p.type === 'ovClose') && !calls.webviewPosts.slice(n121).some(p => p.type === 'toast'));
+  await sendTo('termuxFileBridgeGit', { type: 'refresh' });
+  const gsNoRepo121 = lastPost('gitState');
+  ok('S121 非仓库工作区 gitState：isRepo=false、本项目身份为空、全局身份仍返回（面板据此禁用本项目并显示全局身份）',
+    gsNoRepo121.isRepo === false && gsNoRepo121.identityLocal && gsNoRepo121.identityLocal.ok === false && gsNoRepo121.identityLocal.name === ''
+    && gsNoRepo121.identityGlobal && gsNoRepo121.identityGlobal.ok === true && gsNoRepo121.identityGlobal.name === 'Tester'
+    && htmlGit03.includes("disabled: !isRepo") && htmlGit03.includes('本项目身份：当前工作区不是 Git 仓库（仅可用全局身份）'));
+
+  // 恢复仓库工作区，测试 Gitee 改远程（简写 SSH / HTTPS 提示与 githubSshSuggested）
+  setWs(proj);
+  await sendTo('termuxFileBridgeGit', { type: 'refresh' });
+  let gs121 = lastPost('gitState');
+  ok('S121 设置账户后 gitState 生效身份 local 优先、全局/本项目分别返回（S103 已改 global=Tester、local=LocalDev）',
+    gs121.identityGlobal && gs121.identityGlobal.name === 'Tester' && gs121.identityGlobal.email === 'tester@example.com'
+    && gs121.identityLocal && gs121.identityLocal.name === 'LocalDev' && gs121.identityLocal.email === 'local@example.com'
+    && gs121.identity && gs121.identity.name === 'LocalDev' && gs121.identity.email === 'local@example.com');
+  n121 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: 'giteeUser/GiteeProj', proto: 'ssh', platform: 'gitee' });
+  gs121 = lastPost('gitState');
+  ok('S121 改远程（Gitee 平台 + owner/repo + SSH）→ git@gitee.com:giteeUser/GiteeProj.git，remotePlatform/remoteIsGitee/sshSuggested 正确',
+    gs121.remote && gs121.remote.url === 'git@gitee.com:giteeUser/GiteeProj.git' && gs121.remoteProto === 'ssh' && gs121.remoteProtoLabel === 'SSH'
+    && gs121.remotePlatform === 'gitee' && gs121.remoteIsGitee === true && gs121.remoteIsGithub === false && gs121.sshSuggested === ''
+    && calls.webviewPosts.slice(n121).some(p => p.type === 'ovClose'));
+  n121 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: 'https://gitee.com/giteeUser/GiteeProj.git', proto: 'https', platform: 'gitee' });
+  gs121 = lastPost('gitState');
+  const toast121 = calls.webviewPosts.slice(n121).filter(p => p.type === 'toast').pop();
+  ok('S121 改远程（Gitee HTTPS）→ sshSuggested 给 git@gitee.com 地址，toast 提醒 Gitee HTTPS 需用户名+密码/私人令牌并建议换 SSH',
+    gs121.remote && gs121.remote.url === 'https://gitee.com/giteeUser/GiteeProj.git' && gs121.remoteProto === 'https'
+    && gs121.remotePlatform === 'gitee' && gs121.remoteIsGitee === true && gs121.sshSuggested === 'git@gitee.com:giteeUser/GiteeProj.git'
+    && !!toast121 && String(toast121.msg).includes('Gitee HTTPS 需用户名+密码/私人令牌') && String(toast121.msg).includes('git@gitee.com:giteeUser/GiteeProj.git'));
+  n121 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: 'https://gitee.com/giteeUser/GiteeProj.git', proto: 'ssh', platform: 'github' });
+  gs121 = lastPost('gitState');
+  ok('S121 粘贴 Gitee HTTPS + 选 SSH 协议 → 归一化为 git@gitee.com SSH 地址（完整 URL 主机优先）',
+    gs121.remote && gs121.remote.url === 'git@gitee.com:giteeUser/GiteeProj.git' && gs121.remoteProto === 'ssh' && gs121.remoteIsGitee === true);
+  // 恢复本地远程，避免影响其它收尾断言（无后续测试，但保持环境干净）
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: path.join(HOME, 'remote2.git') });
+
+  // S122 双平台测试连通 / 443 自动回退 / Gitee 远程测连通 / 克隆弹层平台单选 静态结构
+  const sshHtml122 = htmlGit03;
+  ok('S122 测试连通双平台：一次 sshTest 同时探测 GitHub/Gitee、GitHub 22 不通自动试 ssh.github.com:443 并自动写 443 配置、结果分两行显示',
+    extSrc03.includes('async function sshProbeAll()') && extSrc03.includes("Promise.all([sshProbePlatform('github'), sshProbePlatform('gitee')])")
+    && extSrc03.includes('sshProbeOnce(\'ssh.github.com\', 443)') && extSrc03.includes('const cfg = sshSet443(true)')
+    && extSrc03.includes('via443: true') && extSrc03.includes('formatSshProbeLine(\'github\', github) + \'\\n\' + formatSshProbeLine(\'gitee\', gitee)')
+    && extSrc03.includes("postGit({ type: 'sshTest', ok: r.ok, okAny: r.okAny, text: r.text, results: { github: r.github, gitee: r.gitee } })")
+    && sshHtml122.includes('c.textContent = m.text || \'\'') && sshHtml122.includes('m.okAny')
+    && sshHtml122.includes('正在测试 GitHub 与 Gitee 的 SSH 连通…') && sshHtml122.includes('bSshTest')
+    && extSrc03.includes("const sshPlat = isGiteeSshUrl(s.remote.url) ? 'gitee' : 'github'") || (extSrc03.includes('isGiteeSshUrl(s.remote.url)') && extSrc03.includes('sshProbePlatform(sshPlat)')));
+  ok('S122 克隆/改远程弹层平台单选 GitHub/Gitee 默认 GitHub，Gitee HTTPS 提示与「换成 SSH 地址」按钮逻辑存在',
+    sshHtml122.includes("ovOpenF('改远程（origin）'") && sshHtml122.includes("ovOpenF('克隆仓库'")
+    && (sshHtml122.match(/key: 'platform', type: 'radio'/g) || []).length === 2
+    && sshHtml122.includes("value: 'github', options: [{ v: 'github', t: 'GitHub (github.com)' }, { v: 'gitee', t: 'Gitee (gitee.com)' }]")
+    && sshHtml122.includes("const defPlatform = (gsCur && gsCur.remotePlatform === 'gitee') ? 'gitee' : 'github';")
+    && sshHtml122.includes("platform: vals.platform || 'github'") && sshHtml122.includes("platform: vals.platform || 'github'")
+    && sshHtml122.includes("input[name=\\\"ovr_platform\\\"]:checked") || (sshHtml122.includes('ovr_platform') && sshHtml122.includes('const plEl'))
+    && sshHtml122.includes('平台：\' + plName') && sshHtml122.includes('Gitee HTTPS 需用户名+密码/私人令牌；')
+    && sshHtml122.includes('GitHub HTTPS 需用户名+个人令牌 PAT；') && sshHtml122.includes('换成 SSH 地址') && sshHtml122.includes('bGToSsh'));
+  ok('S122 Gitee 远程信息行与 SSH 身份探测平台路由静态代码存在',
+    sshHtml122.includes("const isGitee = !!s.remoteIsGitee") && sshHtml122.includes("plName ? (plName + ' 连接：HTTPS（'") && sshHtml122.includes("isGitee ? '需用户名+密码/令牌'")
+    && sshHtml122.includes('建议改远程换成 SSH：') && sshHtml122.includes("s.sshSuggested || (isGitee ? 'git@gitee.com:OWNER/REPO.git'")
+    && extSrc03.includes("isGiteeSshUrl(s.remote.url)") && extSrc03.includes('SSH 身份（') && extSrc03.includes("isGiteeSshUrl") && extSrc03.includes('gitTestHint'));
 
   console.log(`\n全部通过：${passed} 项断言`);
   process.exit(0);

@@ -1,9 +1,21 @@
-# Termux 文件桥（termux-file-bridge）v0.10.2
+# Termux 文件桥（termux-file-bridge）v0.10.3
 
 为 Termux + code-server（骁龙安卓平板免 root 场景）设计的一体化文件 / 工作区 / Git / AI 供应商管理扩展。
 
 沙箱事实：Termux 家目录对外面（系统文件管理器 / 其他 App）不可见；外面也进不了沙箱。
 因此需要一份手机文件管理器可见的镜像。**v0.10.0 起镜像默认双向同步**：工作区 ↔ 手机镜像同步增 / 改 / 删（`termuxFileBridge.twoWay` 默认 `true`）；把 `twoWay` 设为 `false` 可退回旧版单向（工作区 → 手机目录，只出不进）。**v0.10.1 起默认「手动同步优先」**：只在刚进入 VS Code（插件激活）时自动校验并双向同步一次，并显示通知进度条 + 「文件桥·同步进度」面板；之后改动默认**不会**自动同步（`termuxFileBridge.autoSync` 默认 `false`，且不启动镜像轮询定时器），需要点状态栏云图标 / 进度面板里的「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若希望手机侧改完约 2–3 秒自动回传、VS Code 保存后自动同步，把 `autoSync` 打开即可（设置项或设置菜单开关）。
+
+---
+
+## 零点零零三、v0.10.3：去掉状态栏 ⚡ + Git 面板「SSH 与 GitHub / Gitee」三按钮 + 设置账户（全局/本项目）+ Gitee 支持
+
+- **去掉状态栏 AI ⚡ 图标**：移除 `$(zap)`（`termuxFileBridge.openAiPanel` 的状态栏项），状态栏只保留 4 个文件桥图标：云同步 / `$(gear) 设置` / git 分支 / 📂 工作区管理。AI 面板入口仍保留在 ⚙ 设置菜单与命令面板（`打开 AI 模型切换面板`、Claude/Codex/Gemini 直达命令、AI 一键切换），命令一个不少。
+- **「SSH 与 GitHub / Gitee」块精简为 3 个主按钮**：
+  1. **生成密钥并复制 / 复制公钥**（同一按钮随状态变文案）：无 `~/.ssh/id_ed25519` 时一键 `ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519` 后立刻把 `~/.ssh/id_ed25519.pub` 全文复制到剪贴板并提示「已生成并复制公钥，请粘贴到 GitHub / Gitee 的 SSH 公钥设置页」；已有密钥时不覆盖，直接复制公钥并提示「密钥已存在，已复制公钥」。不再单独放「生成」「复制」两个按钮。
+  2. **测试连通**：一次同时测试 GitHub 与 Gitee 两个 SSH 并分两行显示结果：`GitHub：已认证为 <用户名>（xx ms）` / `Gitee：已认证为 <用户名>`；解析 GitHub `Hi xxx!` 与 Gitee `Hi xxx!` / `Welcome to Gitee.com, xxx!`；失败给中文原因（超时、publickey、host key 等）。GitHub 22 端口连不上时**自动改试 `ssh.github.com:443`** 并标注「（经 443 端口）成功」，成功后自动写 `~/.ssh/config` 的 GitHub 443 标记块；不再占一个「GitHub 走 443 端口」按钮，只在已启用时提供次级小链接「撤销 GitHub 443 配置」。远程信息行 / 顶部「测连通」遇到 Gitee SSH 远程同样探测身份。
+  3. **设置账户**：自绘弹层（Enter/确定提交、Esc 取消、错误内联、失败不关弹层）——「作用范围」单选 **全局**（`git config --global`，本机所有仓库）/ **本项目**（`git config --local`，仅当前仓库；当前工作区不是 Git 仓库时提示并禁用本项目）；user.name / user.email 两字段预填当前生效值（local 优先，否则 global）；保存按所选 scope 写入并刷新；提示「提交到 GitHub / Gitee 都用这个作者身份」。面板状态行分别显示「全局身份：…」「本项目身份：…」（未配置给占位提示）；旧单独「设置 Git 身份」按钮合并进「设置账户」。
+- **Gitee 支持补进远程 / 克隆**：改远程 / 克隆弹层新增「平台」单选 **GitHub (github.com) / Gitee (gitee.com)**（默认 GitHub）；`owner/repo` 简写按平台 + 协议拼成 `git@github.com:owner/repo.git` / `git@gitee.com:owner/repo.git` / `https://github.com/owner/repo.git` / `https://gitee.com/owner/repo.git`；粘贴完整 GitHub/Gitee 地址自动按主机名 + 所选协议互转；HTTPS → SSH 实时提示与「换成 SSH 地址」兼容 `gitee.com`；远程协议信息行对 Gitee HTTPS 同样给「建议改远程换成 SSH」提示；测连通 SSH 身份探测按远程 host 选 GitHub / Gitee。
+- 版本 `0.10.3`；测试保留原 452 项并适配（状态栏图标 5→4、SSH 区块 3 按钮、设置账户替代 Git 身份），新增 S118–S122 覆盖无 aiBar、生成并复制两分支、Gitee 解析/URL 转换/平台拼装、双平台连通文案、443 回退判定、设置账户 global/local 写入与非仓库禁用、面板静态与 Gitee 远程操作等。
 
 ---
 
@@ -152,7 +164,7 @@
 - 安全护栏：镜像 == 工作区、镜像位于工作区内部（不自我复制）、**镜像被设成工作区的上级目录**（防误删兄弟项目）都会被拒绝。
 - 同步状态基线文件：`~/.termux-file-bridge/sync-state/<工作区路径hash>.json`；冲突备份：`~/.termux-file-bridge/conflicts/<时间戳>/<相对路径>`。
 
-### 已知局限（v0.10.2）
+### 已知局限（v0.10.3）
 1. **镜像侧轮询延迟**：Android FUSE/shared 上 `fs.watch` 不可靠，靠轮询（默认 2.5s）感知，手机侧改完保存到写回工作区通常 2–4 秒（大项目/大量变更更久）；想更快可调小 `pollMs`（不建议低于 1000ms）。
 2. **冲突策略**：默认 `newer` 按文件 mtime 判断，FUSE 时间戳精度/回拨或同毫秒修改可能判断偏差，可改 `workspace`/`mirror` 明确指定；一边删一边改默认保留仍存在（被修改）的一方；败方备份在 `~/.termux-file-bridge/conflicts/<时间戳>/<相对路径>`，不会自动合并文本，需手动处理。
 3. **首次全量较慢**：首次升级 / 换镜像目录需要全量握手（每个文件读一遍算 sha256），文件多或体积大时需要等待；后续走 stat 快路径，只对 mtime/size 变了的文件算 hash。
@@ -166,6 +178,10 @@
 11. 自动校验进度条/进度面板在无头 Chromium + code-server 下 E2E 验证；安卓真机文件管理器保存行为与各款输入法未逐款实测。
 12. **结构化模型编辑器**：上下文/最大输出「自定义…」是数字输入（仍需输入数字，但不是手输整串 spec）；编辑旧 Codex/Gemini 预设时若原 `maxOutput=0`（不限制）会显示为自定义 0，保存前需改选 >0（v0.10.2 校验要求最大输出 >0；旧 spec 字符串格式仍按旧解析兼容）；模型名称只禁止空、空白、冒号与重名，其余字符（如 `/`、`[]`）仍允许。
 13. **旧 spec 兼容**：服务端仍接受旧的逗号分隔字符串（供旧测试/旧数据/脚本调用），但 AI 面板 UI 已不再暴露手输 spec 的入口；旧 spec 解析保持原有限制（maxOutput 上限 64000、缺省 32000）。
+14. **SSH 测试连通会实际访问网络**：「测试连通」会并行执行 `ssh -T git@github.com` 与 `ssh -T git@gitee.com`（ConnectTimeout 10s；GitHub 22 端口连不上时会再试 `ssh.github.com:443`，整套最坏约 20s）；无网络/防火墙会等待超时后给中文原因，不会卡住面板（按钮同步置灰「测试中…」）。Gitee 若只认 `Welcome to Gitee.com, 用户名!` 也会被解析为已认证用户名。
+15. **GitHub 443 自动回退会写 `~/.ssh/config`**：仅当 GitHub 22 端口表现为超时/连接被拒等网络原因、且 443 探测成功时，自动写入带 `# >>> termux-file-bridge github-443 >>>` 标记的 `Host github.com → ssh.github.com:443` 块（可随时点 SSH 区块下方次级小链接「撤销 GitHub 443 配置」）；认证失败（publickey）不会触发 443 回退。443 成功后 git fetch/push 也会走 443。
+16. **设置账户作用域**：「本项目」仅对当前工作区是 Git 仓库时可用（非仓库在弹层内禁用并提示）；`git config --local` 写入当前仓库 `.git/config`，对其它项目无效；user.email 只做基础格式校验（`x@y`），不验证真实邮箱。
+17. **Gitee 连接**：远程/克隆地址识别支持标准 `github.com` / `gitee.com` 的 HTTPS / SSH / `ssh://` 形态与 `owner/repo` 简写；Gitee 企业版/自建域名不自动改写，请填完整 URL。Gitee SSH 实测依赖网络环境，无头 E2E 仅验证面板渲染与本地逻辑，真机连通性未逐网络实测。
 
 ## 二、直连模式（direct）
 - 工作区本身放共享存储（`~/storage/shared/Code/<项目名>`），文件管理器与 git 同目录。
@@ -178,13 +194,12 @@
 
 ---
 
-## 四、状态栏 5 个按钮（从左到右，纯图标相邻，占位最小）
+## 四、状态栏 4 个按钮（从左到右，纯图标相邻，占位最小；v0.10.3 起移除 ⚡ AI 图标）
 | 按钮 | 点击作用 |
 |---|---|
 | `$(cloud)`（双向）/ `$(cloud-upload)`（twoWay=false 单向）/ `$(folder-active)` | **立即同步一次**（默认双向；v0.10.1 起除启动自动校验一次外默认手动，点击状态栏/面板「立即同步」按钮/命令才同步；直连模式显示 folder-active，点击提示无需同步）。同步中显示 `$(sync~spin) 校验 …` / `$(sync~spin) 同步 4/12` 进度；tooltip 显示 `保存自动更新：关（手动点此同步）` 或开 |
 | `$(gear) 设置` | 设置与管理菜单 |
 | `$(git-branch)` | 打开 Git 仓库可视化面板 |
-| `$(zap)` | 打开 AI 模型切换面板（Claude Code / Codex / Gemini CLI） |
 | `$(folder-opened)` 📂 | 打开**工作区管理**（干净的项目根：选 / 建 / 改名 / 删项目） |
 
 状态栏字号随全局界面，无法单按钮调字号；想整体更小可设 `window.zoomLevel` 负值。
@@ -233,10 +248,10 @@
 ## 八、Git 仓库可视化面板
 - 顶部：仓库名、版本号（v0.9.3：`🌿 Git 仓库 · v0.9.3`）、连通性（自动测 `git ls-remote`，30s 轮询刷新）。
 - **远程 / SSH / GitHub 连接块（v0.9.3）**：origin URL + 协议徽章（SSH / HTTPS / 本地路径）、无 remote 提示与按钮、SSH 密钥状态、Git 身份；详细见「零点零、v0.9.3」。
-- **SSH 与 GitHub 图形化管理块（v0.9.3）**：生成 / 复制公钥（含短摘要）、测试 GitHub SSH（显示「已认证为 <用户名>」）、GitHub 走 443 端口开关（写/撤 `~/.ssh/config` 标记块）、设置 Git 身份（user.name + user.email 两字段弹层）。
+- **SSH 与 GitHub / Gitee 图形化管理块（v0.10.3）**：3 个主按钮——「生成密钥并复制 / 复制公钥」一键完成生成+复制（无密钥生成 ed25519 并复制公钥；已有密钥不覆盖直接复制并提示「密钥已存在，已复制公钥」）、「测试连通」一次测 GitHub 与 Gitee 并分两行显示身份（解析 Hi / Welcome to Gitee.com；GitHub 22 不通自动改试 ssh.github.com:443 并标注「（经 443 端口）成功」，成功后自动写 443 配置，次级小链接可撤销）、「设置账户」自绘弹层单选全局（`git config --global`）/ 本项目（`git config --local`，非仓库禁用）并填 user.name / user.email；面板分别显示「全局身份：…」「本项目身份：…」。
 - 展示：分支芯片、HEAD、领先 / 落后、工作区改动（点击看 diff）、最近提交（点击复制哈希）、分支列表（点击切换）、stash 列表。
 - 操作：刷新、测连通、fetch、pull、push（无上游自动 `-u origin HEAD`）、暂存全部、提交（**提交前先检查 user.name / user.email，缺身份只提示一次**）、提交并 push、stash、恢复 stash、新分支、切分支、改远程、克隆（**落点已存在会提前拒绝**）、初始化。
-- **输入方式（v0.9.2 / v0.9.3）**：提交 / 提交并 push / 新分支 / 改远程 / 克隆（协议 + URL + 落点；落点留空默认 `~/projects/<仓库名>`）都走面板内自绘弹层（`<form>` + `enterkeyhint="done"` + 「确定」「取消」+ 建议 Esc 取消），回车、软键盘「确定」、点「确定」均可提交；校验失败弹层内报错不关、保留已输内容。改远程 / 克隆弹层可选协议（有 SSH 密钥默认 SSH），`owner/repo` 简写自动拼对应协议地址；GitHub HTTPS 实时提示并可一键换 SSH。删除远程 / 克隆完成后打开新仓库也走面板内确认弹层。
+- **输入方式（v0.9.2 / v0.9.3 / v0.10.3）**：提交 / 提交并 push / 新分支 / 改远程 / 克隆（平台 + 协议 + URL + 落点；落点留空默认 `~/projects/<仓库名>`）都走面板内自绘弹层（`<form>` + `enterkeyhint="done"` + 「确定」「取消」+ 建议 Esc 取消），回车、软键盘「确定」、点「确定」均可提交；校验失败弹层内报错不关、保留已输内容。改远程 / 克隆弹层新增「平台」单选 GitHub (github.com) / Gitee (gitee.com)（默认 GitHub）+ 协议选择（有 SSH 密钥默认 SSH），`owner/repo` 简写按平台+协议自动拼 `git@github.com:owner/repo.git` / `git@gitee.com:owner/repo.git` / `https://github.com/owner/repo.git` / `https://gitee.com/owner/repo.git`；GitHub / Gitee HTTPS 实时提示并可一键换 SSH。删除远程 / 克隆完成后打开新仓库也走面板内确认弹层。
 - **测连通（v0.9.2）**：点击置灰「测试中…」防连点，超时 28s，SSH 非交互参数，成功显示耗时，失败显示中文建议 + stderr 关键行（详见「零点、v0.9.2」）。
 - 直连模式下自动配置 git 兼容参数（`core.fileMode=false`、`core.symlinks=false`、`safe.directory`）。
 
@@ -257,7 +272,7 @@
 - **预设**：Claude Code 8 家；Codex 7 家（OpenAI 官方 / DeepSeek / Kimi / 智谱 GLM / 豆包 Coding Plan / 通义千问 Coding / OpenRouter）；Gemini CLI 3 家（Google 官方 / Google AI Studio / OpenRouter）。同一供应商密钥多应用共用（设一次即可）。
 - **模型芯片**：每个模型带 上下文档位(k) · 思考强度 · 最大输出；点芯片即切换。
 - **每个供应商可**：设/改密钥（仅存 globalState 本机，面板只显 `sk-x…1234` 掩码）、测连通、思考强度覆盖、编辑、删除；「恢复默认预设」；「添加自定义供应商」。
-- **三种入口**：① 状态栏 `$(zap)` → 面板三 Tab；② 命令面板：三个直达命令 + `AI 一键切换（选应用→供应商→模型）`；③ 设置与管理菜单 / 快捷菜单。
+- **三种入口**：① 设置菜单（⚙）→「打开 AI 模型切换面板（三应用）」或三个直达 AI 菜单项（v0.10.3 起状态栏 ⚡ 图标已移除）；② 命令面板：三个直达命令 + `AI 一键切换（选应用→供应商→模型）`；③ 快捷菜单。
 - **输入方式（v0.9.1 / v0.10.2）**：设/改密钥、编辑供应商、添加自定义供应商都走面板内自绘表单弹层（密钥为 password 输入框；供应商为多字段表单：名称 / base URL / wire_api(Codex，下拉) / **模型列表（v0.10.2 结构化编辑器：每模型一张卡片，模型名称文本 + 上下文长度下拉/自定义 + 思考强度横向单选 关/低/中/高 + 最大输出下拉/自定义 + 删除该模型；底部＋添加模型，至少 1 个，新行默认 200k/中/32000）** / 请求超时下拉 1/5/10/20 分钟）；回车 / 软键盘确定 / 点「确定」均可提交（radio/select 不误提交），校验失败弹层内报错且不关闭、已输内容保留；弹层内部可滚动、确定/取消按钮始终可点。
 - **生效方式**：Claude Code 新开会话热重载生效；Codex / Gemini CLI 需重启。
 - **安全与容错**：写前校验；首次写已存在配置文件前字节级备份到 `~/.termux-file-bridge/backups/ai-first-write/`（`*.bak` + `.source`）；原子写（临时文件 + rename）+ 0600 权限；带写锁。
@@ -282,14 +297,14 @@
 Termux 中执行一次 `termux-setup-storage` 并点 ALLOW。
 
 ```bash
-code-server --install-extension termux-file-bridge-0.10.2.vsix
+code-server --install-extension termux-file-bridge-0.10.3.vsix
 ```
 重启 code-server 或刷新浏览器。扩展跑在 code-server 的 Node 扩展宿主（`extensionKind=workspace`）。
-从 0.9.x / 0.10.0 / 0.10.1 升到 0.10.2：直接装新 vsix **覆盖**即可，设置、项目目录、镜像目录、已保存的 AI 自定义供应商都不动；装完**重启 code-server 并强刷页面**，看面板页头出现 `· v0.10.2` 即新版生效。首次启动仍自动做一次全量校验（按内容握手，不会把手机里已有文件当删除），并弹出「文件桥·同步进度」面板与通知进度条；**v0.10.1 起之后默认手动同步**不变——改完手机文件或工作区文件后，点状态栏云图标 / 同步面板「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若想恢复「保存/镜像变动自动同步」，到设置菜单打开「开关变更自动同步」（`termuxFileBridge.autoSync=true`）。v0.10.2 的 AI 自定义供应商弹层新增结构化模型编辑器，旧数据仍可编辑并自动预填。
+从 0.9.x / 0.10.0 / 0.10.1 / 0.10.2 升到 0.10.3：直接装新 vsix **覆盖**即可，设置、项目目录、镜像目录、已保存的 AI 自定义供应商、全局/本项目 Git 身份都不动；装完**重启 code-server 并强刷页面**，看面板页头出现 `· v0.10.3` 即新版生效。首次启动仍自动做一次全量校验（按内容握手，不会把手机里已有文件当删除），并弹出「文件桥·同步进度」面板与通知进度条；**v0.10.1 起之后默认手动同步**不变——改完手机文件或工作区文件后，点状态栏云图标 / 同步面板「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若想恢复「保存/镜像变动自动同步」，到设置菜单打开「开关变更自动同步」（`termuxFileBridge.autoSync=true`）。v0.10.3 起状态栏不再显示 ⚡ 图标（AI 面板从设置菜单/命令面板进入），Git 面板 SSH 区块改为 3 个主按钮并支持 Gitee。
 升级到 0.9.0 后首次启动：若没开文件夹或开的是家目录，会自动打开 `~/projects`（带一份 `README.md` 引导），点左下角 📂 图标即可新建/打开项目。
 
 ## 十二、开发 / 自测 / 重新打包
 ```bash
-node test_extension.js   # mock vscode API，实跑扩展逻辑（当前 452 项断言）
-python3 build_vsix.py    # 产出上级目录 termux-file-bridge-0.10.2.vsix
+node test_extension.js   # mock vscode API，实跑扩展逻辑（当前 475 项断言）
+python3 build_vsix.py    # 产出上级目录 termux-file-bridge-0.10.3.vsix
 ```

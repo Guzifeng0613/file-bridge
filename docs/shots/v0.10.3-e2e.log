@@ -1,0 +1,35 @@
+TITLE 文件桥·同步进度 · v0.10.3 - demo - code-server
+STATUS_LABELS ["cloud, 双向同步：工作区 ↔ 手机镜像\n保存自动更新：关（手动点此同步）\n点击 = 立即双向同步一次（启动时自动校验一次）\n上次同步：12/18/2026, 11:52:35 PM\n上次结果：更新0 回传0 删除0 冲突0", "gear  设置, 文件桥 · 设置与管理菜单（镜像目录/自动更新/管理面板）", "git-branch, 文件桥 · Git 仓库可视化（远程/提交/分支/连通性/基础操作）", "folder-opened, 文件桥 · 工作区管理（📂 干净的项目根：选/建/改名/删项目；替代「文件 → 打开文件夹…」手敲长路径）"]
+SYNC_PANEL_FRAMES 2
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.3-01-startup-statusbar.png
+QUICK_AI_ENTRY True
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.3-02-command-palette-ai.png
+GIT_ICON_COUNT 1
+TITLE_AFTER_GIT_CLICK 文件桥·Git 仓库可视化 · v0.10.3 - demo - code-server
+GIT_TITLE 文件桥·Git 仓库可视化 · v0.10.3 - demo - code-server
+SSH_MAIN_BTNS ['生成密钥并复制', '测试连通', '设置账户']
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.3-03-git-ssh-block.png
+GEN_TOAST 已生成并复制公钥，请粘贴到 GitHub / Gitee 的 SSH 公钥设置页
+CLIPBOARD_MATCH True ssh-ed25519 AAAAC3NzaC1lZDI1NT
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.3-04-ssh-generated-copied.png
+COPY_TOAST 密钥已存在，已复制公钥
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.3-05-ssh-copy-existing.png
+ACCOUNT_MODAL_TEXT 作用范围 | 全局 | git config --global，本机所有仓库 | 本项目 | git config --local，仅当前仓库 | user.name（用户名） | user.email（邮箱）
+ACCOUNT_ERR user.name 不能为空
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.3-06-account-invalid.png
+IDENT_AFTER_GLOBAL 全局身份：GlobalE2E <global-e2e@example.com>（git config --global，本机所有仓库） | 本项目身份：E2E <e2e@local>（git config --local，仅当前仓库）
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.3-07-account-global-saved.png
+IDENT_AFTER_LOCAL 全局身份：GlobalE2E <global-e2e@example.com>（git config --global，本机所有仓库） | 本项目身份：LocalE2E <local-e2e@example.com>（git config --local，仅当前仓库）
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.3-08-account-local-saved.png
+SSH_TEST_RESULT GitHub：已认证为 Guzifeng0613（2593 ms） / Gitee：已认证为 guzifeng123(@Guzifeng0613)
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.3-09-ssh-test-dual.png
+REMOTE_SSH_TIP 平台：Gitee；按当前协议（SSH）将使用：git@gitee.com:e2euser/giteeproj.git
+REMOTE_HTTPS_TIP 平台：Gitee；按当前协议（HTTPS）将使用：https://gitee.com/e2euser/giteeproj.git（检测到本机 SSH 密钥，建议走 SSH） / Gitee HTTPS 需用户名+密码/私人令牌；本机已配 SSH，建议用 git@gitee.com:e2euser/giteeproj.git / 换成 SSH 地址
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.3-10a-remote-gitee-https-tip.png
+REMOTE_AFTER SSH
+origin → git@gitee.com:e2euser/giteeproj.git | Gitee 连接：SSH（git@gitee.com:e2euser/giteeproj.git）；点「测连通」可看 SSH 身份
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.3-10-remote-gitee.png
+CLONE_GITEE_TIP 平台：Gitee；按当前协议（HTTPS）将使用：https://gitee.com/cloneuser/clonerepo.git（检测到本机 SSH 密钥，建议走 SSH） / Gitee HTTPS 需用户名+密码/私人令牌；本机已配 SSH，建议用 git@gitee.com:cloneuser/clonerepo.git / 换成 SSH 地址
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.3-11-clone-gitee-tip.png
+ESC_CANCEL_OK True
+ALL_E2E_OK

@@ -4,7 +4,7 @@ import os
 import zipfile
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(os.path.dirname(BASE), "termux-file-bridge-0.10.2.vsix")
+OUT = os.path.join(os.path.dirname(BASE), "termux-file-bridge-0.10.3.vsix")
 
 CONTENT_TYPES = """<?xml version="1.0" encoding="utf-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -19,9 +19,9 @@ CONTENT_TYPES = """<?xml version="1.0" encoding="utf-8"?>
 MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
-    <Identity Language="zh-CN" Id="termux-file-bridge" Version="0.10.2" Publisher="guzifeng" />
+    <Identity Language="zh-CN" Id="termux-file-bridge" Version="0.10.3" Publisher="guzifeng" />
     <DisplayName>Termux 文件桥</DisplayName>
-    <Description xml:space="preserve">Termux/code-server 文件桥：工作区目录、v0.10.2 AI 自定义供应商弹层结构化模型编辑器（点选上下文/思考强度/最大输出/超时，支持自定义、增删多个模型、前后端校验与可滚动弹层；同时兼容旧 spec 字符串）、双向同步（twoWay 默认：工作区 ↔ 手机镜像，三方基线、冲突备份；v0.10.1 起默认手动同步：仅启动时自动校验+双向同步一次并显示进度条/进度面板，之后点状态栏或面板「立即同步」按钮才同步，autoSync 默认关可重新打开自动同步；twoWay=false 可退回单向）、v0.9.3 全图形化（0 原生输入框、SSH/GitHub/远程仓库管理）、直连迁移与 git 兼容、手机文件管理面板、Git 可视化面板，以及 Claude Code / Codex / Gemini CLI 三应用一键切换模型供应商（cc-switch 直连机制）；v0.9.1 面板内自绘输入弹层（手机软键盘确定/回车/点确定均可提交）；v0.9.2 Git 面板全部输入改自绘弹层、测连通健壮化（SSH 非交互/28s 超时/中文排错提示），镜像目录可在工作区管理面板「镜像目录」按钮修改并校验须在 ~/storage/shared 下。</Description>
+    <Description xml:space="preserve">Termux/code-server 文件桥：工作区目录、v0.10.3 去掉状态栏 AI ⚡ 图标（AI 入口保留设置菜单/命令面板）、Git 面板「SSH 与 GitHub / Gitee」三主按钮（生成密钥并复制/测试双平台连通自动 443 回退/设置账户全局或本项目）、改远程与克隆支持 GitHub & Gitee 平台单选与地址转换；v0.10.2 AI 自定义供应商弹层结构化模型编辑器（点选上下文/思考强度/最大输出/超时，支持自定义、增删多个模型、前后端校验与可滚动弹层；同时兼容旧 spec 字符串）、双向同步（twoWay 默认：工作区 ↔ 手机镜像，三方基线、冲突备份；v0.10.1 起默认手动同步：仅启动时自动校验+双向同步一次并显示进度条/进度面板，之后点状态栏或面板「立即同步」按钮才同步，autoSync 默认关可重新打开自动同步；twoWay=false 可退回单向）、v0.9.3 全图形化（0 原生输入框、SSH/GitHub/远程仓库管理）、直连迁移与 git 兼容、手机文件管理面板、Git 可视化面板，以及 Claude Code / Codex / Gemini CLI 三应用一键切换模型供应商（cc-switch 直连机制）；v0.9.1 面板内自绘输入弹层（手机软键盘确定/回车/点确定均可提交）；v0.9.2 Git 面板全部输入改自绘弹层、测连通健壮化（SSH 非交互/28s 超时/中文排错提示），镜像目录可在工作区管理面板「镜像目录」按钮修改并校验须在 ~/storage/shared 下。</Description>
     <Tags>termux,android,file,git,sync</Tags>
     <Categories>Other</Categories>
     <GalleryFlags>Public</GalleryFlags>

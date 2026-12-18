@@ -1,5 +1,5 @@
 'use strict';
-// Termux 文件桥 v0.10.2（AI 自定义供应商弹层：结构化模型编辑器——上下文/思考强度/最大输出/超时全部点选；保留 v0.10.1 默认手动同步等全部既有行为）
+// Termux 文件桥 v0.10.3（去掉状态栏 ⚡ AI 快捷图标；Git 面板「SSH 与 GitHub / Gitee」三按钮：生成密钥并复制 / 测试双平台连通 / 设置账户（全局或本项目）；改远程/克隆支持 GitHub 与 Gitee；保留 v0.10.2/v0.10.1 等全部既有行为）
 // 兼容 v0.9.3 全部图形化：所有输入/确认走面板内自绘弹层，Esc=取消/Enter=确定；Git 面板含 SSH/GitHub/远程仓库管理。
 // twoWay=true（默认）双向同步：工作区与镜像互相传播增/改/删，冲突按策略（默认修改时间较新者胜出）并备份败方；
 // twoWay=false 退回旧单向（工作区 -> 手机共享存储，只出不进）。点状态栏主图标 = 手动同步一次；保存自动同步可开关。
@@ -12,7 +12,7 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 
 // 当前扩展版本：优先读同目录 package.json，读不到时用常量兜底（各面板页头/标签页显示，一眼确认装的是新版）
-const EXT_VERSION = (() => { try { const p = require('./package.json'); return (p && p.version) || '0.10.2'; } catch (e) { return '0.10.2'; } })();
+const EXT_VERSION = (() => { try { const p = require('./package.json'); return (p && p.version) || '0.10.3'; } catch (e) { return '0.10.3'; } })();
 const DEFAULT_MIRROR_ROOT = '~/storage/shared/CodeMirror';
 const TOL = 2500; // mtime 比较容差(ms)，吸收 FUSE 时间戳精度误差；容差内的疑似改动靠内容比对兜底
 let out, statusBar, context, debounceTimer, syncing = false, pendingSync = false;
@@ -899,6 +899,13 @@ const OV_CSS = `
  .ovRow{display:flex;flex-direction:column;gap:3px}
  .ovRow label{font-size:12px;opacity:.8;line-height:1.4}
  .ovRow input,.ovRow select{box-sizing:border-box;width:100%;padding:9px 10px;font-size:16px;border-radius:4px;border:1px solid var(--vscode-input-border,var(--vscode-panel-border));background:var(--vscode-input-background,#3c3c3c);color:var(--vscode-input-foreground,#ccc);outline:none}
+ .ovRow input[type=radio]{width:auto;padding:0;margin:3px 0 0;accent-color:var(--vscode-button-background,#0e639c);flex:0 0 auto}
+ .ovRadios{display:flex;flex-direction:column;gap:6px}
+ .ovRadio{display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border:1px solid var(--vscode-panel-border);border-radius:6px;cursor:pointer;font-size:13px!important;opacity:1!important;font-weight:400!important;line-height:1.45!important}
+ .ovRadio.disabled{opacity:.5!important;cursor:not-allowed}
+ .ovRadioTxt{display:flex;flex-direction:column;gap:2px;line-height:1.45}
+ .ovRadioTxt b{font-weight:600}
+ .ovRadioTxt small{opacity:.7;font-size:11px;font-weight:400}
  .ovRow input:focus,.ovRow select:focus{border-color:var(--vscode-focusBorder,#0e639c)}
  #ovErr{color:var(--vscode-errorForeground,#f48771);font-size:12px;min-height:16px;margin-top:6px;line-height:1.45;white-space:pre-wrap;word-break:break-all}
  #ovBtns{display:flex;gap:8px;justify-content:flex-end;margin-top:8px;flex:0 0 auto;position:sticky;bottom:0;background:var(--vscode-editorWidget-background,#252526);padding-top:4px;z-index:2}
@@ -1137,7 +1144,7 @@ function repoNameFromUrl(u) {
   const b = s.split('/').pop() || s;
   return b.replace(/\.git$/, '') || '(未知仓库)';
 }
-// v0.9.3：远程仓库「连到哪里」——协议判定 / GitHub HTTPS ↔ SSH 互转 / SSH 密钥与身份检测 / ssh -T 输出解析
+// v0.9.3：远程仓库「连到哪里」——协议判定 / GitHub & Gitee 地址互转 / SSH 密钥与身份检测 / ssh -T 输出解析（v0.10.3 补 Gitee）
 function remoteProtocol(url) {
   const u = String(url || '').trim();
   if (!u) return '';
@@ -1149,19 +1156,79 @@ function remoteProtocol(url) {
 function remoteProtocolLabel(proto) {
   return proto === 'ssh' ? 'SSH' : proto === 'https' ? 'HTTPS' : proto === 'local' ? '本地路径' : proto === 'other' ? '其他' : '';
 }
-// GitHub HTTPS → SSH（例：https://github.com/OWNER/REPO(.git) → git@github.com:OWNER/REPO.git）；非 GitHub HTTPS 返回空串
-function githubHttpsToSsh(url) {
-  const m = String(url || '').trim().match(/^https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/?$/i);
-  if (!m) return '';
-  const repo = m[2].replace(/\.git$/i, '');
-  if (!repo) return '';
-  return 'git@github.com:' + m[1] + '/' + repo + '.git';
+function platformHost(platform) { return platform === 'gitee' ? 'gitee.com' : 'github.com'; }
+function platformName(platform) { return platform === 'gitee' ? 'Gitee' : 'GitHub'; }
+function remotePlatformFromUrl(url) {
+  const t = String(url || '').trim();
+  if (/^(?:https?:\/\/|ssh:\/\/|git@)(?:www\.)?gitee\.com(?:[:\/]|$)/i.test(t)) return 'gitee';
+  if (/^(?:https?:\/\/|ssh:\/\/|git@)(?:www\.)?github\.com(?:[:\/]|$)/i.test(t)) return 'github';
+  return '';
 }
+// 平台托管仓库解析：支持 HTTPS / SSH / ssh:// / owner/repo 简写；完整 URL 主机名优先于显式 platform；非托管地址返回 null
+function extractRepoFor(raw, platform) {
+  const t = String(raw || '').trim();
+  if (!t) return null;
+  const pats = [
+    /^https?:\/\/(?:www\.)?(github|gitee)\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i,
+    /^git@(github|gitee)\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i,
+    /^ssh:\/\/(?:[^@\s]+@)?(github|gitee)\.com(?::\d+)?\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i
+  ];
+  for (const re of pats) {
+    const m = t.match(re);
+    if (m && m[2] && m[3]) return { owner: m[2], repo: m[3], platform: m[1].toLowerCase() };
+  }
+  const sm = t.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/);
+  if (sm && sm[1] && sm[2]) return { owner: sm[1], repo: sm[2], platform: platform === 'gitee' ? 'gitee' : 'github' };
+  return null;
+}
+function extractGithubRepo(raw) { const r = extractRepoFor(raw, 'github'); return (r && r.platform === 'github') ? { owner: r.owner, repo: r.repo } : null; }
+function extractGiteeRepo(raw) { const r = extractRepoFor(raw, 'gitee'); return (r && r.platform === 'gitee') ? { owner: r.owner, repo: r.repo } : null; }
+function httpsToSshFor(url, platform) {
+  const t = String(url || '').trim();
+  if (!/^https?:\/\//i.test(t)) return '';
+  const hostPlat = remotePlatformFromUrl(t);
+  if (!hostPlat) return '';
+  if (platform && hostPlat !== platform) return '';
+  const r = extractRepoFor(t, hostPlat);
+  if (!r) return '';
+  return 'git@' + platformHost(r.platform) + ':' + r.owner + '/' + r.repo + '.git';
+}
+function sshToHttpsFor(url, platform) {
+  const t = String(url || '').trim();
+  if (!/^(?:git@|ssh:\/\/)/i.test(t)) return '';
+  const hostPlat = remotePlatformFromUrl(t);
+  if (!hostPlat) return '';
+  if (platform && hostPlat !== platform) return '';
+  const r = extractRepoFor(t, hostPlat);
+  if (!r) return '';
+  return 'https://' + platformHost(r.platform) + '/' + r.owner + '/' + r.repo + '.git';
+}
+function githubHttpsToSsh(url) { return httpsToSshFor(url, 'github'); }
+function giteeHttpsToSsh(url) { return httpsToSshFor(url, 'gitee'); }
 function isGithubHttpsUrl(url) { return !!githubHttpsToSsh(url); }
+function isGiteeHttpsUrl(url) { return !!giteeHttpsToSsh(url); }
 function isGithubSshUrl(url) {
   const u = String(url || '').trim();
   if (/^git@github\.com:[^\s]+$/i.test(u)) return true;
   return /^ssh:\/\/(?:[^@\s]+@)?github\.com(?::\d+)?\/[^\s]+$/i.test(u);
+}
+function isGiteeSshUrl(url) {
+  const u = String(url || '').trim();
+  if (/^git@gitee\.com:[^\s]+$/i.test(u)) return true;
+  return /^ssh:\/\/(?:[^@\s]+@)?gitee\.com(?::\d+)?\/[^\s]+$/i.test(u);
+}
+function githubSshToHttps(url) { return isGithubSshUrl(url) ? sshToHttpsFor(url, 'github') : ''; }
+function giteeSshToHttps(url) { return isGiteeSshUrl(url) ? sshToHttpsFor(url, 'gitee') : ''; }
+function isGithubUrlAny(url) { return isGithubHttpsUrl(url) || isGithubSshUrl(url); }
+function isGiteeUrlAny(url) { return isGiteeHttpsUrl(url) || isGiteeSshUrl(url); }
+// 按协议 + 平台归一化地址：owner/repo 简写按平台+协议拼；完整 GitHub/Gitee 地址按自身主机名互转；非托管/本地原样返回
+function normalizeGitUrl(raw, proto, platform) {
+  const t = String(raw || '').trim();
+  if (!t || (proto !== 'ssh' && proto !== 'https')) return t;
+  const r = extractRepoFor(t, platform || 'github');
+  if (!r) return t;
+  const host = platformHost(r.platform);
+  return proto === 'ssh' ? ('git@' + host + ':' + r.owner + '/' + r.repo + '.git') : ('https://' + host + '/' + r.owner + '/' + r.repo + '.git');
 }
 // 只看 ~/.ssh 下文件名/是否存在（existsSync），绝不读取私钥内容！
 function sshKeyStatus() {
@@ -1170,11 +1237,11 @@ function sshKeyStatus() {
   const ed25519 = ex('id_ed25519'), ed25519Pub = ex('id_ed25519.pub'), rsa = ex('id_rsa'), rsaPub = ex('id_rsa.pub');
   let summary;
   if (ed25519) {
-    summary = '~/.ssh/id_ed25519 已存在' + (ed25519Pub ? '，公钥 ~/.ssh/id_ed25519.pub 已存在' : '（缺 .pub 公钥：可 ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub 生成后加到 GitHub）');
+    summary = '~/.ssh/id_ed25519 已存在' + (ed25519Pub ? '，公钥 ~/.ssh/id_ed25519.pub 已存在' : '（缺 .pub 公钥：可 ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub 生成后加到 GitHub / Gitee）');
   } else if (rsa) {
-    summary = '未找到 ~/.ssh/id_ed25519；有旧的 ~/.ssh/id_rsa' + (rsaPub ? ' / id_rsa.pub' : '') + '（建议改用 ed25519：ssh-keygen -t ed25519）';
+    summary = '未找到 ~/.ssh/id_ed25519；有旧的 ~/.ssh/id_rsa' + (rsaPub ? ' / id_rsa.pub' : '') + '（建议点「生成密钥并复制」改用 ed25519）';
   } else {
-    summary = '未找到 ~/.ssh/id_ed25519（在 Termux 执行 ssh-keygen -t ed25519 生成，并把 ~/.ssh/id_ed25519.pub 加到 GitHub → Settings → SSH keys）';
+    summary = '未找到 ~/.ssh/id_ed25519（点下方「生成密钥并复制」生成 ed25519 并自动复制公钥，粘贴到 GitHub / Gitee 的 SSH 公钥设置页）';
   }
   return { dir: shortPath(dir), ed25519, ed25519Pub, rsa, rsaPub, hasKey: ed25519 || rsa, summary, pub: sshPubInfo(), ssh443: sshConfig443State() };
 }
@@ -1202,9 +1269,27 @@ function sshGenerateKey() {
         return res({ ok: false, msg: '生成 SSH 密钥失败：' + m });
       }
       try { fs.chmodSync(key, 0o600); } catch (e) { /* ignore */ }
-      res({ ok: true, msg: '已生成 ~/.ssh/id_ed25519 与 ~/.ssh/id_ed25519.pub（点「复制公钥」粘贴到 GitHub）' });
+      res({ ok: true, msg: '已生成 ~/.ssh/id_ed25519 与 ~/.ssh/id_ed25519.pub（已复制公钥，可粘贴到 GitHub / Gitee 的 SSH 公钥设置页）' });
     });
   });
+}
+// v0.10.3 单按钮「生成密钥并复制 / 复制公钥」：无密钥先生成再复制公钥；已有密钥不覆盖，直接复制公钥
+async function sshGenerateAndCopy() {
+  const dir = path.join(os.homedir(), '.ssh'); const key = path.join(dir, 'id_ed25519');
+  const info0 = sshPubInfo();
+  if (fs.existsSync(key) || info0.exists) {
+    if (!info0.pubText) return { ok: false, generated: false, copied: false, msg: '密钥已存在，但缺少 ~/.ssh/id_ed25519.pub 公钥文件（可执行 ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub 生成后重试）' };
+    try { await vscode.env.clipboard.writeText(info0.pubText); }
+    catch (e) { return { ok: false, generated: false, copied: false, msg: '复制公钥失败：' + ((e && e.message) || e) }; }
+    return { ok: true, generated: false, copied: true, msg: '密钥已存在，已复制公钥' };
+  }
+  const gen = await sshGenerateKey();
+  if (!gen.ok) return { ok: false, generated: false, copied: false, msg: gen.msg };
+  const info = sshPubInfo();
+  if (!info.pubText) return { ok: false, generated: true, copied: false, msg: '已生成密钥，但未找到 ~/.ssh/id_ed25519.pub 公钥' };
+  try { await vscode.env.clipboard.writeText(info.pubText); }
+  catch (e) { return { ok: true, generated: true, copied: false, msg: '已生成密钥，但复制公钥失败：' + ((e && e.message) || e) }; }
+  return { ok: true, generated: true, copied: true, msg: '已生成并复制公钥，请粘贴到 GitHub / Gitee 的 SSH 公钥设置页' };
 }
 const SSH443_BEGIN = '# >>> termux-file-bridge github-443 >>>';
 const SSH443_END = '# <<< termux-file-bridge github-443 <<<';
@@ -1213,7 +1298,7 @@ function sshConfig443State() {
   let txt = ''; try { if (fs.existsSync(cfg)) txt = fs.readFileSync(cfg, 'utf8'); } catch (e) { /* ignore */ }
   return { enabled: txt.indexOf(SSH443_BEGIN) >= 0, path: shortPath(cfg) };
 }
-// 写/撤 ~/.ssh/config 的 GitHub 443 标记块（Host github.com → ssh.github.com:443），可一键撤销
+// 写/撤 ~/.ssh/config 的 GitHub 443 标记块（Host github.com → ssh.github.com:443），自动回退成功时自动写入，次级链接可撤销
 function sshSet443(enable) {
   try {
     const dir = path.join(os.homedir(), '.ssh'); const cfg = path.join(dir, 'config');
@@ -1227,92 +1312,128 @@ function sshSet443(enable) {
     }
     fs.writeFileSync(cfg, txt.trim() ? (txt.endsWith('\n') ? txt : txt + '\n') : '');
     try { fs.chmodSync(cfg, 0o600); } catch (e) { /* ignore */ }
-    return { ok: true, enabled: !!enable, msg: enable ? '已开启：~/.ssh/config 让 github.com 走 ssh.github.com:443（可再点按钮撤销）' : '已撤销 443 配置（~/.ssh/config 已恢复其余内容）' };
+    return { ok: true, enabled: !!enable, msg: enable ? '已开启：~/.ssh/config 让 github.com 走 ssh.github.com:443（可在 SSH 区块点「撤销 GitHub 443 配置」）' : '已撤销 443 配置（~/.ssh/config 已恢复其余内容）' };
   } catch (e) { return { ok: false, enabled: sshConfig443State().enabled, msg: '写入 ~/.ssh/config 失败：' + (e && e.message || e) }; }
 }
-// 提取 GitHub owner/repo：支持 HTTPS / SSH / ssh:// / owner/repo 简写；非 GitHub 返回 null
-function extractGithubRepo(raw) {
-  const t = String(raw || '').trim();
-  const pats = [
-    /^https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i,
-    /^git@github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i,
-    /^ssh:\/\/(?:[^@\s]+@)?github\.com(?::\d+)?\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i,
-    /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/
-  ];
-  for (const re of pats) {
-    const m = t.match(re);
-    if (m && m[1] && m[2]) return { owner: m[1], repo: m[2] };
-  }
-  return null;
+function sshAuthUser(greeting) {
+  // Gitee 的 ssh -T 输出会带 ANSI 颜色码（如 \x1b[36;01m用户名\x1b[0m），先剥掉再解析
+  const t = String(greeting || '').replace(/\x1b\[[0-9;]*m/g, '');
+  const m = t.match(/Hi\s+([^\s!]+)\s*!/) || t.match(/Welcome to Gitee\.com,\s*([^\s!]+)\s*!/i);
+  return m ? m[1] : '';
 }
-function githubSshToHttps(url) {
-  const r = extractGithubRepo(url);
-  if (!r || !isGithubSshUrl(url)) return '';
-  return 'https://github.com/' + r.owner + '/' + r.repo + '.git';
+// 解析 `ssh -T git@github.com/gitee.com` 输出：GitHub "Hi USER!"，Gitee "Hi USER!"/"Welcome to Gitee.com, USER!"（exit code 可能非 0 仍算成功）
+function parseSshAuth(output) {
+  const t = String(output || '');
+  const u = sshAuthUser(t);
+  if (u) return { ok: true, greeting: 'Hi ' + u + '!' };
+  if (/successfully authenticated/i.test(t)) return { ok: true, greeting: 'successfully authenticated' };
+  return { ok: false, greeting: '' };
 }
-// 按协议归一化地址：owner/repo 简写、GitHub HTTPS/SSH 互转；非 GitHub 或本地路径原样返回
-function normalizeGitUrl(raw, proto) {
-  const t = String(raw || '').trim();
-  if (!t || (proto !== 'ssh' && proto !== 'https')) return t;
-  const r = extractGithubRepo(t);
-  if (!r) return t;
-  return proto === 'ssh' ? ('git@github.com:' + r.owner + '/' + r.repo + '.git') : ('https://github.com/' + r.owner + '/' + r.repo + '.git');
-}
-function sshAuthUser(greeting) { const m = String(greeting || '').match(/Hi\s+([^\s!]+)\s*!/); return m ? m[1] : ''; }
-// 「测试 GitHub SSH」/「测连通」的展示文案（纯函数）
+// 旧单平台文案（保留兼容）；新「测试连通」用 formatSshProbeLine / sshProbeAll
 function sshTestText(r) {
   if (r && r.ok) {
     const u = sshAuthUser(r.greeting);
     if (u) return '✔ 已认证为 ' + u + '（GitHub SSH 连接正常）';
     return '✔ ' + (r.greeting || '认证成功') + '（GitHub SSH 连接正常）';
   }
-  return '✘ 连接失败：' + ((r && r.msg) || '未知错误') + ((r && r.detail) ? '｜' + r.detail : '') + '（若 22 端口被封，可点「GitHub 走 443 端口」）';
+  return '✘ 连接失败：' + ((r && r.msg) || '未知错误') + ((r && r.detail) ? '｜' + r.detail : '') + '（若 22 端口被封，测试连通会自动改试 443 端口）';
 }
-async function gitSetIdentity(name, email) {
-  const n = String(name === undefined || name === null ? '' : name).trim();
-  const e = String(email === undefined || email === null ? '' : email).trim();
-  if (!n) return { ok: false, msg: 'user.name 不能为空' };
-  if (!/^[^\s@]+@[^\s@]+$/.test(e)) return { ok: false, msg: 'user.email 格式不对（示例 you@example.com）' };
-  const r1 = await gitExec(['config', '--global', 'user.name', n], os.homedir());
-  if (r1.err) return { ok: false, msg: '保存 user.name 失败：' + String(r1.errText || r1.err.message).slice(0, 160) };
-  const r2 = await gitExec(['config', '--global', 'user.email', e], os.homedir());
-  if (r2.err) return { ok: false, msg: '保存 user.email 失败：' + String(r2.errText || r2.err.message).slice(0, 160) };
-  return { ok: true, msg: 'Git 身份已保存：' + n + ' <' + e + '>' };
+// v0.10.3「测试连通」双平台逐行文案（纯函数）
+function formatSshProbeLine(platform, r) {
+  const name = platformName(platform);
+  if (r && r.ok) {
+    const u = sshAuthUser(r.greeting || '');
+    if (platform === 'github') {
+      return 'GitHub：已认证为 ' + (u || r.greeting || '') + '（' + Math.max(0, Math.round(Number(r.ms) || 0)) + ' ms）' + (r.via443 ? '（经 443 端口）成功' : '');
+    }
+    return 'Gitee：已认证为 ' + (u || r.greeting || '');
+  }
+  return name + '：连接失败：' + ((r && r.msg) || '未知错误') + ((r && r.detail) ? '｜' + r.detail : '');
 }
-// 解析 `ssh -T git@github.com` 的输出：GitHub 成功时 exit code 非 0，但输出含 "Hi USERNAME! You've successfully authenticated..."
-function parseSshAuth(output) {
-  const t = String(output || '');
-  const hi = t.match(/Hi\s+([^\s!]+)\s*!/);
-  if (hi) return { ok: true, greeting: 'Hi ' + hi[1] + '!' };
-  if (/successfully authenticated/i.test(t)) return { ok: true, greeting: 'successfully authenticated' };
-  return { ok: false, greeting: '' };
+function sshShouldFallback443(r) {
+  const t = ((r && r.errText) || '') + '\n' + ((r && r.msg) || '') + '\n' + ((r && r.detail) || '');
+  if (/Permission denied \(publickey|Authentication failed|Host key verification failed|REMOTE HOST IDENTIFICATION/i.test(t)) return false;
+  return !!(r && (r.timeout || r.errCode === 'ETIMEDOUT' || /timed? ?out|Connection refused|Failed to connect|Network is unreachable|No route to host|Connection timed out|Connection reset|Connection closed/i.test(t)));
 }
-// 实际跑 `ssh -o BatchMode=yes -o ConnectTimeout=10 -T git@github.com`（只用于远程是 GitHub SSH 时，由「测连通」附带调用）
-function sshProbeGithub() {
+function sshProbeOnce(host, port) {
   return new Promise(res => {
-    execFile('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-T', 'git@github.com'], { timeout: 14000, env: gitEnv() }, (err, stdout, stderr) => {
+    const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=accept-new'];
+    if (port) args.push('-p', String(port));
+    args.push('-T', 'git@' + host);
+    execFile('ssh', args, { timeout: 14000, env: gitEnv() }, (err, stdout, stderr) => {
       const combined = String(stdout || '') + '\n' + String(stderr || '');
       const parsed = parseSshAuth(combined);
-      if (parsed.ok) return res({ ok: true, greeting: parsed.greeting, msg: parsed.greeting });
-      const r = { err: err || new Error('ssh failed'), errText: String(stderr || '') };
-      const key = gitStderrKeyLine(r.errText || (err && err.message) || '');
-      res({ ok: false, greeting: '', msg: gitTestHint('git@github.com:u/r.git', r).slice(0, 220), detail: key });
+      if (parsed.ok) return res({ ok: true, greeting: parsed.greeting, user: sshAuthUser(parsed.greeting) || '', msg: parsed.greeting });
+      const errText = String(stderr || '') + (stdout ? '\n' + String(stdout) : '');
+      const fake = { err: err || new Error('ssh failed'), errText };
+      const key = gitStderrKeyLine(errText || (err && err.message) || '');
+      res({ ok: false, greeting: '', user: '', msg: gitTestHint('git@' + host + ':u/r.git', fake).slice(0, 260), detail: key, errText, errCode: err && err.code, timeout: !!(err && (err.killed || err.code === 'ETIMEDOUT')) });
     });
   });
+}
+// 探测某平台 SSH 身份；GitHub 22 端口连不上时自动改试 ssh.github.com:443 并自动写 ~/.ssh/config 443 标记块
+async function sshProbePlatform(platform) {
+  const pl = platform === 'gitee' ? 'gitee' : 'github';
+  const t0 = Date.now();
+  let r = await sshProbeOnce(platformHost(pl), 0);
+  r.platform = pl;
+  if (r.ok) { r.ms = Date.now() - t0; return r; }
+  if (pl === 'github' && sshShouldFallback443(r)) {
+    const r2 = await sshProbeOnce('ssh.github.com', 443);
+    const ms = Date.now() - t0;
+    if (r2.ok) {
+      const cfg = sshSet443(true);
+      return Object.assign({}, r2, { platform: pl, ms, via443: true, config443: !!(cfg && cfg.ok) });
+    }
+    return Object.assign({}, r2, { platform: pl, ms, via443Tried: true, msg: '22 端口连不上，443 端口也失败：' + r2.msg, detail: r2.detail || r.detail });
+  }
+  r.ms = Date.now() - t0;
+  return r;
+}
+async function sshProbeAll() {
+  const [github, gitee] = await Promise.all([sshProbePlatform('github'), sshProbePlatform('gitee')]);
+  return { github, gitee, ok: !!(github.ok && gitee.ok), okAny: !!(github.ok || gitee.ok), text: formatSshProbeLine('github', github) + '\n' + formatSshProbeLine('gitee', gitee) };
+}
+function sshProbeGithub() { return sshProbePlatform('github'); }
+async function gitReadIdentity(scope, root) {
+  const local = scope === 'local';
+  if (local && !root) return { name: '', email: '', ok: false };
+  const cwd = local ? root : os.homedir();
+  const flag = local ? '--local' : '--global';
+  const [nm, em] = await Promise.all([gitExec(['config', flag, '--get', 'user.name'], cwd), gitExec(['config', flag, '--get', 'user.email'], cwd)]);
+  const id = { name: nm.err ? '' : nm.out.trim(), email: em.err ? '' : em.out.trim() };
+  id.ok = !!(id.name && id.email);
+  return id;
+}
+// v0.10.3：设置账户（scope=global 写 ~/.gitconfig 本机所有仓库；scope=local 写当前仓库 .git/config）
+async function gitSetIdentity(name, email, scope, root) {
+  const n = String(name === undefined || name === null ? '' : name).trim();
+  const e = String(email === undefined || email === null ? '' : email).trim();
+  const sc = scope === 'local' ? 'local' : 'global';
+  if (!n) return { ok: false, msg: 'user.name 不能为空' };
+  if (!/^[^\s@]+@[^\s@]+$/.test(e)) return { ok: false, msg: 'user.email 格式不对（示例 you@example.com）' };
+  if (sc === 'local') {
+    if (!root) return { ok: false, msg: '请先打开一个 Git 仓库，再设置本项目身份（git config --local）' };
+    const inside = await gitExec(['rev-parse', '--is-inside-work-tree'], root);
+    if (inside.err || inside.out !== 'true') return { ok: false, msg: '当前工作区不是 Git 仓库，不能设置本项目身份（git config --local）' };
+  }
+  const flag = sc === 'local' ? '--local' : '--global';
+  const cwd = sc === 'local' ? root : os.homedir();
+  const r1 = await gitExec(['config', flag, 'user.name', n], cwd);
+  if (r1.err) return { ok: false, msg: '保存 user.name 失败：' + String(r1.errText || r1.err.message).slice(0, 160) };
+  const r2 = await gitExec(['config', flag, 'user.email', e], cwd);
+  if (r2.err) return { ok: false, msg: '保存 user.email 失败：' + String(r2.errText || r2.err.message).slice(0, 160) };
+  return { ok: true, scope: sc, msg: sc === 'local' ? ('本项目 Git 身份已保存：' + n + ' <' + e + '>（仅当前仓库）') : ('全局 Git 身份已保存：' + n + ' <' + e + '>（本机所有仓库）') };
 }
 async function gitState() {
   const root = wsRoot();
   const sshKeys = sshKeyStatus();
-  const readIdent = async () => {
-    const [nm0, em0] = await Promise.all([gitExec(['config', '--global', '--get', 'user.name'], os.homedir()), gitExec(['config', '--global', '--get', 'user.email'], os.homedir())]);
-    const id0 = { name: nm0.err ? '' : nm0.out.trim(), email: em0.err ? '' : em0.out.trim() };
-    id0.ok = !!(id0.name && id0.email);
-    return id0;
-  };
-  if (!root) return { noWs: true, remote: null, remoteProto: '', remoteProtoLabel: '', remoteIsGithub: false, githubSshSuggested: '', identity: await readIdent(), sshKeys, version: EXT_VERSION };
+  const identityGlobal = await gitReadIdentity('global');
+  const emptyLocal = { name: '', email: '', ok: false };
+  if (!root) return { noWs: true, root: null, isRepo: false, remote: null, remoteProto: '', remoteProtoLabel: '', remotePlatform: '', remoteIsGithub: false, remoteIsGitee: false, githubSshSuggested: '', sshSuggested: '', identity: Object.assign({}, identityGlobal), identityGlobal, identityLocal: emptyLocal, sshKeys, version: EXT_VERSION };
   const inside = await gitExec(['rev-parse', '--is-inside-work-tree'], root);
-  if (inside.err || inside.out !== 'true') return { root, isRepo: false, remote: null, remoteProto: '', remoteProtoLabel: '', remoteIsGithub: false, githubSshSuggested: '', identity: await readIdent(), sshKeys, version: EXT_VERSION };
-  const [br, head, st, rem, up, lg, brs, sta, nm, em] = await Promise.all([
+  if (inside.err || inside.out !== 'true') return { root, isRepo: false, remote: null, remoteProto: '', remoteProtoLabel: '', remotePlatform: '', remoteIsGithub: false, remoteIsGitee: false, githubSshSuggested: '', sshSuggested: '', identity: Object.assign({}, identityGlobal), identityGlobal, identityLocal: emptyLocal, sshKeys, version: EXT_VERSION };
+  const [br, head, st, rem, up, lg, brs, sta, identityLocal] = await Promise.all([
     gitExec(['branch', '--show-current'], root),
     gitExec(['log', '-1', '--format=%h%x1f%s%x1f%an%x1f%ar'], root),
     gitExec(['status', '--porcelain=v1'], root),
@@ -1321,8 +1442,7 @@ async function gitState() {
     gitExec(['log', '-20', '--format=%h%x1f%s%x1f%an%x1f%ar'], root),
     gitExec(['for-each-ref', '--format=%(refname:short)', 'refs/heads'], root),
     gitExec(['stash', 'list', '--format=%gd%x1f%s'], root),
-    gitExec(['config', '--global', '--get', 'user.name'], os.homedir()),
-    gitExec(['config', '--global', '--get', 'user.email'], os.homedir())
+    gitReadIdentity('local', root)
   ]);
   let remote = null;
   for (const line of rem.out.split('\n')) {
@@ -1331,19 +1451,24 @@ async function gitState() {
   }
   const hp = head.err ? null : head.out.split('\x1f');
   const upParts = up.err ? null : up.out.split(/\s+/);
-  const identity = { name: nm.err ? '' : nm.out.trim(), email: em.err ? '' : em.out.trim() };
+  // 当前生效身份：本项目（local）优先，否则全局（global）；两个作用域分别回传供面板显示
+  const identity = { name: identityLocal.name || identityGlobal.name, email: identityLocal.email || identityGlobal.email };
   identity.ok = !!(identity.name && identity.email);
   const proto = remote ? remoteProtocol(remote.url) : '';
+  const platform = remote ? remotePlatformFromUrl(remote.url) : '';
+  const sshSuggested = remote ? httpsToSshFor(remote.url) : '';
   return {
     root, isRepo: true,
     branch: br.out || '(detached)',
     head: hp ? { hash: hp[0], subject: hp[1], author: hp[2], when: hp[3] } : null,
     remote, repoName: remote ? repoNameFromUrl(remote.url) : repoNameFromUrl(root),
-    // v0.9.3：远程连到哪里 / SSH 密钥 / Git 身份 / 当前扩展版本（供 Git 面板「远程 / SSH / GitHub 连接」块显示）
     remoteProto: proto, remoteProtoLabel: remoteProtocolLabel(proto),
-    remoteIsGithub: remote ? (isGithubHttpsUrl(remote.url) || isGithubSshUrl(remote.url)) : false,
-    githubSshSuggested: remote ? githubHttpsToSsh(remote.url) : '',
-    identity, sshKeys, version: EXT_VERSION,
+    remotePlatform: platform,
+    remoteIsGithub: platform === 'github',
+    remoteIsGitee: platform === 'gitee',
+    githubSshSuggested: platform === 'github' ? sshSuggested : '',
+    sshSuggested,
+    identity, identityGlobal, identityLocal, sshKeys, version: EXT_VERSION,
     ahead: upParts ? +upParts[0] : null, behind: upParts ? +upParts[1] : null,
     status: st.out ? st.out.split('\n').map(l => ({ xy: l.slice(0, 2), path: l.slice(3) })) : [],
     log: lg.err ? [] : lg.out.split('\n').map(l => { const p = l.split('\x1f'); return { hash: p[0], subject: p[1], author: p[2], when: p[3] }; }),
@@ -1372,13 +1497,19 @@ function gitTestHint(url, r) {
   const all = errText + '\n' + emsg;
   const isTimeout = !!((r && r.err) && (r.err.killed || code === 'ETIMEDOUT' || /ETIMEDOUT|timed? ?out/i.test(all)));
   const isHttps = /^https?:\/\//i.test(String(url || ''));
+  const hostMatch = String(url || '').match(/^(?:https?:\/\/|ssh:\/\/|git@)(?:www\.)?([^\/:\s]+)/i);
+  const host = hostMatch ? hostMatch[1].toLowerCase() : '';
+  const isGitee = host === 'gitee.com';
   const hints = [];
-  if (isTimeout) hints.push('连接超时：检查网络，校园 Wi-Fi 可能拦截 22 端口，可切 5G 再试；也可在 ~/.ssh/config 让 github.com 走 ssh.github.com:443（Host github.com / HostName ssh.github.com / Port 443 / User git）');
+  if (isTimeout) {
+    if (isGitee) hints.push('连接超时：检查网络，Gitee 22 端口可能被拦截，可切 5G/换网络再试');
+    else hints.push('连接超时：检查网络，校园 Wi-Fi 可能拦截 22 端口，可切 5G 再试；也可在 ~/.ssh/config 让 github.com 走 ssh.github.com:443（Host github.com / HostName ssh.github.com / Port 443 / User git）');
+  }
   if (/Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/i.test(all)) hints.push('主机指纹校验失败：在 Termux 执行 ssh-keygen -R github.com（或对应主机）清除旧记录后重试');
   if (/Permission denied \(publickey|Permission denied, please try again|Authentication failed|could not read Username/i.test(all)) hints.push('SSH/账号认证失败：确认已把 ~/.ssh/id_ed25519.pub 加入 GitHub/Gitee；没有密钥可在 Termux 执行 ssh-keygen -t ed25519 生成');
   if (/Could not resolve host|Name or service not known|Network is unreachable|Connection refused|Failed to connect/i.test(all)) hints.push('网络/DNS 解析失败：检查是否联网、远程地址是否写对');
   if (/Repository not found|not found|does not appear to be a git repository|No such file or directory/i.test(all)) hints.push('仓库不存在或无权限：核对 URL 与账号权限（私有仓库需 SSH 密钥或令牌）');
-  if (isHttps) hints.push('HTTPS 需要账号令牌，建议点「改远程」换成 SSH 地址 git@github.com:用户名/仓库.git');
+  if (isHttps) hints.push(isGitee ? 'Gitee HTTPS 需要账号密码/令牌，建议点「改远程」换成 SSH 地址 git@gitee.com:用户名/仓库.git' : 'HTTPS 需要账号令牌，建议点「改远程」换成 SSH 地址 git@github.com:用户名/仓库.git');
   if (!hints.length) hints.push('检查网络、远程地址与 SSH 密钥，或点「改远程」确认地址');
   return Array.from(new Set(hints)).join('；');
 }
@@ -1392,14 +1523,17 @@ async function gitTest() {
   gitTesting = true;
   const t0 = Date.now();
   try {
-    // v0.9.3：远程是 GitHub SSH 时顺带跑 `ssh -T git@github.com` 取 SSH 身份（exit code 非 0 但输出 Hi xxx! 也算成功）
-    const ghSsh = isGithubSshUrl(s.remote.url);
+    // v0.10.3：远程是 GitHub / Gitee SSH 时顺带探测对应平台 SSH 身份；GitHub 22 不通自动改试 443
+    const sshPlat = isGithubSshUrl(s.remote.url) ? 'github' : (isGiteeSshUrl(s.remote.url) ? 'gitee' : '');
     const [r, sshInfo] = await Promise.all([
       gitExec(['ls-remote', s.remote.name, 'HEAD'], s.root, 28000),
-      ghSsh ? sshProbeGithub() : Promise.resolve(null)
+      sshPlat ? sshProbePlatform(sshPlat) : Promise.resolve(null)
     ]);
     const ms = Date.now() - t0;
-    const sshText = sshInfo ? (sshInfo.ok ? ('SSH 身份：' + sshInfo.greeting) : ('SSH 检查：' + sshInfo.msg + (sshInfo.detail ? '｜' + sshInfo.detail : ''))) : '';
+    const sshText = sshInfo
+      ? (sshInfo.ok ? ('SSH 身份（' + platformName(sshPlat) + '）：' + (sshInfo.user ? ('已认证为 ' + sshInfo.user) : sshInfo.greeting))
+        : ('SSH 检查（' + platformName(sshPlat) + '）：' + sshInfo.msg + (sshInfo.detail ? '｜' + sshInfo.detail : '') + (sshInfo.via443Tried ? '（已自动改试 443 端口）' : '')))
+      : '';
     if (!r.err) { postGit({ type: 'conn', ok: true, ms, msg: '远程可达', ssh: sshInfo, sshText }); return; }
     const hint = gitTestHint(s.remote.url, r);
     const key = gitStderrKeyLine(r.errText || r.err.message || '');
@@ -1463,17 +1597,18 @@ async function gitOp(m) {
     }
     case 'checkout': return run(['checkout', String(m.name || '')], '已切换分支');
     case 'remoteSet': {
-      const url = normalizeGitUrl(String(m.url === undefined || m.url === null ? '' : m.url).trim(), m.proto);
+      const url = normalizeGitUrl(String(m.url === undefined || m.url === null ? '' : m.url).trim(), m.proto, m.platform || 'github');
       if (!url) return postGit({ type: 'error', msg: '远程仓库 URL 不能为空（输入后点确定或按回车）' });
-      if (!gitValidRemoteUrl(url)) return postGit({ type: 'error', msg: 'URL 格式不对：示例 git@github.com:用户名/仓库.git、https://github.com/用户名/仓库.git 或本地路径 /path/to/repo.git' });
+      if (!gitValidRemoteUrl(url)) return postGit({ type: 'error', msg: 'URL 格式不对：示例 git@github.com:用户名/仓库.git、git@gitee.com:用户名/仓库.git、https://github.com/用户名/仓库.git 或本地路径 /path/to/repo.git' });
       const has = await gitExec(['remote', 'get-url', 'origin'], root);
       const r = has.err ? await run(['remote', 'add', 'origin', url], '已添加远程 origin') : await run(['remote', 'set-url', 'origin', url], '已更新远程 origin');
       if (!r.err) {
         postGit({ type: 'ovClose' });
-        // v0.9.3：保存远程时若是 GitHub HTTPS，也给出「需令牌 PAT / 建议换 SSH」提醒
-        if (isGithubHttpsUrl(url)) {
-          const ssh = githubHttpsToSsh(url);
-          const tip = 'GitHub HTTPS 需用户名+个人令牌 PAT；建议改用 SSH 地址 ' + ssh;
+        // v0.10.3：GitHub / Gitee HTTPS 都提示「需令牌 / 建议换 SSH」
+        const ssh = httpsToSshFor(url);
+        if (ssh) {
+          const plName = platformName(remotePlatformFromUrl(url));
+          const tip = plName === 'Gitee' ? ('Gitee HTTPS 需用户名+密码/私人令牌；建议改用 SSH 地址 ' + ssh) : ('GitHub HTTPS 需用户名+个人令牌 PAT；建议改用 SSH 地址 ' + ssh);
           postGit({ type: 'toast', msg: '提醒：' + tip });
         }
       }
@@ -1497,9 +1632,9 @@ async function gitOp(m) {
       return;
     }
     case 'clone': {
-      const url = normalizeGitUrl(String(m.url === undefined || m.url === null ? '' : m.url).trim(), m.proto);
+      const url = normalizeGitUrl(String(m.url === undefined || m.url === null ? '' : m.url).trim(), m.proto, m.platform || 'github');
       if (!url) return postGit({ type: 'error', msg: '仓库 URL 不能为空（输入后点确定或按回车）' });
-      if (!gitValidRemoteUrl(url)) return postGit({ type: 'error', msg: 'URL 格式不对：示例 https://github.com/用户名/仓库.git 或 git@github.com:用户名/仓库.git' });
+      if (!gitValidRemoteUrl(url)) return postGit({ type: 'error', msg: 'URL 格式不对：示例 https://github.com/用户名/仓库.git、https://gitee.com/用户名/仓库.git、git@github.com:用户名/仓库.git 或 git@gitee.com:用户名/仓库.git' });
       const destTxt = String(m.dest === undefined || m.dest === null ? '' : m.dest).trim();
       // 落点留空 → 工作区目录下 <仓库名>（默认工作区目录 ~/projects，即 ~/projects/<仓库名>）
       const target = destTxt ? path.resolve(expandHomePath(destTxt)) : path.join(wsRootAbs(), repoNameFromUrl(url));
@@ -1510,11 +1645,11 @@ async function gitOp(m) {
         postGit({ type: 'error', msg: ('克隆失败：' + hint + (key ? '｜' + key : '')).slice(0, 600) });
       } else {
         postGit({ type: 'ovClose' });
-        const ghHttps = isGithubHttpsUrl(url);
+        const ssh = httpsToSshFor(url);
         let note = '';
-        if (ghHttps) {
-          const ssh = githubHttpsToSsh(url);
-          note = '｜提醒：GitHub HTTPS 需用户名+个人令牌 PAT；后续 push 建议把远程换成 SSH 地址 ' + ssh;
+        if (ssh) {
+          const plName = platformName(remotePlatformFromUrl(url));
+          note = '｜提醒：' + (plName === 'Gitee' ? 'Gitee HTTPS 需用户名+密码/私人令牌' : 'GitHub HTTPS 需用户名+个人令牌 PAT') + '；后续 push 建议把远程换成 SSH 地址 ' + ssh;
         }
         // v0.9.3：不再用原生通知询问，改为面板内确认弹层（确定 = 打开新仓库，取消 = 留在当前）
         postGit({ type: 'cloneDone', path: target, text: '克隆完成：' + shortPath(target) + note });
@@ -1555,7 +1690,9 @@ function gitHtml(cspSource) {
  #gHostRow{opacity:.9}#gSshRow{opacity:.9}#gIdentRow{opacity:.9}
  #gSshBox{background:var(--vscode-textBlockQuote-background);border:1px solid var(--vscode-panel-border);border-radius:6px;padding:8px 10px;margin:4px 0 10px;font-size:12px;line-height:1.75}
  #gSshBox .connrow{display:flex;align-items:center;gap:6px;flex-wrap:wrap;word-break:break-all;margin:2px 0}
- #gSshConn{font-size:12px}
+ #gSshConn{font-size:12px;white-space:pre-line;line-height:1.7}
+ .sshMain{padding:8px 14px;font-size:13px;font-weight:600}
+ .sshSubLink{margin-top:2px}
  button:disabled{opacity:.55;cursor:default}
  #gchips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
  .chip{border:1px solid var(--vscode-panel-border);border-radius:10px;padding:2px 10px;font-size:12px;opacity:.9}
@@ -1590,15 +1727,16 @@ ${OV_CSS}
  <div id="gHostRow" class="connrow"></div>
  <div id="gSshRow" class="connrow"></div>
 </div>
-<h3>SSH 与 GitHub</h3>
+<h3>SSH 与 GitHub / Gitee</h3>
 <div id="gSshBox">
  <div id="gSshKey"></div>
  <div id="gSshPub" style="font-family:var(--vscode-editor-font-family);font-size:11px;word-break:break-all;opacity:.85"></div>
- <div class="connrow"><button id="bSshGen">生成 SSH 密钥</button><button id="bSshCopy">复制公钥</button><button id="bSshTest">测试 GitHub SSH</button><button id="bSsh443">GitHub 走 443 端口</button></div>
+ <div class="connrow"><button id="bSshGen" class="sshMain">生成密钥并复制</button><button id="bSshTest" class="sshMain">测试连通</button><button id="bIdSet" class="sshMain">设置账户</button></div>
  <div id="gSshConn" class="connrow"></div>
- <div id="gSshHint" style="opacity:.7">点「测试 GitHub SSH」成功后显示「已认证为 &lt;用户名&gt;」；「测连通」遇到 GitHub SSH 远程会显示「SSH 身份：Hi 用户名!」；失败会给出原因，并可点「GitHub 走 443 端口」。</div>
+ <div id="gSshHint" style="opacity:.7">「生成密钥并复制」：无密钥时生成 ~/.ssh/id_ed25519 并自动复制公钥；已有密钥不覆盖，直接复制公钥——粘贴到 GitHub / Gitee 的 SSH 公钥设置页。「测试连通」同时测试 GitHub 与 Gitee SSH 并分别显示结果（已认证为 &lt;用户名&gt;）；GitHub 22 端口不通时自动改试 ssh.github.com:443 并标注「（经 443 端口）成功」。「设置账户」可设置全局（git config --global）或本项目（git config --local）的 user.name / user.email。</div>
+ <div id="gSsh443Row" class="connrow sshSubLink" style="display:none"><button id="bSsh443Undo" class="link">撤销 GitHub 443 配置</button></div>
  <div id="gIdentRow" class="connrow"></div>
- <div class="connrow"><button id="bIdSet">设置 Git 身份</button></div>
+ <div id="gIdentLocal" class="connrow"></div>
 </div><div id="gchips"></div><div id="gNoRepo" style="display:none">当前工作区不是 Git 仓库：可点「初始化」新建，或点「克隆」拉取远程仓库。</div>
 <h3>工作区改动（点击看 diff）</h3>
 <table><thead><tr><th>状态</th><th>文件</th></tr></thead><tbody id="gStatus"></tbody></table>
@@ -1625,6 +1763,26 @@ function ovOpenF(title, hint, fields, cb){
   fields.forEach(f => {
     const row = el('div', 'ovRow');
     if (f.label){ const lab = el('label', '', f.label); lab.htmlFor = 'ovf_' + f.key; row.appendChild(lab); }
+    if (f.type === 'radio') {
+      const grp = el('div', 'ovRadios'); grp.id = 'ovf_' + f.key;
+      const opts = f.options || [];
+      const firstVal = opts.length ? (typeof opts[0] === 'string' ? opts[0] : opts[0].v) : '';
+      const initVal = f.value !== undefined ? f.value : firstVal;
+      opts.forEach(o => {
+        const val = typeof o === 'string' ? o : o.v;
+        const txt = typeof o === 'string' ? o : o.t;
+        const dis = typeof o === 'object' && !!o.disabled;
+        const lab = el('label', 'ovRadio' + (dis ? ' disabled' : ''));
+        const r = el('input'); r.type = 'radio'; r.name = 'ovr_' + f.key; r.value = val; r.disabled = dis; r.checked = (val === initVal);
+        r.dataset.key = f.key;
+        r.addEventListener('change', () => { $('ovErr').textContent = ''; updateGhTip(); });
+        lab.appendChild(r);
+        const wrap = el('span', 'ovRadioTxt'); wrap.appendChild(el('b', '', txt));
+        if (typeof o === 'object' && o.d) wrap.appendChild(el('small', '', o.d));
+        lab.appendChild(wrap); grp.appendChild(lab);
+      });
+      row.appendChild(grp); box.appendChild(row); return;
+    }
     let inp;
     if (f.type === 'select' || f.type === 'proto') {
       inp = el('select');
@@ -1651,37 +1809,49 @@ function ovOpenF(title, hint, fields, cb){
 }
 function ovOpen(title, hint, value, password, cb){ ovOpenF(title, hint, [{ key: 'v', value: value || '', password: !!password }], vals => cb(vals.v)); }
 function ovClose(){ $('ov').classList.remove('show'); ovCb = null; ovBusy = false; ovPendingEnter = false; const tip = $('ovTip'); if (tip) { tip.style.display = 'none'; tip.textContent = ''; } }
-// v0.9.3：GitHub HTTPS → 弹层内实时提示「需用户名+个人令牌 PAT；建议用 SSH」+「换成 SSH 地址」一键改写输入框
-function ghHttpsToSsh(raw){
-  const m = String(raw || '').trim().match(/^https?:\\/\\/(?:www\\.)?github\\.com\\/([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+)\\/?$/i);
-  if (!m) return '';
-  const repo = m[2].replace(/\\.git$/i, '');
-  return repo ? ('git@github.com:' + m[1] + '/' + repo + '.git') : '';
-}
-function ghExtract(raw){
+// v0.10.3：GitHub / Gitee 通用地址解析/拼装 + 弹层实时提示（平台由单选 platform 决定或由完整 URL 主机名识别）
+function repoExtract(raw, platform){
   const t = String(raw || '').trim();
-  const pats = [/^https?:\\/\\/(?:www\\.)?github\\.com\\/([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+?)(?:\\.git)?\\/?$/i, /^git@github\\.com:([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+?)(?:\\.git)?\\/?$/i, /^ssh:\\/\\/(?:[^@\\s]+@)?github\\.com(?::\\d+)?\\/([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+?)(?:\\.git)?\\/?$/i, /^([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+?)(?:\\.git)?\\/?$/];
-  for (const re of pats) { const m = t.match(re); if (m && m[1] && m[2]) return { owner: m[1], repo: m[2] }; }
+  const pats = [
+    /^https?:\\/\\/(?:www\\.)?(github|gitee)\\.com\\/([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+?)(?:\\.git)?\\/?$/i,
+    /^git@(github|gitee)\\.com:([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+?)(?:\\.git)?\\/?$/i,
+    /^ssh:\\/\\/(?:[^@\\s]+@)?(github|gitee)\\.com(?::\\d+)?\\/([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+?)(?:\\.git)?\\/?$/i
+  ];
+  for (const re of pats) { const m = t.match(re); if (m && m[2] && m[3]) return { owner: m[2], repo: m[3], platform: m[1].toLowerCase() }; }
+  const sm = t.match(/^([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+?)(?:\\.git)?\\/?$/);
+  if (sm && sm[1] && sm[2]) return { owner: sm[1], repo: sm[2], platform: platform === 'gitee' ? 'gitee' : 'github' };
   return null;
 }
-function ghBuild(r, proto){ return r ? (proto === 'https' ? ('https://github.com/' + r.owner + '/' + r.repo + '.git') : ('git@github.com:' + r.owner + '/' + r.repo + '.git')) : ''; }
-function ghAutoConvert(raw, proto){ const r = ghExtract(raw); return r ? ghBuild(r, proto) : raw; }
+function repoBuild(r, proto, platform){
+  if (!r) return '';
+  const pl = (r.platform === 'gitee' || r.platform === 'github') ? r.platform : (platform === 'gitee' ? 'gitee' : 'github');
+  const host = pl === 'gitee' ? 'gitee.com' : 'github.com';
+  return proto === 'https' ? ('https://' + host + '/' + r.owner + '/' + r.repo + '.git') : ('git@' + host + ':' + r.owner + '/' + r.repo + '.git');
+}
+function repoAutoConvert(raw, proto, platform){ const r = repoExtract(raw, platform); return r ? repoBuild(r, proto, platform) : raw; }
+function ghExtract(raw){ return repoExtract(raw, 'github'); }
+function ghBuild(r, proto){ return repoBuild(r, proto, 'github'); }
+function ghAutoConvert(raw, proto){ return repoAutoConvert(raw, proto, 'github'); }
 function updateGhTip(){
   const tip = $('ovTip'); if (!tip) return;
   const inp = $('ovf_url') || $('ovf_v');
   const sel = $('ovf_proto');
   if (!inp || !$('ov').classList.contains('show')) { tip.style.display = 'none'; tip.textContent = ''; return; }
-  const r = ghExtract(inp.value);
+  const plEl = document.querySelector('input[name="ovr_platform"]:checked');
+  const platform = plEl ? plEl.value : 'github';
+  const r = repoExtract(inp.value, platform);
   if (!r) { tip.style.display = 'none'; tip.textContent = ''; return; }
   const proto = sel ? sel.value : 'ssh';
-  const target = ghBuild(r, proto);
+  const pl = r.platform || platform;
+  const plName = pl === 'gitee' ? 'Gitee' : 'GitHub';
+  const target = repoBuild(r, proto, platform);
   const hasSsh = !!(gsCur && gsCur.sshKeys && gsCur.sshKeys.hasKey);
   tip.style.display = 'block'; tip.textContent = '';
-  if (sel) tip.appendChild(el('div', '', '按当前协议（' + (proto === 'ssh' ? 'SSH' : 'HTTPS') + '）将使用：' + target + (hasSsh && proto === 'https' ? '（检测到本机 SSH 密钥，建议走 SSH）' : '')));
+  if (sel) tip.appendChild(el('div', '', '平台：' + plName + '；按当前协议（' + (proto === 'ssh' ? 'SSH' : 'HTTPS') + '）将使用：' + target + (hasSsh && proto === 'https' ? '（检测到本机 SSH 密钥，建议走 SSH）' : '')));
   if (proto === 'https') {
-    tip.appendChild(el('div', '', 'GitHub HTTPS 需用户名+个人令牌 PAT；' + (hasSsh ? '本机已配 SSH，建议用 ' : '建议用 ') + ghBuild(r, 'ssh')));
+    tip.appendChild(el('div', '', (pl === 'gitee' ? 'Gitee HTTPS 需用户名+密码/私人令牌；' : 'GitHub HTTPS 需用户名+个人令牌 PAT；') + (hasSsh ? '本机已配 SSH，建议用 ' : '建议用 ') + repoBuild(r, 'ssh', platform)));
     const btn = el('button', '', '换成 SSH 地址'); btn.type = 'button'; btn.id = 'bGToSsh';
-    btn.onclick = () => { if (sel) sel.value = 'ssh'; inp.value = ghBuild(r, 'ssh'); inp.dispatchEvent(new Event('input', { bubbles: true })); };
+    btn.onclick = () => { if (sel) sel.value = 'ssh'; inp.value = repoBuild(r, 'ssh', platform); inp.dispatchEvent(new Event('input', { bubbles: true })); };
     tip.appendChild(btn);
   }
 }
@@ -1692,9 +1862,13 @@ function ovErr(msg){ $('ovErr').textContent = msg || ''; ovBusy = false; }
 function ovSubmit(){
   if (ovBusy || !$('ov').classList.contains('show')) return;
   ovBusy = true; $('ovErr').textContent = '';
-  const o = {}; $('ovFields').querySelectorAll('[data-key]').forEach(x => { o[x.dataset.key] = x.value; });
-  // v0.9.3：按所选协议自动归一化 GitHub 简写/地址（owner/repo → SSH 或 HTTPS；HTTPS ↔ SSH 互转）
-  if (o.proto && o.url !== undefined) o.url = ghAutoConvert(o.url, o.proto);
+  const o = {};
+  $('ovFields').querySelectorAll('[data-key]').forEach(x => {
+    if (x.type === 'radio') { if (x.checked) o[x.dataset.key] = x.value; }
+    else o[x.dataset.key] = x.value;
+  });
+  // v0.10.3：按所选平台+协议自动归一化简写/地址（GitHub/Gitee owner/repo → SSH 或 HTTPS；HTTPS ↔ SSH 互转）
+  if (o.proto && o.url !== undefined) o.url = repoAutoConvert(o.url, o.proto, o.platform || 'github');
   try { ovCb(o); } catch (e) { ovErr(String(e && e.message || e)); }
 }
 $('ovForm').addEventListener('submit', e => { e.preventDefault(); ovSubmit(); });
@@ -1710,10 +1884,12 @@ function renderRemote(s){
     no.style.display = 'none'; rr.style.display = '';
     rr.appendChild(el('span', 'badge ' + protoCls(s.remoteProto), s.remoteProtoLabel || '其他'));
     rr.appendChild(el('span', 'url', s.remote.name + ' → ' + s.remote.url));
+    const isGitee = !!s.remoteIsGitee, isGithub = !!s.remoteIsGithub;
+    const plName = isGitee ? 'Gitee' : (isGithub ? 'GitHub' : '');
     $('gHostRow').textContent = s.remoteProto === 'ssh'
-      ? (s.remoteIsGithub ? ('GitHub 连接：SSH（' + s.remote.url + '）；点「测连通」可看 SSH 身份') : '远程协议：SSH')
+      ? (plName ? (plName + ' 连接：SSH（' + s.remote.url + '）；点「测连通」可看 SSH 身份') : '远程协议：SSH')
       : (s.remoteProto === 'https'
-        ? (s.remoteIsGithub ? ('GitHub 连接：HTTPS（需用户名+个人令牌 PAT）；建议改远程换成 SSH：' + (s.githubSshSuggested || 'git@github.com:OWNER/REPO.git')) : '远程协议：HTTPS（需账号令牌/密码）')
+        ? (plName ? (plName + ' 连接：HTTPS（' + (isGitee ? '需用户名+密码/令牌' : '需用户名+个人令牌 PAT') + '）；建议改远程换成 SSH：' + (s.sshSuggested || (isGitee ? 'git@gitee.com:OWNER/REPO.git' : 'git@github.com:OWNER/REPO.git'))) : '远程协议：HTTPS（需账号令牌/密码）')
         : (s.remoteProto === 'local' ? '远程协议：本地路径（不走网络，可直接「测连通」）' : ('远程协议：' + (s.remoteProtoLabel || '其他'))));
   } else if (s.isRepo) {
     rr.style.display = 'none'; no.style.display = '';
@@ -1723,16 +1899,19 @@ function renderRemote(s){
     $('gHostRow').textContent = '';
   }
   const k = s.sshKeys || {};
-  $('gSshRow').textContent = 'SSH 密钥：' + (k.summary || '未检测到 ~/.ssh/id_ed25519（可点下方「生成 SSH 密钥」）');
+  $('gSshRow').textContent = 'SSH 密钥：' + (k.summary || '未检测到 ~/.ssh/id_ed25519（可点下方「生成密钥并复制」）');
   const pub = k.pub || {};
-  $('gSshKey').textContent = 'SSH 密钥：' + (k.summary || '未检测到 ~/.ssh/id_ed25519（可点「生成 SSH 密钥」）');
-  $('gSshPub').textContent = pub.exists ? ('公钥指纹/短摘要：' + pub.fingerprint + '｜' + pub.pubPath + '｜' + pub.preview) : '公钥：未找到 ~/.ssh/id_ed25519.pub（无密钥时点「生成 SSH 密钥」；生成后点「复制公钥」加到 GitHub → Settings → SSH and GPG keys）';
-  $('bSshGen').style.display = k.hasKey ? 'none' : '';
-  $('bSshCopy').disabled = !pub.exists;
+  $('gSshKey').textContent = 'SSH 密钥：' + (k.summary || '未检测到 ~/.ssh/id_ed25519（可点「生成密钥并复制」）');
+  $('gSshPub').textContent = pub.exists ? ('公钥指纹/短摘要：' + pub.fingerprint + '｜' + pub.pubPath + '｜' + pub.preview + '（可粘贴到 GitHub / Gitee 的 SSH 公钥设置页）') : '公钥：未找到 ~/.ssh/id_ed25519.pub（点「生成密钥并复制」一次完成生成+复制，再粘贴到 GitHub / Gitee 的 SSH 公钥设置页）';
+  const hasEd = !!(k.ed25519 || pub.exists);
+  const gb = $('bSshGen'); gb.disabled = false; gb.textContent = hasEd ? '复制公钥' : '生成密钥并复制';
+  const tb = $('bSshTest'); tb.disabled = false; tb.textContent = '测试连通';
   const en443 = !!(k.ssh443 && k.ssh443.enabled);
-  $('bSsh443').textContent = en443 ? '已启用 GitHub 443（点击撤销）' : 'GitHub 走 443 端口';
-  const id = s.identity || {};
-  $('gIdentRow').textContent = id.ok ? ('Git 身份：' + id.name + ' <' + id.email + '>') : 'Git 身份：未配置（点「设置 Git 身份」填 user.name / user.email，写入 git config --global）';
+  $('gSsh443Row').style.display = en443 ? '' : 'none';
+  const gid = s.identityGlobal || { ok: false };
+  const lid = s.identityLocal || { ok: false };
+  $('gIdentRow').textContent = gid.ok ? ('全局身份：' + gid.name + ' <' + gid.email + '>（git config --global，本机所有仓库）') : '全局身份：未配置（点「设置账户」填写 user.name / user.email）';
+  $('gIdentLocal').textContent = s.isRepo ? (lid.ok ? ('本项目身份：' + lid.name + ' <' + lid.email + '>（git config --local，仅当前仓库）') : '本项目身份：未配置（点「设置账户」选择「本项目」填写）') : '本项目身份：当前工作区不是 Git 仓库（仅可用全局身份）';
 }
 function render(s){
   gsCur = s;
@@ -1765,7 +1944,11 @@ window.addEventListener('message', e => { const m = e.data;
   if (m.type === 'gitState') render(m);
   else if (m.type === 'conn'){ const c = $('conn'); const base = m.ok ? ('✔ 连通正常 ' + m.ms + 'ms') : ('✘ 连通失败：' + m.msg); c.textContent = base + (m.sshText ? ' ｜ ' + m.sshText : ''); c.className = m.ok ? 'ok' : 'bad'; const tb = $('bGTest'); tb.disabled = false; tb.textContent = '测连通'; }
   else if (m.type === 'diffView'){ $('gDiff').textContent = '── ' + m.path + ' ──\\n' + m.text; $('gDiff').style.display = 'block'; }
-  else if (m.type === 'sshTest'){ const c = $('gSshConn'); c.textContent = m.text; c.style.color = m.ok ? 'var(--vscode-testing-iconPassed,#3fb950)' : 'var(--vscode-testing-iconFailed,#f85149)'; }
+  else if (m.type === 'sshTest'){
+    const c = $('gSshConn'); c.textContent = m.text || '';
+    c.style.color = m.ok ? 'var(--vscode-testing-iconPassed,#3fb950)' : (m.okAny ? 'var(--vscode-editorWarning-foreground,#d29922)' : 'var(--vscode-testing-iconFailed,#f85149)');
+    const tb = $('bSshTest'); tb.disabled = false; tb.textContent = '测试连通';
+  }
   else if (m.type === 'cloneDone'){ ovConfirm('克隆完成', m.text + ' 是否打开新仓库？', () => api.postMessage({ type: 'openFolder', path: m.path })); }
   else if (m.type === 'ovClose') ovClose();
   else if (m.type === 'toast') toast(m.msg);
@@ -1781,34 +1964,57 @@ $('bGBranchNew').onclick = () => ovOpen('新建分支','输入新分支名（如
 function openRemoteOv(){
   const cur = (gsCur && gsCur.remote) ? gsCur.remote.url : '';
   const defProto = (gsCur && gsCur.remoteProto) === 'https' ? 'https' : 'ssh';
-  ovOpenF('改远程（origin）','可选 SSH（推荐）/ HTTPS；填 GitHub 简写 owner/repo（如 Guzifeng0613/EditHere）或完整 URL，简写会按所选协议自动拼成 git@github.com:owner/repo.git 或 https://github.com/owner/repo.git。点确定或按回车。',[
+  const defPlatform = (gsCur && gsCur.remotePlatform === 'gitee') ? 'gitee' : 'github';
+  ovOpenF('改远程（origin）','可选平台 GitHub / Gitee 与协议 SSH（推荐）/ HTTPS；填 owner/repo 简写（如 Guzifeng0613/EditHere）或完整 URL，简写会按所选平台+协议自动拼成 git@github.com:owner/repo.git / git@gitee.com:owner/repo.git / https://github.com/owner/repo.git / https://gitee.com/owner/repo.git。点确定或按回车。',[
+    { key: 'platform', type: 'radio', label: '平台', value: defPlatform, options: [{ v: 'github', t: 'GitHub (github.com)' }, { v: 'gitee', t: 'Gitee (gitee.com)' }] },
     { key: 'proto', type: 'proto', label: '协议（有 SSH 密钥建议选 SSH）', value: defProto, options: [{ v: 'ssh', t: 'SSH（推荐）' }, { v: 'https', t: 'HTTPS（需令牌 PAT）' }] },
     { key: 'url', label: '仓库地址（owner/repo 简写或完整 URL）', value: cur }
-  ], vals => api.postMessage({ type: 'op', op: 'remoteSet', url: vals.url, proto: vals.proto }));
+  ], vals => api.postMessage({ type: 'op', op: 'remoteSet', url: vals.url, proto: vals.proto, platform: vals.platform || 'github' }));
   updateGhTip();
 }
 function openCloneOv(){
   const hasKey = !!(gsCur && gsCur.sshKeys && gsCur.sshKeys.hasKey);
   const defProto = hasKey ? 'ssh' : 'https';
-  ovOpenF('克隆仓库','仓库 URL（支持 owner/repo 简写或完整 URL）+ 落点目录（留空 = 工作区目录 <仓库名>，通常 ~/projects/<仓库名>）。' + (hasKey ? '检测到本机 SSH 密钥，默认走 SSH。' : '未检测到 SSH 密钥，默认 HTTPS（需用户名+个人令牌 PAT）。') + ' 点确定或按回车。',[
+  ovOpenF('克隆仓库','仓库 URL（支持 GitHub / Gitee 的 owner/repo 简写或完整 URL）+ 落点目录（留空 = 工作区目录 <仓库名>，通常 ~/projects/<仓库名>）。' + (hasKey ? '检测到本机 SSH 密钥，默认走 SSH。' : '未检测到 SSH 密钥，默认 HTTPS（需用户名+个人令牌 PAT）。') + ' 点确定或按回车。',[
+    { key: 'platform', type: 'radio', label: '平台', value: 'github', options: [{ v: 'github', t: 'GitHub (github.com)' }, { v: 'gitee', t: 'Gitee (gitee.com)' }] },
     { key: 'proto', type: 'proto', label: '协议', value: defProto, options: [{ v: 'ssh', t: 'SSH（推荐）' }, { v: 'https', t: 'HTTPS（需令牌 PAT）' }] },
     { key: 'url', label: '仓库 URL（owner/repo 或完整 URL）', value: '' },
     { key: 'dest', label: '克隆落点目录（留空用默认 ~/projects/<仓库名>）', value: '' }
-  ], vals => api.postMessage({ type: 'op', op: 'clone', url: vals.url, dest: vals.dest, proto: vals.proto }));
+  ], vals => api.postMessage({ type: 'op', op: 'clone', url: vals.url, dest: vals.dest, proto: vals.proto, platform: vals.platform || 'github' }));
   updateGhTip();
 }
 $('bGRemote').onclick = openRemoteOv; $('bGrEdit').onclick = openRemoteOv; $('bGrEdit2').onclick = openRemoteOv;
 $('bGClone').onclick = openCloneOv; $('bGrClone').onclick = openCloneOv; $('bGrClone2').onclick = openCloneOv;
 $('bGrCopy').onclick = () => api.postMessage({ type: 'op', op: 'copyUrl' });
 $('bGrDel').onclick = () => { const u = (gsCur && gsCur.remote) ? gsCur.remote.url : ''; ovConfirm('删除远程', '删除 origin（' + u + '）？只删除本地 git remote 配置，不删远程仓库和本地文件。', () => api.postMessage({ type: 'op', op: 'remoteRemove' })); };
-$('bSshGen').onclick = () => api.postMessage({ type: 'sshGenerate' });
-$('bSshCopy').onclick = () => api.postMessage({ type: 'sshCopyPub' });
-$('bSshTest').onclick = () => { $('gSshConn').textContent = '正在测试 ssh -T git@github.com …'; $('gSshConn').style.color = ''; api.postMessage({ type: 'sshTest' }); };
-$('bSsh443').onclick = () => api.postMessage({ type: 'sshToggle443' });
-$('bIdSet').onclick = () => { const id = (gsCur && gsCur.identity) || {}; ovOpenF('设置 Git 身份','写入 git config --global user.name / user.email（提交记录的作者信息；GitHub 可用 用户名 与 绑定的邮箱）。',[
-  { key: 'name', label: 'user.name（名字）', value: id.name || '' },
-  { key: 'email', label: 'user.email（邮箱）', value: id.email || '' }
-], vals => api.postMessage({ type: 'gitIdentitySet', name: vals.name, email: vals.email })); };
+$('bSshGen').onclick = () => {
+  const b = $('bSshGen'); if (b.disabled) return;
+  b.disabled = true; const old = b.textContent; b.textContent = '处理中…';
+  api.postMessage({ type: 'sshGenCopy' });
+  setTimeout(() => { if (b.textContent === '处理中…') { b.disabled = false; b.textContent = old; } }, 6000);
+};
+$('bSshTest').onclick = () => {
+  const tb = $('bSshTest'); if (tb.disabled) return;
+  tb.disabled = true; tb.textContent = '测试中…';
+  const c = $('gSshConn'); c.textContent = '正在测试 GitHub 与 Gitee 的 SSH 连通…'; c.style.color = '';
+  api.postMessage({ type: 'sshTest' });
+};
+$('bSsh443Undo').onclick = () => api.postMessage({ type: 'sshToggle443' });
+$('bIdSet').onclick = () => {
+  const g = (gsCur && gsCur.identityGlobal) || {};
+  const l = (gsCur && gsCur.identityLocal) || {};
+  const id = (gsCur && gsCur.identity) || {};
+  const isRepo = !!(gsCur && gsCur.isRepo);
+  const defScope = (isRepo && (l.name || l.email)) ? 'local' : 'global';
+  ovOpenF('设置账户（Git 提交身份）','提交到 GitHub / Gitee 都用这个作者身份。全局 = git config --global（本机所有仓库）；本项目 = git config --local（仅当前仓库）。',[
+    { key: 'scope', type: 'radio', label: '作用范围', value: defScope, options: [
+      { v: 'global', t: '全局', d: 'git config --global，本机所有仓库' },
+      { v: 'local', t: '本项目', d: isRepo ? 'git config --local，仅当前仓库' : '当前仓库不是 Git 仓库，不可用', disabled: !isRepo }
+    ] },
+    { key: 'name', label: 'user.name（用户名）', value: id.name || l.name || g.name || '' },
+    { key: 'email', label: 'user.email（邮箱）', value: id.email || l.email || g.email || '' }
+  ], vals => api.postMessage({ type: 'gitIdentitySet', name: vals.name, email: vals.email, scope: vals.scope || 'global' }));
+};
 api.postMessage({ type: 'ready' });
 </script></body></html>`;
 }
@@ -1824,24 +2030,31 @@ function openGitPanel() {
       else if (m.type === 'refresh') await refreshGit();
       else if (m.type === 'test') await gitTest();
       else if (m.type === 'op') await gitOp(m);
-      else if (m.type === 'sshGenerate') {
+      else if (m.type === 'sshGenCopy') {
+        // v0.10.3 单按钮：无密钥生成后立刻复制公钥；已有密钥不覆盖，直接复制公钥
+        const r = await sshGenerateAndCopy();
+        postGit({ type: r.ok ? 'toast' : 'error', msg: r.msg });
+        await refreshGit();
+      } else if (m.type === 'sshGenerate') {
         const r = await sshGenerateKey();
         postGit({ type: r.ok ? 'toast' : 'error', msg: r.msg });
         await refreshGit();
       } else if (m.type === 'sshCopyPub') {
         const info = sshPubInfo();
-        if (!info.pubText) return postGit({ type: 'error', msg: '没有 ~/.ssh/id_ed25519.pub 公钥可复制（先点「生成 SSH 密钥」）' });
+        if (!info.pubText) return postGit({ type: 'error', msg: '没有 ~/.ssh/id_ed25519.pub 公钥可复制（点「生成密钥并复制」）' });
         await vscode.env.clipboard.writeText(info.pubText);
-        postGit({ type: 'toast', msg: '公钥已复制：粘贴到 GitHub → Settings → SSH and GPG keys → New SSH key' });
+        postGit({ type: 'toast', msg: '公钥已复制：粘贴到 GitHub / Gitee 的 SSH 公钥设置页' });
       } else if (m.type === 'sshTest') {
-        const r = await sshProbeGithub();
-        postGit({ type: 'sshTest', ok: r.ok, text: sshTestText(r) });
+        // 一次测试 GitHub 与 Gitee 两个 SSH 连通并分别显示结果；GitHub 22 不通自动改试 ssh.github.com:443
+        const r = await sshProbeAll();
+        postGit({ type: 'sshTest', ok: r.ok, okAny: r.okAny, text: r.text, results: { github: r.github, gitee: r.gitee } });
+        await refreshGit();
       } else if (m.type === 'sshToggle443') {
         const cur = sshConfig443State(); const r = sshSet443(!cur.enabled);
         postGit({ type: r.ok ? 'toast' : 'error', msg: r.msg });
         await refreshGit();
       } else if (m.type === 'gitIdentitySet') {
-        const r = await gitSetIdentity(m.name, m.email);
+        const r = await gitSetIdentity(m.name, m.email, m.scope, wsRoot());
         if (r.ok) { postGit({ type: 'ovClose' }); postGit({ type: 'toast', msg: r.msg }); await refreshGit(); }
         else postGit({ type: 'error', msg: r.msg });
       } else if (m.type === 'openFolder') {
@@ -3427,12 +3640,7 @@ function activate(ctx) {
   gitBar.tooltip = '文件桥 · Git 仓库可视化（远程/提交/分支/连通性/基础操作）';
   gitBar.show();
   ctx.subscriptions.push(gitBar);
-  const aiBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 97);
-  aiBar.text = '$(zap)'; // 纯图标：AI 模型一键切换入口
-  aiBar.command = 'termuxFileBridge.openAiPanel';
-  aiBar.tooltip = '文件桥 · AI 模型切换：Claude Code / Codex / Gemini CLI 一键换供应商与模型';
-  aiBar.show();
-  ctx.subscriptions.push(aiBar);
+  // v0.10.3：移除状态栏 ⚡ AI 快捷图标（AI 面板入口保留在 ⚙ 设置菜单与命令面板）
   const folderBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 96);
   folderBar.text = '$(folder-opened)'; // 纯图标：可视化选文件夹入口
   folderBar.command = 'termuxFileBridge.openFolderPicker';
@@ -3552,5 +3760,5 @@ function deactivate() { clearTimeout(debounceTimer); clearTimeout(gitTimer); cle
 module.exports = {
   activate, deactivate,
   // 供离线单测直接校验的纯函数 / 小工具（VS Code 侧不使用这些导出）
-  _test: { gitEnv, gitTestHint, gitStderrKeyLine, gitValidBranchName, gitValidRemoteUrl, expandHomePath, mirrorRootRaw, mirrorRootAbs, mirrorDir, validateMirrorRoot, validateDirectRoot, EXT_VERSION, remoteProtocol, remoteProtocolLabel, githubHttpsToSsh, githubSshToHttps, isGithubHttpsUrl, isGithubSshUrl, extractGithubRepo, normalizeGitUrl, sshKeyStatus, sshPubInfo, sshGenerateKey, parseSshAuth, sshAuthUser, sshTestText, sshConfig443State, sshSet443, gitSetIdentity, autoSync: () => autoSync(), isMirrorPolling: () => !!mirrorPollTimer, twoWayOn, pollMs, conflictPolicy, syncStatePath, loadBaseline, saveBaseline, sha256File, atomicCopy, twoWayScan, mirrorSnapshot, snapDiff, mirrorDiffersFromBaseline, getSyncProgress: () => syncProgress, getSyncEvents: () => syncEventsLog.slice(), getLastResult: () => lastTwoWayResult, getHistory: () => syncHistory.slice() }
+  _test: { gitEnv, gitTestHint, gitStderrKeyLine, gitValidBranchName, gitValidRemoteUrl, expandHomePath, mirrorRootRaw, mirrorRootAbs, mirrorDir, validateMirrorRoot, validateDirectRoot, EXT_VERSION, remoteProtocol, remoteProtocolLabel, remotePlatformFromUrl, platformHost, platformName, githubHttpsToSsh, giteeHttpsToSsh, githubSshToHttps, giteeSshToHttps, isGithubHttpsUrl, isGiteeHttpsUrl, isGithubSshUrl, isGiteeSshUrl, extractRepoFor, extractGithubRepo, extractGiteeRepo, normalizeGitUrl, sshKeyStatus, sshPubInfo, sshGenerateKey, sshGenerateAndCopy, parseSshAuth, sshAuthUser, sshTestText, formatSshProbeLine, sshShouldFallback443, sshProbePlatform, sshProbeAll, sshConfig443State, sshSet443, gitReadIdentity, gitSetIdentity, autoSync: () => autoSync(), isMirrorPolling: () => !!mirrorPollTimer, twoWayOn, pollMs, conflictPolicy, syncStatePath, loadBaseline, saveBaseline, sha256File, atomicCopy, twoWayScan, mirrorSnapshot, snapDiff, mirrorDiffersFromBaseline, getSyncProgress: () => syncProgress, getSyncEvents: () => syncEventsLog.slice(), getLastResult: () => lastTwoWayResult, getHistory: () => syncHistory.slice() }
 };
