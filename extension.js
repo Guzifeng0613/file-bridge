@@ -1,5 +1,5 @@
 'use strict';
-// Termux 文件桥 v0.10.1（双向同步：工作区 ↔ 手机镜像；默认仅启动时自动校验+同步一次，之后手动点状态栏/面板「立即同步」；autoSync 默认关，开启后保存/轮询自动同步）
+// Termux 文件桥 v0.10.2（AI 自定义供应商弹层：结构化模型编辑器——上下文/思考强度/最大输出/超时全部点选；保留 v0.10.1 默认手动同步等全部既有行为）
 // 兼容 v0.9.3 全部图形化：所有输入/确认走面板内自绘弹层，Esc=取消/Enter=确定；Git 面板含 SSH/GitHub/远程仓库管理。
 // twoWay=true（默认）双向同步：工作区与镜像互相传播增/改/删，冲突按策略（默认修改时间较新者胜出）并备份败方；
 // twoWay=false 退回旧单向（工作区 -> 手机共享存储，只出不进）。点状态栏主图标 = 手动同步一次；保存自动同步可开关。
@@ -12,7 +12,7 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 
 // 当前扩展版本：优先读同目录 package.json，读不到时用常量兜底（各面板页头/标签页显示，一眼确认装的是新版）
-const EXT_VERSION = (() => { try { const p = require('./package.json'); return (p && p.version) || '0.10.1'; } catch (e) { return '0.10.1'; } })();
+const EXT_VERSION = (() => { try { const p = require('./package.json'); return (p && p.version) || '0.10.2'; } catch (e) { return '0.10.2'; } })();
 const DEFAULT_MIRROR_ROOT = '~/storage/shared/CodeMirror';
 const TOL = 2500; // mtime 比较容差(ms)，吸收 FUSE 时间戳精度误差；容差内的疑似改动靠内容比对兜底
 let out, statusBar, context, debounceTimer, syncing = false, pendingSync = false;
@@ -891,16 +891,17 @@ async function copyAny(src, dst) {
 const OV_CSS = `
  #ov{position:fixed;left:0;right:0;top:0;bottom:0;background:rgba(0,0,0,.35);display:none;align-items:flex-start;justify-content:center;z-index:99;padding:8px;overflow:auto}
  #ov.show{display:flex}
- #ovBox{background:var(--vscode-editorWidget-background,#252526);color:var(--vscode-editor-foreground);border:1px solid var(--vscode-widget-border,var(--vscode-panel-border));border-radius:8px;padding:12px;width:min(100%,520px);box-shadow:0 2px 12px rgba(0,0,0,.45);margin-top:4px}
+ #ovBox{box-sizing:border-box;background:var(--vscode-editorWidget-background,#252526);color:var(--vscode-editor-foreground);border:1px solid var(--vscode-widget-border,var(--vscode-panel-border));border-radius:8px;padding:12px;width:min(100%,520px);max-height:calc(100vh - 16px);max-height:calc(100dvh - 16px);box-shadow:0 2px 12px rgba(0,0,0,.45);margin-top:4px;display:flex;flex-direction:column;overflow:hidden}
+ #ovBox form{display:flex;flex-direction:column;min-height:0;flex:1 1 auto;overflow:hidden}
  #ovTitle{font-weight:600;font-size:14px;margin-bottom:6px;word-break:break-all}
  #ovHint{font-size:12px;opacity:.8;line-height:1.55;margin-bottom:8px}
- #ovFields{display:flex;flex-direction:column;gap:8px}
+ #ovFields{display:flex;flex-direction:column;gap:8px;min-height:0;flex:1 1 auto;overflow-y:auto;-webkit-overflow-scrolling:touch;padding-right:2px}
  .ovRow{display:flex;flex-direction:column;gap:3px}
  .ovRow label{font-size:12px;opacity:.8;line-height:1.4}
  .ovRow input,.ovRow select{box-sizing:border-box;width:100%;padding:9px 10px;font-size:16px;border-radius:4px;border:1px solid var(--vscode-input-border,var(--vscode-panel-border));background:var(--vscode-input-background,#3c3c3c);color:var(--vscode-input-foreground,#ccc);outline:none}
  .ovRow input:focus,.ovRow select:focus{border-color:var(--vscode-focusBorder,#0e639c)}
  #ovErr{color:var(--vscode-errorForeground,#f48771);font-size:12px;min-height:16px;margin-top:6px;line-height:1.45;white-space:pre-wrap;word-break:break-all}
- #ovBtns{display:flex;gap:8px;justify-content:flex-end;margin-top:8px}
+ #ovBtns{display:flex;gap:8px;justify-content:flex-end;margin-top:8px;flex:0 0 auto;position:sticky;bottom:0;background:var(--vscode-editorWidget-background,#252526);padding-top:4px;z-index:2}
  #ovBtns button{padding:9px 18px;font-size:14px}
  #ovBtns #ovOk{font-weight:600}
  #ovTip{display:none;margin-top:8px;padding:7px 8px;border:1px solid var(--vscode-inputValidation-warningBorder,#b89500);border-radius:4px;font-size:12px;line-height:1.5;word-break:break-all;background:var(--vscode-inputValidation-warningBackground,rgba(184,149,0,.12))}
@@ -2337,19 +2338,43 @@ function aiFieldsToProvider(app, f) {
   const wireRaw = String(f.wireApi === undefined || f.wireApi === null ? 'responses' : f.wireApi).trim().toLowerCase();
   if (isCodex && wireRaw !== 'chat' && wireRaw !== 'responses') return { err: 'wire_api 只能是 responses 或 chat' };
   const wireApi = isCodex ? wireRaw : 'responses';
-  const specItems = String(f.models === undefined || f.models === null ? '' : f.models).split(',').map(x => x.trim()).filter(Boolean);
-  const badSpec = !specItems.length || specItems.some(x => {
-    const p = x.split(':');
-    return p.length > 4 || !p[0] || /\s/.test(p[0])
-      || (p.length > 1 && !/^\d+$/.test(p[1]))
-      || (p.length > 2 && !/^(off|low|medium|high)$/i.test(p[2]))
-      || (p.length > 3 && !/^\d+$/.test(p[3]));
-  });
-  if (badSpec) return { err: '模型列表为空或格式不对（示例：model-pro:200:high:32000, model-flash:128:off:16000）' };
-  const list = parseModelsSpec(String(f.models === undefined || f.models === null ? '' : f.models));
+  // v0.10.2：结构化模型数组（webview 点选）优先；旧 spec 字符串（a:128:high:32000, b:64:off:8000）仍兼容
+  let list = [];
+  if (Array.isArray(f.models)) {
+    if (!f.models.length) return { err: '模型列表不能为空：至少保留 1 个模型' };
+    const seen = {};
+    for (let i = 0; i < f.models.length; i++) {
+      const m = f.models[i] && typeof f.models[i] === 'object' ? f.models[i] : {};
+      const pre = '第 ' + (i + 1) + ' 个模型：';
+      const mn = String(m.name === undefined || m.name === null ? '' : m.name).trim();
+      if (!mn) return { err: pre + '模型名称不能为空' };
+      if (/[\s:]/.test(mn)) return { err: pre + '模型名称不能包含空格或冒号' };
+      if (seen[mn]) return { err: pre + '模型名称重复（' + mn + '）' };
+      seen[mn] = true;
+      const cRaw = m.contextK; const ck = Number(cRaw);
+      if (cRaw === '' || cRaw === null || cRaw === undefined || !Number.isFinite(ck) || ck <= 0) return { err: pre + '上下文长度需为大于 0 的数字（单位 k）' };
+      const thRaw = m.thinking === undefined || m.thinking === null || m.thinking === '' ? 'medium' : String(m.thinking).trim().toLowerCase();
+      if (!AI_THINK[thRaw]) return { err: pre + '思考强度只能是 off / low / medium / high' };
+      const mRaw = m.maxOutput; const mo = Number(mRaw);
+      if (mRaw === '' || mRaw === null || mRaw === undefined || !Number.isFinite(mo) || mo <= 0) return { err: pre + '最大输出需为大于 0 的数字' };
+      list.push({ name: mn, contextK: ck, thinking: thRaw, maxOutput: mo });
+    }
+  } else {
+    const specStr = String(f.models === undefined || f.models === null ? '' : f.models);
+    const specItems = specStr.split(',').map(x => x.trim()).filter(Boolean);
+    const badSpec = !specItems.length || specItems.some(x => {
+      const p = x.split(':');
+      return p.length > 4 || !p[0] || /\s/.test(p[0])
+        || (p.length > 1 && !/^\d+$/.test(p[1]))
+        || (p.length > 2 && !/^(off|low|medium|high)$/i.test(p[2]))
+        || (p.length > 3 && !/^\d+$/.test(p[3]));
+    });
+    if (badSpec) return { err: '模型列表为空或格式不对（示例：model-pro:200:high:32000, model-flash:128:off:16000）' };
+    list = parseModelsSpec(specStr);
+  }
   const toRaw = String(f.timeoutMs === undefined || f.timeoutMs === null ? '' : f.timeoutMs).trim();
   const to = toRaw === '' ? 600000 : Number(toRaw);
-  if (!Number.isFinite(to) || to < 1000) return { err: '请求超时毫秒需为不小于 1000 的数字' };
+  if (!Number.isFinite(to) || to < 1000) return { err: '请求超时需为不小于 1000 的数字（可选 1 / 5 / 10 / 20 分钟）' };
   return { ok: true, value: { name, base, wireApi, models: list, timeoutMs: to } };
 }
 async function aiOp(m) {
@@ -2474,6 +2499,24 @@ function aiHtml(cspSource) {
  .conn.ok{color:var(--vscode-testing-iconPassed,#3fb950)}
  .conn.bad{color:var(--vscode-testing-iconFailed,#f85149)}
  #toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:var(--vscode-notifications-background);color:var(--vscode-notifications-foreground);border:1px solid var(--vscode-notifications-border);padding:8px 14px;border-radius:6px;display:none;max-width:80%}
+ #ovBox{max-height:calc(100vh - 16px);max-height:calc(100dvh - 16px)}
+ .mdlList{display:flex;flex-direction:column;gap:8px;margin:4px 0 8px}
+ .mdlCard{border:1px solid var(--vscode-panel-border,#555);border-radius:6px;padding:8px;display:flex;flex-direction:column;gap:7px;background:rgba(255,255,255,.03)}
+ .mdlHead{display:flex;align-items:center;justify-content:space-between;font-size:12px;font-weight:600;opacity:.9}
+ .mdlField{display:flex;flex-direction:column;gap:3px}
+ .mdlField label{font-size:12px;opacity:.8;line-height:1.4}
+ .mdlField input,.mdlField select{box-sizing:border-box;width:100%;padding:9px 10px;font-size:16px;border-radius:4px;border:1px solid var(--vscode-input-border,var(--vscode-panel-border));background:var(--vscode-input-background,#3c3c3c);color:var(--vscode-input-foreground,#ccc);outline:none}
+ .mdlField input:focus,.mdlField select:focus{border-color:var(--vscode-focusBorder,#0e639c)}
+ .mdlField input[type="number"]{margin-top:4px}
+ .thinkRow{display:flex;gap:6px}
+ .thinkOpt{flex:1 1 0;display:flex;align-items:center;justify-content:center;gap:4px;min-height:42px;padding:8px 4px;border:1px solid var(--vscode-panel-border,#666);border-radius:6px;font-size:14px;cursor:pointer;user-select:none;background:var(--vscode-button-secondaryBackground,transparent);color:var(--vscode-foreground)}
+ .thinkOpt input{width:auto;margin:0;pointer-events:none}
+ .thinkOpt.on{border-color:var(--vscode-focusBorder,#0e639c);background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff);font-weight:600}
+ .mdlFoot{display:flex;justify-content:flex-end}
+ .mdlDel{background:none;color:var(--vscode-errorForeground,#f48771);border:1px solid currentColor;border-radius:4px;padding:5px 10px;font-size:12px;cursor:pointer}
+ .mdlDel:disabled{opacity:.4;cursor:default}
+ .mdlAdd{background:var(--vscode-button-secondaryBackground,#3a3d41);color:var(--vscode-button-secondaryForeground,#ccc);border:1px solid var(--vscode-panel-border,#666);border-radius:5px;padding:8px 12px;font-size:13px;cursor:pointer}
+ .mdlHint{font-size:11px;opacity:.7;line-height:1.45}
 ${OV_CSS}
 </style></head><body>
 <div id="tabs"></div>
@@ -2487,49 +2530,221 @@ const $ = id => document.getElementById(id);
 function toast(m){ const t = $('toast'); t.textContent = m; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 2600); }
 function el(t, c, txt){ const e = document.createElement(t); if (c) e.className = c; if (txt !== undefined) e.textContent = txt; return e; }
 
-// v0.9.1 AI 面板自绘表单弹层（单字段密钥 / 多字段自定义供应商）：Enter / 软键盘确定 / 点确定 都能提交
-let ovCb = null, ovBusy = false, ovPendingEnter = false;
+// v0.10.2 AI 面板自绘表单弹层：结构化模型编辑器（名称 text + 上下文下拉/自定义 + 思考强度单选大按钮 + 最大输出下拉/自定义 + 超时下拉）
+// Enter / 软键盘确定 / 点确定 都能提交；校验失败显示在弹层内、弹层不关、已输内容保留。
+let ovCb = null, ovBusy = false, ovPendingEnter = false, mdlSeq = 0;
+const AI_CTX_OPTS = [32, 64, 128, 200, 256, 512, 1000, 2000];
+const AI_OUT_OPTS = [{ k: 4, v: 4000 }, { k: 8, v: 8000 }, { k: 16, v: 16000 }, { k: 32, v: 32000 }, { k: 64, v: 64000 }, { k: 128, v: 128000 }];
+const AI_THINK_OPTS = [{ v: 'off', t: '关' }, { v: 'low', t: '低' }, { v: 'medium', t: '中' }, { v: 'high', t: '高' }];
+const AI_TIMEOUT_OPTS = [{ v: '60000', t: '1 分钟（60000 ms）' }, { v: '300000', t: '5 分钟（300000 ms）' }, { v: '600000', t: '10 分钟（600000 ms，默认）' }, { v: '1200000', t: '20 分钟（1200000 ms）' }];
+function aiDefaultModel(){ return { name: '', contextK: 200, thinking: 'medium', maxOutput: 32000 }; }
 function aiFields(app, p){
   const isCodex = app === 'codex';
   const fs = [];
   fs.push({ key: 'name', label: '供应商名称', value: p ? p.name : '' });
   fs.push({ key: 'base', label: app === 'claude' ? 'Anthropic 兼容端点 base URL（必填）' : isCodex ? 'OpenAI 兼容端点 base URL' : 'Gemini 兼容端点 base URL（留空 = Google 官方端点）', value: p ? (p.base || '') : (app === 'claude' ? 'https://api.example.com/anthropic' : isCodex ? 'https://api.example.com/v1' : '') });
   if (isCodex) fs.push({ key: 'wireApi', label: 'wire_api', type: 'select', options: ['responses', 'chat'], value: p ? (p.wireApi || 'responses') : 'responses' });
-  const spec = p ? (p.models || []).map(m => m.name + ':' + m.contextK + ':' + m.thinking + ':' + (m.maxOutput || 0)).join(', ') : 'model-pro:200:high:32000, model-flash:128:off:16000';
-  fs.push({ key: 'models', label: '模型列表：名称:上下文k:思考(off/low/medium/high):最大输出（逗号分隔）', value: spec });
-  fs.push({ key: 'timeoutMs', label: '请求超时毫秒', value: String(p ? (p.timeoutMs || 600000) : 600000) });
+  const models = (p && Array.isArray(p.models) && p.models.length ? p.models : [aiDefaultModel()]).map(m => ({
+    name: m && m.name !== undefined && m.name !== null ? String(m.name) : '',
+    contextK: m && m.contextK !== undefined && m.contextK !== null && String(m.contextK) !== '' && isFinite(Number(m.contextK)) && Number(m.contextK) > 0 ? Number(m.contextK) : 200,
+    thinking: m && ['off', 'low', 'medium', 'high'].indexOf(String(m.thinking)) >= 0 ? String(m.thinking) : 'medium',
+    maxOutput: m && m.maxOutput !== undefined && m.maxOutput !== null && String(m.maxOutput) !== '' && isFinite(Number(m.maxOutput)) ? Number(m.maxOutput) : 32000
+  }));
+  fs.push({ key: 'models', type: 'models', label: '模型列表（每张卡片一个模型；上下文 / 思考强度 / 最大输出均为点选）', models: models });
+  let toVal = String(p && p.timeoutMs !== undefined && p.timeoutMs !== null && p.timeoutMs !== '' ? p.timeoutMs : 600000);
+  const timeoutOpts = AI_TIMEOUT_OPTS.slice();
+  if (!timeoutOpts.some(o => o.v === toVal)) timeoutOpts.push({ v: toVal, t: '当前值（' + toVal + ' ms）' });
+  fs.push({ key: 'timeoutMs', type: 'select', label: '请求超时（下拉选择）', options: timeoutOpts, value: toVal });
   fs[fs.length - 1].last = true;
   return fs;
+}
+function renumberModels(){
+  const list = $('mdlList'); if (!list) return;
+  const cards = list.querySelectorAll('.mdlCard');
+  Array.prototype.forEach.call(cards, (c, i) => {
+    const t = c.querySelector('.mdlTitle'); if (t) t.textContent = '模型 ' + (i + 1);
+    const d = c.querySelector('.mdlDel'); if (d) { const last = cards.length <= 1; d.disabled = last; d.title = last ? '至少保留 1 个模型' : '删除该模型'; }
+  });
+}
+function addModelCard(initial){
+  const list = $('mdlList'); if (!list) return null;
+  const d = initial || aiDefaultModel();
+  const card = el('div', 'mdlCard');
+  const uid = 'm' + (++mdlSeq);
+  card.dataset.uid = uid;
+  const head = el('div', 'mdlHead'); head.appendChild(el('span', 'mdlTitle', '模型')); card.appendChild(head);
+  // ① 模型名称（text；回车直接提交整个表单）
+  const nameWrap = el('div', 'mdlField'); const nl = el('label', '', '模型名称'); nl.htmlFor = 'mn_' + uid; nameWrap.appendChild(nl);
+  const ni = el('input'); ni.type = 'text'; ni.id = 'mn_' + uid; ni.dataset.role = 'mname'; ni.value = d.name || ''; ni.placeholder = '如 claude-sonnet-4-5 / gpt-5';
+  ni.setAttribute('enterkeyhint', 'done'); ni.setAttribute('autocomplete', 'off'); ni.setAttribute('autocorrect', 'off'); ni.setAttribute('autocapitalize', 'off'); ni.setAttribute('spellcheck', 'false');
+  ni.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') ovPendingEnter = true; return; }
+    if (e.key === 'Enter') { e.preventDefault(); ovSubmit(); }
+  });
+  ni.addEventListener('input', () => { $('ovErr').textContent = ''; });
+  nameWrap.appendChild(ni); card.appendChild(nameWrap);
+  // ② 上下文长度（下拉单选常用档 + 自定义… 数字输入 k）
+  const ctxWrap = el('div', 'mdlField'); const cl = el('label', '', '上下文长度'); cl.htmlFor = 'ctx_' + uid; ctxWrap.appendChild(cl);
+  const cs = el('select'); cs.id = 'ctx_' + uid; cs.dataset.role = 'ctxSel';
+  AI_CTX_OPTS.forEach(k => { const op = el('option', '', k + 'k'); op.value = String(k); cs.appendChild(op); });
+  const ctxCusOp = el('option', '', '自定义…'); ctxCusOp.value = '__custom__'; cs.appendChild(ctxCusOp);
+  const ctxIsCustom = AI_CTX_OPTS.indexOf(Number(d.contextK)) < 0;
+  cs.value = ctxIsCustom ? '__custom__' : String(d.contextK);
+  const ci = el('input'); ci.type = 'number'; ci.inputMode = 'numeric'; ci.min = '1'; ci.step = '1'; ci.id = 'ctxc_' + uid; ci.dataset.role = 'ctxCustom'; ci.placeholder = '自定义上下文长度（k，如 300）';
+  ci.value = ctxIsCustom ? String(d.contextK) : ''; ci.style.display = ctxIsCustom ? '' : 'none';
+  ci.addEventListener('input', () => { $('ovErr').textContent = ''; });
+  ci.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') ovPendingEnter = true; return; }
+    if (e.key === 'Enter') { e.preventDefault(); ovSubmit(); }
+  });
+  cs.addEventListener('change', () => {
+    const cus = cs.value === '__custom__'; ci.style.display = cus ? '' : 'none';
+    $('ovErr').textContent = '';
+    if (cus) { try { ci.focus(); } catch (e) {} }
+  });
+  ctxWrap.append(cs, ci); card.appendChild(ctxWrap);
+  // ③ 思考强度（横向单选大按钮：关 off / 低 low / 中 medium / 高 high；默认 中）
+  const twWrap = el('div', 'mdlField'); const tl = el('label', '', '思考强度'); twWrap.appendChild(tl);
+  const tr = el('div', 'thinkRow'); tr.setAttribute('role', 'radiogroup'); tr.setAttribute('aria-label', '思考强度');
+  AI_THINK_OPTS.forEach(o => {
+    const lab = el('label', 'thinkOpt'); lab.title = o.v;
+    const r = el('input'); r.type = 'radio'; r.name = 'think_' + uid; r.value = o.v; r.dataset.role = 'think';
+    if ((d.thinking || 'medium') === o.v) { r.checked = true; lab.classList.add('on'); }
+    r.addEventListener('change', () => {
+      if (r.checked) Array.prototype.forEach.call(tr.querySelectorAll('.thinkOpt'), x => x.classList.remove('on'));
+      if (r.checked) lab.classList.add('on');
+      $('ovErr').textContent = '';
+    });
+    lab.append(r, el('span', '', o.t)); tr.appendChild(lab);
+  });
+  twWrap.appendChild(tr); card.appendChild(twWrap);
+  // ④ 最大输出（下拉 4k/8k/16k/32k/64k/128k + 自定义… 数字输入 tokens）
+  const maxWrap = el('div', 'mdlField'); const ml = el('label', '', '最大输出'); ml.htmlFor = 'max_' + uid; maxWrap.appendChild(ml);
+  const ms = el('select'); ms.id = 'max_' + uid; ms.dataset.role = 'maxSel';
+  AI_OUT_OPTS.forEach(o => { const op = el('option', '', o.k + 'k'); op.value = String(o.v); ms.appendChild(op); });
+  const maxCusOp = el('option', '', '自定义…'); maxCusOp.value = '__custom__'; ms.appendChild(maxCusOp);
+  const maxIsCustom = !AI_OUT_OPTS.some(o => o.v === Number(d.maxOutput));
+  ms.value = maxIsCustom ? '__custom__' : String(d.maxOutput);
+  const mi = el('input'); mi.type = 'number'; mi.inputMode = 'numeric'; mi.min = '1'; mi.step = '1'; mi.id = 'maxc_' + uid; mi.dataset.role = 'maxCustom'; mi.placeholder = '自定义最大输出（tokens，如 32000）';
+  mi.value = maxIsCustom ? String(d.maxOutput) : ''; mi.style.display = maxIsCustom ? '' : 'none';
+  mi.addEventListener('input', () => { $('ovErr').textContent = ''; });
+  mi.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') ovPendingEnter = true; return; }
+    if (e.key === 'Enter') { e.preventDefault(); ovSubmit(); }
+  });
+  ms.addEventListener('change', () => {
+    const cus = ms.value === '__custom__'; mi.style.display = cus ? '' : 'none';
+    $('ovErr').textContent = '';
+    if (cus) { try { mi.focus(); } catch (e) {} }
+  });
+  maxWrap.append(ms, mi); card.appendChild(maxWrap);
+  // ⑤ 删除该模型（至少保留 1 个）
+  const foot = el('div', 'mdlFoot'); const del = el('button', 'mdlDel', '删除该模型'); del.type = 'button';
+  del.onclick = () => {
+    const cards = $('mdlList').querySelectorAll('.mdlCard');
+    if (cards.length <= 1) { $('ovErr').textContent = '至少保留 1 个模型'; return; }
+    card.remove(); renumberModels(); $('ovErr').textContent = '';
+  };
+  foot.appendChild(del); card.appendChild(foot);
+  list.appendChild(card); renumberModels();
+  return card;
 }
 function ovOpen(title, hint, fields, cb){
   ovCb = cb; ovBusy = false; ovPendingEnter = false;
   $('ovTitle').textContent = title; $('ovHint').textContent = hint;
   const box = $('ovFields'); box.textContent = '';
   fields.forEach(f => {
+    if (f.type === 'models') {
+      const wrap = el('div', 'mdlWrap'); wrap.appendChild(el('label', '', f.label || '模型列表'));
+      const holder = el('div', 'mdlHolder'); holder.id = 'ovf_' + f.key; holder.dataset.key = f.key; holder.dataset.type = 'models';
+      const list = el('div', 'mdlList'); list.id = 'mdlList'; holder.appendChild(list);
+      const add = el('button', 'mdlAdd', '＋ 添加模型'); add.type = 'button'; add.id = 'bAddModel';
+      add.onclick = () => { const c = addModelCard(aiDefaultModel()); $('ovErr').textContent = ''; if (c) { const inp = c.querySelector('[data-role="mname"]'); if (inp) { try { inp.focus(); } catch (e) {} } } };
+      holder.appendChild(add);
+      wrap.appendChild(holder);
+      wrap.appendChild(el('div', 'mdlHint', '新模型默认：上下文 200k · 思考 中 · 最大输出 32000；可添加多个模型，至少保留 1 个。'));
+      box.appendChild(wrap);
+      (f.models && f.models.length ? f.models : [aiDefaultModel()]).forEach(m => addModelCard(m));
+      return;
+    }
     const row = el('div', 'ovRow'); const lab = el('label', '', f.label); lab.htmlFor = 'ovf_' + f.key; row.appendChild(lab);
     let ctl;
-    if (f.type === 'select') { ctl = el('select'); (f.options || []).forEach(o => { const op = el('option', '', String(o)); op.value = String(o); ctl.appendChild(op); }); ctl.value = f.value || ''; }
-    else {
+    if (f.type === 'select') {
+      ctl = el('select');
+      (f.options || []).forEach(o => { const op = el('option', '', typeof o === 'string' ? o : o.t); op.value = typeof o === 'string' ? o : o.v; ctl.appendChild(op); });
+      ctl.value = f.value || '';
+      ctl.addEventListener('change', () => { $('ovErr').textContent = ''; });
+    } else {
       ctl = el('input'); ctl.type = f.type === 'password' ? 'password' : 'text';
       ctl.setAttribute('enterkeyhint', f.last ? 'done' : 'next'); ctl.setAttribute('autocomplete', 'off'); ctl.setAttribute('autocorrect', 'off'); ctl.setAttribute('autocapitalize', 'off'); ctl.setAttribute('spellcheck', 'false'); ctl.setAttribute('autofocus', '');
       ctl.value = f.value || '';
+      ctl.addEventListener('input', () => { $('ovErr').textContent = ''; });
+      ctl.addEventListener('keydown', e => {
+        if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') ovPendingEnter = true; return; }
+        if (e.key === 'Enter') { e.preventDefault(); ovSubmit(); }
+      });
+      ctl.addEventListener('compositionend', () => { if (ovPendingEnter) { ovPendingEnter = false; setTimeout(ovSubmit, 0); } });
     }
     ctl.id = 'ovf_' + f.key; ctl.dataset.key = f.key; row.appendChild(ctl); box.appendChild(row);
   });
   $('ovErr').textContent = ''; $('ov').classList.add('show');
-  setTimeout(() => { try { const first = box.querySelector('input,select'); if (first) { first.focus(); if (first.select) first.select(); } } catch (e) {} }, 30);
+  setTimeout(() => { try { const first = box.querySelector('.mdlCard [data-role="mname"], input, select'); if (first) { first.focus(); if (first.select && first.tagName === 'INPUT' && first.type !== 'radio') first.select(); } } catch (e) {} }, 30);
 }
 function ovClose(){ $('ov').classList.remove('show'); ovCb = null; ovBusy = false; ovPendingEnter = false; }
 function ovErr(msg){ $('ovErr').textContent = msg || ''; ovBusy = false; }
-function ovVals(){ const o = {}; $('ovFields').querySelectorAll('[data-key]').forEach(x => { o[x.dataset.key] = x.value; }); return o; }
+function collectModels(){
+  const list = $('mdlList'); if (!list) return [];
+  const cards = list.querySelectorAll('.mdlCard');
+  const toNumOrRaw = v => { const t = String(v === undefined || v === null ? '' : v).trim(); if (t === '') return ''; return /^\d+(\.\d+)?$/.test(t) ? Number(t) : t; };
+  return Array.prototype.map.call(cards, card => {
+    const nameEl = card.querySelector('[data-role="mname"]');
+    const cs = card.querySelector('[data-role="ctxSel"]'); const cc = card.querySelector('[data-role="ctxCustom"]');
+    const ctxRaw = cs && cs.value === '__custom__' ? (cc ? cc.value : '') : (cs ? cs.value : '');
+    const ms = card.querySelector('[data-role="maxSel"]'); const mc = card.querySelector('[data-role="maxCustom"]');
+    const maxRaw = ms && ms.value === '__custom__' ? (mc ? mc.value : '') : (ms ? ms.value : '');
+    const picked = card.querySelector('input[type="radio"]:checked');
+    return { name: nameEl ? String(nameEl.value || '').trim() : '', contextK: toNumOrRaw(ctxRaw), thinking: picked ? picked.value : 'medium', maxOutput: toNumOrRaw(maxRaw) };
+  });
+}
+function validateModelsUi(list){
+  if (!list || !list.length) return '模型列表不能为空：至少保留 1 个模型';
+  const seen = {};
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i]; const nm = String(m.name || '').trim(); const pre = '第 ' + (i + 1) + ' 个模型：';
+    if (!nm) return pre + '模型名称不能为空';
+    if (/[\\s:]/.test(nm)) return pre + '模型名称不能包含空格或冒号';
+    if (seen[nm]) return pre + '模型名称重复（' + nm + '）';
+    seen[nm] = true;
+    const cRaw = m.contextK; const ck = Number(cRaw);
+    if (cRaw === '' || cRaw === null || cRaw === undefined || !isFinite(ck) || ck <= 0) return pre + '上下文长度需为大于 0 的数字（单位 k）';
+    if (['off', 'low', 'medium', 'high'].indexOf(String(m.thinking)) < 0) return pre + '思考强度只能是 off / low / medium / high';
+    const mRaw = m.maxOutput; const mo = Number(mRaw);
+    if (mRaw === '' || mRaw === null || mRaw === undefined || !isFinite(mo) || mo <= 0) return pre + '最大输出需为大于 0 的数字';
+  }
+  return '';
+}
+function ovVals(){
+  const o = {};
+  $('ovFields').querySelectorAll('[data-key]').forEach(x => {
+    if (x.dataset.type === 'models') { o[x.dataset.key] = collectModels(); return; }
+    o[x.dataset.key] = x.value;
+  });
+  return o;
+}
 function ovSubmit(){
   if (ovBusy || !$('ov').classList.contains('show')) return;
   ovBusy = true; $('ovErr').textContent = '';
-  try { ovCb(ovVals()); } catch (e) { ovErr(String(e && e.message || e)); }
+  const vals = ovVals();
+  if (vals.models !== undefined) {
+    const msg = validateModelsUi(vals.models);
+    if (msg) { ovErr(msg); return; }
+  }
+  try { ovCb(vals); } catch (e) { ovErr(String(e && e.message || e)); }
 }
 $('ovForm').addEventListener('submit', e => { e.preventDefault(); ovSubmit(); });
 $('ovForm').addEventListener('keydown', e => {
   const t = e.target; if (!t || t.tagName !== 'INPUT') return;
+  if (t.type === 'radio') return; // 单选按钮回车不误提交
   if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') ovPendingEnter = true; return; }
   if (e.key === 'Enter') { e.preventDefault(); ovSubmit(); }
 });
