@@ -1,0 +1,3341 @@
+'use strict';
+// Termux 文件桥 v0.10.1（双向同步：工作区 ↔ 手机镜像；默认仅启动时自动校验+同步一次，之后手动点状态栏/面板「立即同步」；autoSync 默认关，开启后保存/轮询自动同步）
+// 兼容 v0.9.3 全部图形化：所有输入/确认走面板内自绘弹层，Esc=取消/Enter=确定；Git 面板含 SSH/GitHub/远程仓库管理。
+// twoWay=true（默认）双向同步：工作区与镜像互相传播增/改/删，冲突按策略（默认修改时间较新者胜出）并备份败方；
+// twoWay=false 退回旧单向（工作区 -> 手机共享存储，只出不进）。点状态栏主图标 = 手动同步一次；保存自动同步可开关。
+const vscode = require('vscode');
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { execFile } = require('child_process');
+
+// 当前扩展版本：优先读同目录 package.json，读不到时用常量兜底（各面板页头/标签页显示，一眼确认装的是新版）
+const EXT_VERSION = (() => { try { const p = require('./package.json'); return (p && p.version) || '0.10.1'; } catch (e) { return '0.10.1'; } })();
+const DEFAULT_MIRROR_ROOT = '~/storage/shared/CodeMirror';
+const TOL = 2500; // mtime 比较容差(ms)，吸收 FUSE 时间戳精度误差；容差内的疑似改动靠内容比对兜底
+let out, statusBar, context, debounceTimer, syncing = false, pendingSync = false;
+// v0.10.0 双向同步状态
+let ignoringUntil = 0, mirrorPollTimer = null, mirrorPollIntervalMs = 0, mirrorFsWatcher = null, mirrorWatchedDir = null;
+let lastMirrorSnap = null, lastTwoWayResult = null, withProgressReporter = null;
+let syncPanel = null;
+const syncHistory = [];
+let syncProgress = { phase: 'idle', message: '等待同步…', cur: 0, total: 0, running: false, summary: null, errors: [], at: 0 };
+
+function log(msg) { out.appendLine(`[${new Date().toLocaleTimeString()}] ${msg}`); }
+function cfg() { return vscode.workspace.getConfiguration('termuxFileBridge'); }
+function expandHome(p) { return p.startsWith('~') ? path.join(os.homedir(), p.slice(1)) : p; }
+function sharedRoot() { return path.join(os.homedir(), 'storage', 'shared'); }
+function wsRoot() { const f = vscode.workspace.workspaceFolders; return f && f[0] ? f[0].uri.fsPath : null; }
+// 把路径解析为「真实路径」：已存在部分走 realpath（穿掉符号链接），不存在的尾部按字面拼接。
+// 这样「逃逸 symlink 下新建的不存在子路径」也能被正确判定（v0.8.0 修复：不再对不存在路径退回字面解析）。
+function realResolve(p) {
+  let cur = path.resolve(String(p || ''));
+  const tail = [];
+  for (;;) {
+    try { const rp = fs.realpathSync(cur); return tail.length ? path.join.apply(path, [rp].concat(tail.reverse())) : rp; }
+    catch (e) {
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(String(p || ''));
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+function underShared(p) {
+  const r = realResolve(expandHome(String(p || '')));
+  return sharedRoots().some(b => r === b || r.startsWith(b + path.sep));
+}
+// 是否指向手机共享存储根（字面路径 / realpath / /sdcard / /storage/emulated/0 任一别名）——删根保护用
+function isSharedRoot(p) {
+  const r = realResolve(p);
+  return sharedRoots().includes(r);
+}
+// 界面用的短路径：家目录 → ~，共享存储 → 内部存储（少显示长斜杠路径）
+function shortPath(p) {
+  if (!p) return '';
+  const home = os.homedir();
+  const rp = path.resolve(String(p));
+  const root = path.resolve(sharedRoot());
+  if (rp === root) return '内部存储';
+  if (rp.startsWith(root + path.sep)) return '内部存储' + rp.slice(root.length);
+  if (rp === home) return '~';
+  if (rp.startsWith(home + path.sep)) return '~' + rp.slice(home.length);
+  return String(p);
+}
+function mode() {
+  const ov = context.workspaceState.get('modeOverride');
+  if (ov && ov !== 'auto') return ov;
+  const m = cfg().get('mode', 'auto');
+  if (m !== 'auto') return m;
+  const r = wsRoot();
+  return r && underShared(r) ? 'direct' : 'mirror';
+}
+// v0.9.2：~ 展开；相对路径按家目录展开（不按进程 cwd，避免 code-server 启动目录不确定把镜像带偏）；~user 之类不展开
+function expandHomePath(p) {
+  const s0 = String(p === undefined || p === null ? '' : p).trim();
+  if (!s0) return '';
+  if (s0 === '~') return os.homedir();
+  if (s0.startsWith('~/')) return path.join(os.homedir(), s0.slice(2));
+  if (path.isAbsolute(s0)) return s0;
+  return path.join(os.homedir(), s0);
+}
+// mirrorRoot 设置的容错读取：空串 / 空白 / 非字符串 / 读取异常 → 默认 ~/storage/shared/CodeMirror
+function mirrorRootRaw() {
+  let v;
+  try { v = cfg().get('mirrorRoot', DEFAULT_MIRROR_ROOT); } catch (e) { v = ''; }
+  const s0 = (v === undefined || v === null) ? '' : String(v).trim();
+  return s0 || DEFAULT_MIRROR_ROOT;
+}
+// mirrorRoot 的绝对路径（空/非法回退默认；相对路径按家目录展开）
+function mirrorRootAbs() {
+  try {
+    const raw = mirrorRootRaw();
+    const abs = path.resolve(expandHomePath(raw));
+    if (!raw || !abs) throw new Error('empty');
+    return abs;
+  } catch (e) {
+    return path.resolve(expandHomePath(DEFAULT_MIRROR_ROOT));
+  }
+}
+function mirrorDir() {
+  const base = mirrorRootAbs();
+  const r = wsRoot();
+  if (!r) return base;
+  return cfg().get('appendProjectName', true) ? path.join(base, path.basename(r)) : base;
+}
+function excludes() { return cfg().get('exclude', ['.git', 'node_modules']); }
+function autoSync() {
+  const ov = context.workspaceState.get('autoSync');
+  return ov === undefined ? cfg().get('autoSync', false) : ov;
+}
+function lastSync() { return context.workspaceState.get('lastSync', 0); }
+function setLastSync(t) { return context.workspaceState.update('lastSync', t); }
+
+function warnNoWs() { vscode.window.showWarningMessage('文件桥：请先打开一个文件夹。'); }
+function warnStorage() {
+  log('未检测到共享存储 ~/storage/shared');
+  vscode.window.showErrorMessage('文件桥：未检测到共享存储。请在 Termux 里执行 termux-setup-storage 并点 ALLOW 后重试。');
+}
+
+async function stat(p) { try { return await fsp.stat(p); } catch (e) { return null; } }
+// 工作区侧遍历：收集文件相对路径；可选把目录相对路径也收进 dirs（空目录也要镜像）
+async function walk(dir, base, ex, acc, dirs) {
+  let entries;
+  try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) { return acc; }
+  for (const ent of entries) {
+    if (ex.includes(ent.name)) continue;
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      if (dirs) dirs.push(path.relative(base, full));
+      await walk(full, base, ex, acc, dirs);
+    } else if (ent.isFile()) acc.push(path.relative(base, full));
+  }
+  return acc;
+}
+// 镜像侧清理用：文件 + 符号链接都算可清理项（工作区侧不镜像 symlink）
+async function walkClean(dir, base, ex, acc, dirs) {
+  let entries;
+  try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) { return acc; }
+  for (const ent of entries) {
+    if (ex.includes(ent.name)) continue;
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      if (dirs) dirs.push(path.relative(base, full));
+      await walkClean(full, base, ex, acc, dirs);
+    } else acc.push(path.relative(base, full));
+  }
+  return acc;
+}
+async function sameContent(a, b) {
+  const [ba, bb] = await Promise.all([fsp.readFile(a), fsp.readFile(b)]);
+  return ba.equals(bb);
+}
+async function mkdirTree(src, dst) {
+  await fsp.mkdir(dst, { recursive: true });
+  let ents;
+  try { ents = await fsp.readdir(src, { withFileTypes: true }); } catch (e) { return; }
+  for (const e of ents) if (e.isDirectory()) await mkdirTree(path.join(src, e.name), path.join(dst, e.name));
+}
+async function copyPreserve(src, dst) {
+  await fsp.mkdir(path.dirname(dst), { recursive: true });
+  await fsp.copyFile(src, dst);
+  const s = await fsp.stat(src);
+  try { await fsp.utimes(dst, s.atime, s.mtime); } catch (e) { /* FUSE 可能不支持，忽略 */ }
+}
+
+// 单向更新：工作区 -> 镜像。工作区是唯一事实源：
+// 新增/改动一律覆盖过去，镜像里多出来的文件/空目录一律删除；绝不读回、绝不改工作区。
+// 返回 true=成功，false=被拒绝/失败（面板 toast 按结果提示）。
+async function push(silent) {
+  const root = wsRoot(); if (!root) { warnNoWs(); return false; }
+  if (mode() !== 'mirror') {
+    if (!silent) vscode.window.showInformationMessage('文件桥：当前为直连模式，工作区本身就在手机可见目录，无需更新镜像。');
+    return false;
+  }
+  if (syncing) {
+    if (!silent) vscode.window.showInformationMessage('文件桥：正在更新中，请稍候…');
+    return false;
+  }
+  if (!fs.existsSync(sharedRoot())) { warnStorage(); return false; }
+  const mir = mirrorDir(), ex = excludes(), ls = lastSync();
+  const mirAbs = path.resolve(mir), rootAbs = path.resolve(root);
+  const mirR = realResolve(mirAbs), rootR = realResolve(rootAbs);
+  if (mirAbs === rootAbs || mirR === rootR) {
+    const msg = '文件桥：镜像目录不能与工作区相同（同路径复制会毁文件），已拒绝更新';
+    log(msg); if (!silent) vscode.window.showErrorMessage(msg);
+    return false;
+  }
+  // 工作区位于镜像目录内部（镜像被配成了工作区的上级）：清理段会误删兄弟项目文件，必须拒绝
+  if (rootAbs.startsWith(mirAbs + path.sep) || rootR.startsWith(mirR + path.sep)) {
+    const msg = '文件桥：镜像目录不能是工作区的上级目录（请把 mirrorRoot 指到别处，或开启 appendProjectName）';
+    log(msg); if (!silent) vscode.window.showErrorMessage(msg);
+    return false;
+  }
+  // v0.9.2：镜像落在工作区内部也直接拒绝（会自我复制、污染工作区、文件管理器里还找不到）
+  if (mirAbs.startsWith(rootAbs + path.sep) || mirR.startsWith(rootR + path.sep)) {
+    const msg = '文件桥：镜像目录不能在工作区内部（会自我复制并污染工作区），请把 mirrorRoot 改到手机共享存储（📂 工作区管理 →「镜像目录」）';
+    log(msg); if (!silent) vscode.window.showErrorMessage(msg);
+    return false;
+  }
+  const mirInsideWs = false; // v0.9.2：工作区内部镜像已在上方直接拒绝
+  if (!underShared(mir)) {
+    const msg = '文件桥：镜像目录不在手机共享存储下，文件管理器将看不到它';
+    log(msg); if (!silent) vscode.window.showWarningMessage(msg);
+  }
+  syncing = true; renderStatus();
+  let ok = true;
+  try {
+    const srcDirs = [];
+    const srcFiles = await walk(root, root, ex, [], srcDirs);
+    const srcSet = new Set(srcFiles);
+    let copied = 0, deleted = 0, pruned = 0;
+    // 空目录也镜像（源侧目录集 → mkdir -p）
+    for (const rel of srcDirs) {
+      const d = path.join(mir, rel);
+      if (mirInsideWs && (path.resolve(d) === mirAbs || path.resolve(d).startsWith(mirAbs + path.sep))) continue;
+      await fsp.mkdir(d, { recursive: true });
+    }
+    for (const rel of srcFiles) {
+      const s = path.join(root, rel), d = path.join(mir, rel);
+      if (mirInsideWs && path.resolve(s).startsWith(mirAbs + path.sep)) continue; // 防镜像自我复制
+      const ss = await stat(s), ds = await stat(d);
+      if (!ss) continue;
+      if (process.env.BRIDGE_DEBUG) console.log('[dbg] %s ss.mtime=%s ds.mtime=%s ls=%s size=%s/%s', rel, ss.mtimeMs, ds && ds.mtimeMs, ls, ss.size, ds && ds.size);
+      if (!ds || !ds.isFile() || ds.size !== ss.size || Math.abs(ds.mtimeMs - ss.mtimeMs) > TOL) {
+        await copyPreserve(s, d); copied++;
+      } else if (ss.mtimeMs >= ls - 3000 || ds.mtimeMs >= ls - 3000 || Math.abs(ss.mtimeMs - ds.mtimeMs) > 2) {
+        // 容差内：近期碰过、或两端 mtime 不一致（回拨/解压带旧时间戳）→ 内容比对兜底
+        if (!(await sameContent(s, d))) { await copyPreserve(s, d); copied++; }
+      }
+    }
+    const mirDirs = [];
+    const mirFiles = await walkClean(mir, mir, ex, [], mirDirs);
+    for (const rel of mirFiles) {
+      if (srcSet.has(rel)) continue;
+      try { await fsp.unlink(path.join(mir, rel)); deleted++; } catch (e) { /* 已被删，忽略 */ }
+    }
+    // 清理镜像里工作区已不存在的空目录（自底向上；源侧仍存在的目录不动，含刚建好的合法空目录）
+    const srcDirSet = new Set(srcDirs);
+    const mirDirsDesc = mirDirs.slice().sort((a, b) => b.split(path.sep).length - a.split(path.sep).length);
+    for (const rel of mirDirsDesc) {
+      if (srcDirSet.has(rel)) continue;
+      try { await fsp.rmdir(path.join(mir, rel)); pruned++; } catch (e) { /* 非空或已删，忽略 */ }
+    }
+    await setLastSync(Date.now());
+    if (process.env.BRIDGE_DEBUG) console.log('[dbg] setLastSync=%s silent=%s', Date.now(), silent);
+    log(`单向更新完成：更新${copied} 删除${deleted}${pruned ? ' 清空目录' + pruned : ''} → ${mir}`);
+    if (!silent) vscode.window.showInformationMessage(`文件桥：单向更新完成（更新${copied}，删除${deleted}），手机目录已与工作区一致。`);
+  } catch (e) {
+    ok = false;
+    log('更新失败：' + e.message);
+    if (!silent) vscode.window.showErrorMessage('文件桥更新失败：' + e.message);
+  } finally {
+    syncing = false; renderStatus();
+    if (pendingSync) { pendingSync = false; setTimeout(() => { push(true); }, 300); }
+  }
+  return ok;
+}
+
+// ================= v0.10.0 双向同步引擎（twoWay=true） =================
+let syncEventsLog = [];
+function twoWayOn() { try { return cfg().get('twoWay', true) !== false; } catch (e) { return true; } }
+function pollMs() { const v = Number(cfg().get('pollMs', 2500)); return (isFinite(v) && v >= 500) ? Math.min(v, 60000) : 2500; }
+function conflictPolicy() { const v = String(cfg().get('conflictPolicy', 'newer') || 'newer'); return ['newer', 'workspace', 'mirror'].includes(v) ? v : 'newer'; }
+function bridgeDataRoot() { return path.join(os.homedir(), '.termux-file-bridge'); }
+function syncStatePath(root) { const h = crypto.createHash('sha256').update(path.resolve(String(root || ''))).digest('hex').slice(0, 16); return path.join(bridgeDataRoot(), 'sync-state', h + '.json'); }
+function conflictsRoot(ts) { return path.join(bridgeDataRoot(), 'conflicts', ts); }
+async function sha256File(p) { const b = await fsp.readFile(p); return crypto.createHash('sha256').update(b).digest('hex'); }
+function loadBaseline(root, mir) {
+  try {
+    const raw = fs.readFileSync(syncStatePath(root), 'utf8');
+    const o = JSON.parse(raw);
+    if (!o || typeof o !== 'object' || !o.files || typeof o.files !== 'object') return null;
+    if (mir && path.resolve(String(o.mirror || '')) !== path.resolve(String(mir))) return null; // 镜像目录换了 → 重新握手，不把新空目录当删除
+    return { files: o.files, dirs: Array.isArray(o.dirs) ? o.dirs : [], mirror: o.mirror, updatedAt: o.updatedAt || 0 };
+  } catch (e) { return null; }
+}
+function saveBaseline(root, obj) {
+  const fp = syncStatePath(root);
+  fs.mkdirSync(path.dirname(fp), { recursive: true });
+  const tmp = fp + '.tmp-' + process.pid + '-' + Date.now();
+  fs.writeFileSync(tmp, JSON.stringify(Object.assign({ version: 1, root: path.resolve(root), updatedAt: Date.now() }, obj), null, 2));
+  fs.renameSync(tmp, fp);
+}
+async function atomicCopy(src, dst) {
+  await fsp.mkdir(path.dirname(dst), { recursive: true });
+  const tmp = dst + '.tmp-tfb-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+  try {
+    await fsp.copyFile(src, tmp);
+    const s = await fsp.stat(src);
+    try { await fsp.utimes(tmp, s.atime, s.mtime); } catch (e) { /* FUSE 可能不支持，忽略 */ }
+    await fsp.rename(tmp, dst);
+  } catch (e) { try { await fsp.unlink(tmp); } catch (e2) {} throw e; }
+}
+async function scanDirsOnly(root, ex) {
+  const dirs = [];
+  async function rec(dir, relDir) {
+    let entries; try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) { return; }
+    for (const ent of entries) {
+      if (ex.includes(ent.name)) continue;
+      if (!ent.isDirectory()) continue;
+      const rel = relDir ? relDir + '/' + ent.name : ent.name;
+      dirs.push(rel);
+      await rec(path.join(dir, ent.name), rel);
+    }
+  }
+  if (fs.existsSync(root)) await rec(root, '');
+  return dirs;
+}
+// 扫描一侧：先 stat；只有 size/mtime 与基线不同（或基线没有）才算 sha256。基线记录各侧实际 mtime，避免 FUSE 时间戳误差导致循环触发
+async function twoWayScan(root, ex, base, side, onFile) {
+  const files = new Map(); const dirs = [];
+  async function rec(dir, relDir) {
+    let entries; try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) { return; }
+    for (const ent of entries) {
+      if (ex.includes(ent.name)) continue;
+      const full = path.join(dir, ent.name);
+      const rel = relDir ? relDir + '/' + ent.name : ent.name;
+      if (ent.isDirectory()) { dirs.push(rel); await rec(full, rel); }
+      else if (ent.isFile()) {
+        let st; try { st = await fsp.stat(full); } catch (e) { continue; }
+        const b = base && base.files ? base.files[rel] : null;
+        const bm = b ? (side === 'ws' ? (b.wsMtimeMs !== undefined ? b.wsMtimeMs : b.mtimeMs) : (b.mirMtimeMs !== undefined ? b.mirMtimeMs : b.mtimeMs)) : undefined;
+        let sha;
+        if (b && b.sha256 && st.size === b.size && bm !== undefined && Math.abs(st.mtimeMs - bm) <= 2) sha = b.sha256;
+        else { try { sha = await sha256File(full); } catch (e) { continue; } }
+        files.set(rel, { size: st.size, mtimeMs: st.mtimeMs, sha256: sha });
+        if (onFile) onFile(files.size);
+      }
+    }
+  }
+  if (fs.existsSync(root)) await rec(root, '');
+  return { files, dirs, exists: fs.existsSync(root) };
+}
+function emitProgress(phase, cur, total, message, extra) {
+  const st = Object.assign({}, syncProgress, { phase, cur, total, message, at: Date.now(), running: phase !== 'done' && phase !== 'error' }, extra || {});
+  syncProgress = st;
+  syncEventsLog.push({ phase, cur, total, message, at: st.at });
+  if (syncEventsLog.length > 300) syncEventsLog.splice(0, syncEventsLog.length - 300);
+  if (withProgressReporter && message) {
+    let inc = 0;
+    if (phase === 'sync' && total > 0) inc = 100 / total;
+    else if (phase === 'done') inc = 0;
+    try { withProgressReporter.report({ message: message, increment: inc }); } catch (e) { /* 忽略进度上报错误 */ }
+  }
+  if (syncPanel) { try { syncPanel.webview.postMessage({ type: 'syncProgress', state: st }); } catch (e) { /* 忽略 */ } }
+  renderStatus();
+}
+function pushSyncHistory(rec) {
+  syncHistory.unshift(rec);
+  if (syncHistory.length > 20) syncHistory.length = 20;
+  if (syncPanel) { try { syncPanel.webview.postMessage({ type: 'syncHistory', history: syncHistory }); } catch (e) {} }
+}
+async function backupConflict(ts, rel, srcPath) {
+  const dst = path.join(conflictsRoot(ts), rel);
+  await atomicCopy(srcPath, dst);
+  return dst;
+}
+
+async function runTwoWaySync(opts) {
+  opts = opts || {};
+  if (opts.useWithProgress && vscode.window.withProgress && vscode.ProgressLocation) {
+    return await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: '文件桥：启动校验与双向同步', cancellable: false }, async progress => {
+      withProgressReporter = progress;
+      try { return await runTwoWayCore(opts); } finally { withProgressReporter = null; }
+    });
+  }
+  return await runTwoWayCore(opts);
+}
+
+async function runTwoWayCore(opts) {
+  const silent = !!opts.silent;
+  const t0 = Date.now();
+  const root = wsRoot();
+  const emptyRes = { ok: false, scanned: 0, updated: 0, pulled: 0, deleted: 0, conflicts: 0, backedUp: [], actions: [], errors: [], durationMs: 0, trigger: opts.trigger || 'manual' };
+  if (!root) { if (!silent) warnNoWs(); return emptyRes; }
+  if (mode() !== 'mirror') { if (!silent) vscode.window.showInformationMessage('文件桥：当前为直连模式，工作区本身就在手机可见目录，无需同步镜像。'); return emptyRes; }
+  if (syncing) { pendingSync = true; if (!silent) vscode.window.showInformationMessage('文件桥：正在同步中，请稍候…'); return Object.assign({}, emptyRes, { busy: true }); }
+  if (!fs.existsSync(sharedRoot())) { warnStorage(); return emptyRes; }
+  const mir = mirrorDir();
+  const mirAbs = path.resolve(mir), rootAbs = path.resolve(root);
+  const mirR = realResolve(mirAbs), rootR = realResolve(rootAbs);
+  if (mirAbs === rootAbs || mirR === rootR) {
+    const msg = '文件桥：镜像目录不能与工作区相同（同路径复制会毁文件），已拒绝同步';
+    log(msg); if (!silent) vscode.window.showErrorMessage(msg); return emptyRes;
+  }
+  if (rootAbs.startsWith(mirAbs + path.sep) || rootR.startsWith(mirR + path.sep)) {
+    const msg = '文件桥：镜像目录不能是工作区的上级目录（请把 mirrorRoot 指到别处，或开启 appendProjectName）';
+    log(msg); if (!silent) vscode.window.showErrorMessage(msg); return emptyRes;
+  }
+  if (mirAbs.startsWith(rootAbs + path.sep) || mirR.startsWith(rootR + path.sep)) {
+    const msg = '文件桥：镜像目录不能在工作区内部（会自我复制并污染工作区），请把 mirrorRoot 改到手机共享存储（📂 工作区管理 →「镜像目录」）';
+    log(msg); if (!silent) vscode.window.showErrorMessage(msg); return emptyRes;
+  }
+  if (!underShared(mir)) {
+    const msg = '文件桥：镜像目录不在手机共享存储下，文件管理器将看不到它';
+    log(msg); if (!silent) vscode.window.showWarningMessage(msg);
+  }
+  if (opts.showPanel) openSyncPanel();
+  syncing = true;
+  const ex = excludes();
+  const stats = Object.assign({}, emptyRes, { ok: true });
+  const base = loadBaseline(root, mir);
+  stats.firstHandshake = !base;
+  syncEventsLog = [];
+  emitProgress('scan', 0, 0, '校验 0 个文件', { summary: null, errors: [] });
+  log(`开始${stats.firstHandshake ? '首次握手' : '双向校验'}：${shortPath(root)} ↔ ${shortPath(mir)}（策略 ${conflictPolicy()}）`);
+  let finalDirs = [];
+  try {
+    const W = await twoWayScan(root, ex, base, 'ws', n => { if (n <= 3 || n % 5 === 0) emitProgress('scan', n, 0, `校验 ${n} 个文件`); });
+    const M = await twoWayScan(mir, ex, base, 'mir', n => { if (n <= 3 || n % 5 === 0) emitProgress('scan', n + W.files.size, 0, `校验 ${n + W.files.size} 个文件`); });
+    const union = new Set([...W.files.keys(), ...M.files.keys()]);
+    stats.scanned = union.size; stats.wsFiles = W.files.size; stats.mirFiles = M.files.size;
+    emitProgress('scan', stats.wsFiles + stats.mirFiles, stats.wsFiles + stats.mirFiles, `校验 ${union.size}/${union.size}`);
+    const baseFiles = base ? base.files : {};
+    const baseDirs = new Set(base && base.dirs ? base.dirs : []);
+    // 计划
+    const plan = [];
+    for (const rel of union) {
+      const w = W.files.get(rel), m = M.files.get(rel), b = baseFiles[rel];
+      const bh = b ? b.sha256 : undefined;
+      const wChanged = w ? (!b || w.sha256 !== bh) : !!b;
+      const mChanged = m ? (!b || m.sha256 !== bh) : !!b;
+      if (!w && !m) continue;
+      if (w && m && w.sha256 === m.sha256) continue;
+      if (wChanged && !mChanged) {
+        if (w) plan.push({ rel, op: 'push' });
+        else plan.push({ rel, op: 'deleteMirror' });
+      } else if (!wChanged && mChanged) {
+        if (m) plan.push({ rel, op: 'pull' });
+        else plan.push({ rel, op: 'deleteWorkspace' });
+      } else if (wChanged && mChanged) {
+        const pol = conflictPolicy();
+        let win;
+        if (pol === 'workspace') win = 'workspace';
+        else if (pol === 'mirror') win = 'mirror';
+        else {
+          // newer：默认修改时间较新一方胜出；一边删一边改时保留仍存在（被修改）的一方
+          if (w && m) win = (w.mtimeMs > m.mtimeMs + 1) ? 'workspace' : ((m.mtimeMs > w.mtimeMs + 1) ? 'mirror' : 'workspace');
+          else if (w) win = 'workspace';
+          else win = 'mirror';
+        }
+        if (win === 'workspace') plan.push({ rel, op: w ? 'conflictPush' : 'conflictDeleteMirror', conflict: 'workspace' });
+        else plan.push({ rel, op: m ? 'conflictPull' : 'conflictDeleteWorkspace', conflict: 'mirror' });
+      }
+    }
+    // 应用的最终内容与“扫描时看到的”两侧 stat（用于写基线）：
+    // 不用同步结束后再 stat 的实时值——若外部恰在同步过程中改了源文件/目标文件，实时 stat 会把新 mtime 配旧 hash，导致轮询缓存误判“没变”而永久漏同步。
+    // 写入新文件时目标侧 mtime 记为源侧扫描 mtime（atomicCopy 会 utimes 成该时间）；FUSE 若取整导致偏差，下次只会多算一次 hash 然后对齐，不会丢改动。
+    const finalMap = new Map();
+    for (const rel of union) {
+      const w = W.files.get(rel), m = M.files.get(rel);
+      if (w && m) finalMap.set(rel, { sha: w.sha256, wsMtimeMs: w.mtimeMs, wsSize: w.size, mirMtimeMs: m.mtimeMs, mirSize: m.size });
+      else if (w) finalMap.set(rel, { sha: w.sha256, wsMtimeMs: w.mtimeMs, wsSize: w.size, mirMtimeMs: w.mtimeMs, mirSize: w.size });
+      else if (m) finalMap.set(rel, { sha: m.sha256, wsMtimeMs: m.mtimeMs, wsSize: m.size, mirMtimeMs: m.mtimeMs, mirSize: m.size });
+    }
+    const statFrom = (w, m) => {
+      if (w) return { sha: w.sha256, wsMtimeMs: w.mtimeMs, wsSize: w.size, mirMtimeMs: w.mtimeMs, mirSize: w.size };
+      return { sha: m.sha256, wsMtimeMs: m.mtimeMs, wsSize: m.size, mirMtimeMs: m.mtimeMs, mirSize: m.size };
+    };
+    const failed = new Set();
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const totalSync = plan.length;
+    emitProgress('sync', 0, totalSync, `同步 0/${totalSync}`, { summary: null });
+    for (let i = 0; i < plan.length; i++) {
+      const a = plan[i]; const rel = a.rel;
+      const wp = path.join(root, rel), mp = path.join(mir, rel);
+      try {
+        if (a.op === 'push') { const w = W.files.get(rel); await atomicCopy(wp, mp); stats.updated++; finalMap.set(rel, statFrom(w, null)); stats.actions.push({ op: 'push', rel }); }
+        else if (a.op === 'pull') { const m = M.files.get(rel); await atomicCopy(mp, wp); stats.pulled++; finalMap.set(rel, statFrom(null, m)); stats.actions.push({ op: 'pull', rel }); }
+        else if (a.op === 'deleteMirror') { try { await fsp.unlink(mp); stats.deleted++; } catch (e) { if (e.code !== 'ENOENT') throw e; } finalMap.delete(rel); stats.actions.push({ op: 'deleteMirror', rel }); }
+        else if (a.op === 'deleteWorkspace') { try { await fsp.unlink(wp); stats.deleted++; } catch (e) { if (e.code !== 'ENOENT') throw e; } finalMap.delete(rel); stats.actions.push({ op: 'deleteWorkspace', rel }); }
+        else if (a.op === 'conflictPush') {
+          if (M.files.has(rel)) { const bp = await backupConflict(ts, rel, mp); stats.backedUp.push(bp); }
+          const w = W.files.get(rel); await atomicCopy(wp, mp); stats.conflicts++; stats.updated++; finalMap.set(rel, statFrom(w, null)); stats.actions.push({ op: 'conflict', winner: 'workspace', rel, backup: stats.backedUp[stats.backedUp.length - 1] || '' });
+        } else if (a.op === 'conflictPull') {
+          if (W.files.has(rel)) { const bp = await backupConflict(ts, rel, wp); stats.backedUp.push(bp); }
+          const m = M.files.get(rel); await atomicCopy(mp, wp); stats.conflicts++; stats.pulled++; finalMap.set(rel, statFrom(null, m)); stats.actions.push({ op: 'conflict', winner: 'mirror', rel, backup: stats.backedUp[stats.backedUp.length - 1] || '' });
+        } else if (a.op === 'conflictDeleteMirror') {
+          if (M.files.has(rel)) { const bp = await backupConflict(ts, rel, mp); stats.backedUp.push(bp); }
+          try { await fsp.unlink(mp); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+          stats.conflicts++; stats.deleted++; finalMap.delete(rel); stats.actions.push({ op: 'conflict', winner: 'workspace', rel, deleted: true });
+        } else if (a.op === 'conflictDeleteWorkspace') {
+          if (W.files.has(rel)) { const bp = await backupConflict(ts, rel, wp); stats.backedUp.push(bp); }
+          try { await fsp.unlink(wp); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+          stats.conflicts++; stats.deleted++; finalMap.delete(rel); stats.actions.push({ op: 'conflict', winner: 'mirror', rel, deleted: true });
+        }
+      } catch (e) {
+        failed.add(rel);
+        const em = `${rel}：${e && e.message || e}`;
+        stats.errors.push(em); log('同步项失败 ' + em);
+      }
+      emitProgress('sync', i + 1, totalSync, `同步 ${i + 1}/${totalSync}`, { summary: null, errors: stats.errors.slice() });
+    }
+    // 目录：新增空目录双向传播；基线中存在但一侧已删除的空目录清理（自底向上 rmdir，仅删空目录）
+    const wDirOrig = new Set(W.dirs), mDirOrig = new Set(M.dirs);
+    for (const d of W.dirs) {
+      if (ex.includes(path.basename(d))) continue;
+      if (!baseDirs.has(d) && !mDirOrig.has(d)) { try { await fsp.mkdir(path.join(mir, d), { recursive: true }); } catch (e) { stats.errors.push('mkdir镜像 ' + d + '：' + e.message); } }
+    }
+    for (const d of M.dirs) {
+      if (!baseDirs.has(d) && !wDirOrig.has(d)) { try { await fsp.mkdir(path.join(root, d), { recursive: true }); } catch (e) { stats.errors.push('mkdir工作区 ' + d + '：' + e.message); } }
+    }
+    const desc = arr => arr.slice().sort((a, b) => b.split('/').length - a.split('/').length);
+    for (const d of desc([...baseDirs].filter(x => !wDirOrig.has(x) && mDirOrig.has(x)))) { try { await fsp.rmdir(path.join(mir, d)); stats.deleted++; } catch (e) { /* 非空或已删 */ } }
+    for (const d of desc([...baseDirs].filter(x => !mDirOrig.has(x) && wDirOrig.has(x)))) { try { await fsp.rmdir(path.join(root, d)); stats.deleted++; } catch (e) { /* 非空或已删 */ } }
+    // 写基线：记录同步后两侧真实 stat；失败项保留旧基线（下次重试）
+    const filesOut = {};
+    for (const [rel, st] of finalMap) {
+      if (failed.has(rel)) { if (baseFiles[rel]) filesOut[rel] = baseFiles[rel]; continue; }
+      filesOut[rel] = { size: st.wsSize !== undefined ? st.wsSize : st.mirSize, mtimeMs: st.wsMtimeMs !== undefined ? st.wsMtimeMs : st.mirMtimeMs, sha256: st.sha, wsMtimeMs: st.wsMtimeMs, wsSize: st.wsSize, mirMtimeMs: st.mirMtimeMs, mirSize: st.mirSize };
+    }
+    // 保留失败/未涉及但仍在基线的文件（例如被排除项不碰）
+    finalDirs = Array.from(new Set([...(await scanDirsOnly(root, ex)), ...(await scanDirsOnly(mir, ex))])).sort();
+    saveBaseline(root, { mirror: path.resolve(mir), files: filesOut, dirs: finalDirs });
+    await setLastSync(Date.now());
+    stats.durationMs = Date.now() - t0;
+    lastTwoWayResult = stats;
+    const summary = { scanned: stats.scanned, updated: stats.updated, pulled: stats.pulled, deleted: stats.deleted, conflicts: stats.conflicts, durationMs: stats.durationMs, backedUp: stats.backedUp.slice(), errors: stats.errors.slice(), firstHandshake: stats.firstHandshake, wsFiles: stats.wsFiles, mirFiles: stats.mirFiles, at: Date.now(), trigger: stats.trigger };
+    if (stats.errors.length) stats.ok = false;
+    pushSyncHistory(summary);
+    try { await Promise.resolve(context.workspaceState.update('lastTwoWaySummary', summary)); } catch (e) {}
+    const doneMsg = `完成：扫描 ${stats.scanned} 个文件，更新 ${stats.updated}，回传 ${stats.pulled}，删除 ${stats.deleted}，冲突 ${stats.conflicts}（${stats.durationMs}ms${stats.errors.length ? '，失败 ' + stats.errors.length : ''}）`;
+    emitProgress('done', stats.scanned, stats.scanned, doneMsg, { summary, errors: stats.errors.slice(), running: false });
+    log('双向同步' + doneMsg + ` → ${mir}`);
+    if (!silent) {
+      if (stats.errors.length) vscode.window.showWarningMessage('文件桥：同步完成但有 ' + stats.errors.length + ' 个失败项，详情请看「文件桥·同步进度」面板。');
+      else vscode.window.showInformationMessage('文件桥：' + doneMsg);
+    }
+  } catch (e) {
+    stats.ok = false;
+    stats.errors.push(String(e && e.message || e));
+    stats.durationMs = Date.now() - t0;
+    log('双向同步失败：' + e.message);
+    emitProgress('error', 0, 0, '同步失败：' + e.message, { summary: null, errors: stats.errors.slice(), running: false });
+    if (!silent) vscode.window.showErrorMessage('文件桥双向同步失败：' + e.message);
+  } finally {
+    syncing = false;
+    ignoringUntil = Date.now() + 1000;
+    lastMirrorSnap = null;
+    renderStatus();
+    if (pendingSync) { pendingSync = false; setTimeout(() => { runSyncAuto(); }, 300); }
+  }
+  return stats;
+}
+
+function git(args, cwd) {
+  return new Promise(res => execFile('git', args, { cwd }, (err, stdout) => res({ err, stdout: stdout || '' })));
+}
+async function gitCompat(root) {
+  const inside = await git(['rev-parse', '--is-inside-work-tree'], root);
+  if (inside.err) { log('git 兼容配置跳过：不是 git 仓库或未安装 git（' + root + '）'); return false; }
+  const a = await git(['config', 'core.fileMode', 'false'], root);
+  const b = await git(['config', 'core.symlinks', 'false'], root);
+  if (a.err || b.err) { log('git 兼容参数写入失败：' + ((a.err || b.err).message || '')); return false; }
+  const g = await git(['config', '--global', '--get-all', 'safe.directory'], root);
+  if (!g.stdout.split('\n').includes(root)) {
+    const add = await git(['config', '--global', '--add', 'safe.directory', root], root);
+    if (add.err) { log('safe.directory 写入失败：' + (add.err.message || '')); return false; }
+  }
+  log('已配置 git 兼容参数：' + root);
+  return true;
+}
+
+// 直连迁移：整项目(含 .git)复制到共享存储并配置 git 兼容参数。
+// 目标已存在时「覆盖合并」= 复制全部文件，并清理目标里工作区已不存在的文件（避免陈旧残留）。
+async function migrate() {
+  const root = wsRoot(); if (!root) return warnNoWs();
+  if (underShared(root)) { vscode.window.showInformationMessage('文件桥：工作区已在共享存储中，无需迁移。'); return; }
+  if (!fs.existsSync(sharedRoot())) return warnStorage();
+  const dest = path.join(expandHome(cfg().get('directRoot', '~/storage/shared/Code')), path.basename(root));
+  if (fs.existsSync(dest)) {
+    const ok = await vscode.window.showWarningMessage(`目标已存在：${dest}，覆盖合并（会清理目标里工作区已不存在的文件）？`, { modal: true }, '覆盖合并');
+    if (ok !== '覆盖合并') return;
+  }
+  syncing = true; renderStatus();
+  try {
+    await mkdirTree(root, dest); // 含空目录（.git/objects、.git/refs 等），否则迁移后 git 不认仓库
+    const files = await walk(root, root, [], []);
+    for (const rel of files) await copyPreserve(path.join(root, rel), path.join(dest, rel));
+    // 覆盖合并：清掉目标侧多出来的旧文件（工作区是唯一事实源）
+    const destSet = new Set(files);
+    let removed = 0;
+    for (const rel of await walkClean(dest, dest, [], [], null)) {
+      if (destSet.has(rel)) continue;
+      try { await fsp.unlink(path.join(dest, rel)); removed++; } catch (e) { /* 忽略 */ }
+    }
+    await gitCompat(dest);
+    log(`迁移完成：${dest}（${files.length} 个文件${removed ? '，清理陈旧文件' + removed : ''}）`);
+    const open = await vscode.window.showInformationMessage(
+      `文件桥：已迁移到 ${dest} 并配置 git 兼容参数。注意：共享存储不支持可执行位/符号链接，git hooks 与项目脚本在其中无法执行。`,
+      '打开新位置'
+    );
+    if (open) vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(dest), false);
+  } catch (e) {
+    log('迁移失败：' + e.message);
+    vscode.window.showErrorMessage('文件桥迁移失败：' + e.message);
+  }
+  syncing = false; renderStatus();
+}
+
+// ================= v0.10.0 同步进度面板 + 镜像侧轮询 =================
+function syncPanelHtml(cspSource) {
+  const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  return `<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src ${cspSource} 'nonce-${nonce}';">
+<style>
+ body{font-family:var(--vscode-font-family);color:var(--vscode-editor-foreground);background:var(--vscode-editor-background);margin:0;padding:12px;font-size:13px}
+ #top{display:flex;align-items:center;gap:8px;margin-bottom:10px} .title{font-weight:700;font-size:15px;margin-right:auto}
+ button{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border:none;border-radius:3px;padding:5px 12px;cursor:pointer}
+ button:disabled{opacity:.55;cursor:default}
+ #bSyncNow{font-weight:700}
+ .card{border:1px solid var(--vscode-panel-border,#8886);border-radius:6px;padding:12px;margin-bottom:12px}
+ #stage{font-size:15px;font-weight:600;margin-bottom:10px;min-height:22px}
+ .bar{height:18px;border-radius:9px;background:var(--vscode-editorWidget-background,#8883);overflow:hidden;border:1px solid var(--vscode-panel-border,#8886)}
+ #fill{height:100%;width:0%;background:var(--vscode-progressBar-background,#0e639c);transition:width .25s ease}
+ .line{display:flex;justify-content:space-between;margin-top:6px;opacity:.9}
+ #summary{margin-top:10px;line-height:1.7;font-size:13px}
+ #errs{margin-top:8px;color:var(--vscode-errorForeground,#c62828);white-space:pre-wrap;line-height:1.5}
+ h3{font-size:13px;margin:10px 0 6px} .hrow{padding:4px 0;border-bottom:1px dashed var(--vscode-panel-border,#8884);opacity:.9}
+ .note{margin-top:10px;opacity:.75;font-size:12px;line-height:1.6}
+</style></head><body>
+<div id="top"><span class="title">📡 文件桥·同步进度 · v${EXT_VERSION}</span><button id="bSyncNow">立即同步</button><button id="bClose">关闭</button></div>
+<div class="card">
+ <div id="stage">等待同步…</div>
+ <div class="bar"><div id="fill"></div></div>
+ <div class="line"><span id="pct">0%</span><span id="counts"></span></div>
+ <div id="summary"></div><div id="errs"></div>
+</div>
+<h3>最近同步记录</h3><div id="hist">暂无记录</div>
+<div class="note">双向同步：工作区 ↔ 手机镜像（twoWay 默认开启）。冲突默认「修改时间较新一方胜出」，败方原文件备份到 ~/.termux-file-bridge/conflicts/；工作区/镜像的重命名按“删 + 增”传播。</div>
+<script nonce="${nonce}">
+const api = acquireVsCodeApi(); const $ = id => document.getElementById(id);
+function render(s) { if (!s) return; const ph = s.phase || 'idle'; let pct = 0;
+  if (ph === 'done' || ph === 'error') pct = 100; else if (s.total > 0) pct = Math.min(99, Math.round(s.cur / s.total * 100)); else if (ph === 'scan') pct = Math.min(15, 5 + (s.cur || 0));
+  $('fill').style.width = pct + '%'; $('fill').style.background = ph === 'error' ? '#c62828' : (ph === 'done' ? '#2e7d32' : '');
+  $('stage').textContent = s.message || '等待同步…'; $('pct').textContent = pct + '%';
+  $('counts').textContent = s.total > 0 ? ((ph === 'scan' ? '校验 ' : '同步 ') + (s.cur || 0) + '/' + s.total) : '';
+  const sum = s.summary;
+  if (sum) { $('summary').textContent = '扫描 ' + sum.scanned + ' 个文件 · 更新 ' + sum.updated + ' · 回传 ' + sum.pulled + ' · 删除 ' + sum.deleted + ' · 冲突 ' + sum.conflicts + ' · 耗时 ' + sum.durationMs + 'ms' + (sum.firstHandshake ? '（首次握手）' : '') + (sum.conflicts ? ' · 备份 ' + (sum.backedUp || []).length + ' 个文件' : '') + (sum.updated + sum.pulled + sum.deleted + sum.conflicts === 0 ? ' · 已是最新' : ''); }
+  else $('summary').textContent = '';
+  const errs = s.errors || []; $('errs').textContent = errs.length ? '失败：' + errs.join('；') : '';
+  const btn = $('bSyncNow'); if (btn) { btn.disabled = !!s.running; btn.textContent = s.running ? '同步中…' : '立即同步'; }
+}
+function renderHist(h) { const box = $('hist'); box.innerHTML = ''; if (!h || !h.length) { box.textContent = '暂无记录'; return; }
+  h.slice(0, 10).forEach(r => { const d = document.createElement('div'); d.className = 'hrow';
+    d.textContent = new Date(r.at).toLocaleString() + ' · 扫描' + r.scanned + ' 更新' + r.updated + ' 回传' + r.pulled + ' 删除' + r.deleted + ' 冲突' + r.conflicts + ' · ' + r.durationMs + 'ms' + (r.errors && r.errors.length ? ' · 失败' + r.errors.length : '');
+    box.appendChild(d); }); }
+window.addEventListener('message', e => { const m = e.data; if (m.type === 'syncProgress') render(m.state); else if (m.type === 'syncHistory') renderHist(m.history); });
+$('bClose').onclick = () => api.postMessage({ type: 'close' });
+$('bSyncNow').onclick = () => api.postMessage({ type: 'syncNow' });
+api.postMessage({ type: 'ready' });
+</script></body></html>`;
+}
+function openSyncPanel() {
+  if (syncPanel) {
+    try { syncPanel.reveal(); syncPanel.webview.postMessage({ type: 'syncProgress', state: syncProgress }); syncPanel.webview.postMessage({ type: 'syncHistory', history: syncHistory }); } catch (e) {}
+    return;
+  }
+  syncPanel = vscode.window.createWebviewPanel('termuxFileBridgeSync', '文件桥·同步进度 · v' + EXT_VERSION, vscode.ViewColumn.One, { enableScripts: true, retainContextWhenHidden: true });
+  syncPanel.webview.html = syncPanelHtml(syncPanel.webview.cspSource);
+  syncPanel.onDidDispose(() => { syncPanel = null; });
+  syncPanel.webview.onDidReceiveMessage(m => {
+    if (!m) return;
+    if (m.type === 'ready') { try { syncPanel.webview.postMessage({ type: 'syncProgress', state: syncProgress }); syncPanel.webview.postMessage({ type: 'syncHistory', history: syncHistory }); } catch (e) {} }
+    else if (m.type === 'syncNow') { try { Promise.resolve(runSyncCommand()).catch(e => log('手动同步失败：' + (e && e.message || e))); } catch (e) { log('手动同步失败：' + (e && e.message || e)); } }
+    else if (m.type === 'close') { try { syncPanel.dispose(); } catch (e) {} }
+  });
+}
+
+async function mirrorSnapshot(mir, ex) {
+  if (!fs.existsSync(mir)) return new Map();
+  const map = new Map();
+  async function rec(dir, relDir) {
+    let entries; try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) { return; }
+    for (const ent of entries) {
+      if (ex.includes(ent.name)) continue;
+      const full = path.join(dir, ent.name);
+      const rel = relDir ? relDir + '/' + ent.name : ent.name;
+      if (ent.isDirectory()) { map.set('d:' + rel, '1'); await rec(full, rel); }
+      else if (ent.isFile()) { let st; try { st = await fsp.stat(full); } catch (e) { continue; } map.set('f:' + rel, st.size + ':' + st.mtimeMs); }
+    }
+  }
+  await rec(mir, '');
+  return map;
+}
+function snapDiff(a, b) {
+  if (!a || !b) return true;
+  if (a.size !== b.size) return true;
+  for (const [k, v] of a) { if (b.get(k) !== v) return true; }
+  return false;
+}
+// 镜像当前快照与基线是否不一致：用于同步刚结束时补捉“同步过程中/忽略窗口内”错过的外部改动，避免只重置快照而漏掉这次修改
+async function mirrorDiffersFromBaseline(mir, ex) {
+  const root = wsRoot(); if (!root) return false;
+  const base = loadBaseline(root, mir); if (!base) return true;
+  const snap = await mirrorSnapshot(mir, ex);
+  const fkeys = new Set();
+  for (const [k, v] of snap) {
+    if (!k.startsWith('f:')) continue;
+    const rel = k.slice(2); fkeys.add(rel);
+    const b = base.files[rel]; if (!b) return true;
+    const idx = String(v).indexOf(':');
+    const sz = Number(String(v).slice(0, idx)), mt = Number(String(v).slice(idx + 1));
+    const bm = b.mirMtimeMs !== undefined ? b.mirMtimeMs : b.mtimeMs;
+    if (sz !== (b.mirSize !== undefined ? b.mirSize : b.size)) return true;
+    if (!isFinite(mt) || Math.abs(mt - bm) > 2) return true;
+  }
+  for (const rel of Object.keys(base.files || {})) if (!fkeys.has(rel)) return true;
+  const dkeys = new Set(); for (const k of snap.keys()) if (k.startsWith('d:')) dkeys.add(k.slice(2));
+  const bdirs = new Set(base.dirs || []);
+  if (dkeys.size !== bdirs.size) return true;
+  for (const d of dkeys) if (!bdirs.has(d)) return true;
+  return false;
+}
+function ensureMirrorWatch(mir) {
+  if (mirrorWatchedDir === mir && mirrorFsWatcher) return;
+  try { if (mirrorFsWatcher) mirrorFsWatcher.close(); } catch (e) {}
+  mirrorFsWatcher = null; mirrorWatchedDir = null;
+  if (!fs.existsSync(mir)) return;
+  const onEv = () => {
+    if (!twoWayOn() || mode() !== 'mirror' || !autoSync()) return;
+    if (syncing) { pendingSync = true; return; }
+    if (Date.now() < ignoringUntil) return;
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => { runSyncAuto(); }, 250);
+  };
+  try { mirrorFsWatcher = fs.watch(mir, { recursive: true }, onEv); mirrorWatchedDir = mir; mirrorFsWatcher.on('error', () => {}); }
+  catch (e) {
+    try { mirrorFsWatcher = fs.watch(mir, onEv); mirrorWatchedDir = mir; mirrorFsWatcher.on('error', () => {}); } catch (e2) { mirrorFsWatcher = null; }
+  }
+}
+function runSyncAuto() {
+  if (mode() !== 'mirror' || !autoSync()) return;
+  if (twoWayOn()) return runTwoWaySync({ trigger: 'auto', silent: true, useWithProgress: false });
+  return push(true);
+}
+async function mirrorPollTick() {
+  if (!twoWayOn() || mode() !== 'mirror' || !autoSync()) { lastMirrorSnap = null; return; }
+  const root = wsRoot(); if (!root) return;
+  const cur = pollMs();
+  if (cur !== mirrorPollIntervalMs) {
+    if (mirrorPollTimer) clearInterval(mirrorPollTimer);
+    mirrorPollIntervalMs = cur;
+    mirrorPollTimer = setInterval(() => { mirrorPollTick().catch(e => log('镜像轮询失败：' + e.message)); }, cur);
+  }
+  if (syncing) return;
+  const mir = mirrorDir();
+  ensureMirrorWatch(mir);
+  const snap = await mirrorSnapshot(mir, excludes());
+  if (lastMirrorSnap === null) {
+    let diffBase = false;
+    try { diffBase = await mirrorDiffersFromBaseline(mir, excludes()); } catch (e) { diffBase = false; }
+    if (!diffBase) { lastMirrorSnap = snap; return; }
+  } else if (!snapDiff(lastMirrorSnap, snap)) return;
+  if (Date.now() < ignoringUntil) return; // 不推进快照：忽略窗口结束后还能再次检测到这次改动
+  lastMirrorSnap = snap;
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(() => { runSyncAuto(); }, 150);
+}
+function stopMirrorPolling() {
+  if (mirrorPollTimer) { clearInterval(mirrorPollTimer); mirrorPollTimer = null; }
+  mirrorPollIntervalMs = 0;
+  try { if (mirrorFsWatcher) mirrorFsWatcher.close(); } catch (e) {}
+  mirrorFsWatcher = null; mirrorWatchedDir = null; lastMirrorSnap = null;
+}
+// v0.10.1：轮询只在「变更自动同步」开启时运行；默认关（仅启动校验一次 + 手动点同步）
+function startMirrorPolling() {
+  if (!autoSync() || !twoWayOn()) { stopMirrorPolling(); return; }
+  if (mirrorPollTimer) clearInterval(mirrorPollTimer);
+  mirrorPollIntervalMs = pollMs();
+  mirrorPollTimer = setInterval(() => { mirrorPollTick().catch(e => log('镜像轮询失败：' + e.message)); }, mirrorPollIntervalMs);
+  mirrorPollTick().catch(() => {});
+}
+function startupAutoValidate() {
+  if (!twoWayOn() || mode() !== 'mirror') return;
+  if (!wsRoot() || !fs.existsSync(sharedRoot())) return;
+  setTimeout(() => {
+    if (!twoWayOn() || mode() !== 'mirror' || !wsRoot() || syncing) return;
+    runTwoWaySync({ trigger: 'startup', silent: true, showPanel: true, useWithProgress: true });
+  }, 1200); // 等 code-server workbench 完成首屏/重载后再开进度面板与通知进度条，避免面板在重载竞态中空白
+}
+function runSyncCommand() {
+  if (twoWayOn()) return runTwoWaySync({ trigger: 'manual', silent: false, showPanel: true, useWithProgress: false });
+  return push(false);
+}
+
+function renderStatus() {
+  if (!statusBar) return;
+  const m = mode();
+  if (syncing) {
+    if (twoWayOn() && syncProgress && syncProgress.running && syncProgress.message && syncProgress.phase !== 'done' && syncProgress.phase !== 'error') statusBar.text = `$(sync~spin) ${syncProgress.message}`;
+    else statusBar.text = '$(sync~spin)';
+  } else if (m === 'mirror') {
+    statusBar.text = twoWayOn() ? '$(cloud)' : '$(cloud-upload)';
+  } else statusBar.text = '$(folder-active)';
+  const ls = lastSync();
+  if (m === 'mirror') {
+    if (twoWayOn()) {
+      const r = lastTwoWayResult;
+      statusBar.tooltip = `双向同步：工作区 ↔ 手机镜像\n保存自动更新：${autoSync() ? '开（保存/镜像变动自动同步）' : '关（手动点此同步）'}\n点击 = 立即双向同步一次（启动时自动校验一次）\n上次同步：${ls ? new Date(ls).toLocaleString() : '从未'}${r ? `\n上次结果：更新${r.updated} 回传${r.pulled} 删除${r.deleted} 冲突${r.conflicts}` : ''}`;
+    } else {
+      statusBar.tooltip = `单向镜像：工作区 → 手机目录（手机侧改动不会回灌）\n点击 = 立即更新一次\n保存自动更新：${autoSync() ? '开' : '关（手动点此同步）'}\n上次更新：${ls ? new Date(ls).toLocaleString() : '从未'}`;
+    }
+  } else {
+    statusBar.tooltip = `直连模式：工作区即手机可见目录\n点击 = 查看说明`;
+  }
+  statusBar.show();
+}
+
+function schedule(uri, isSave) {
+  if (process.env.BRIDGE_DEBUG) console.log('[dbg] schedule syncing=%s mode=%s auto=%s', syncing, mode(), autoSync());
+  if (mode() !== 'mirror' || !autoSync()) return;
+  const root = wsRoot(); if (!root) return;
+  if (uri && uri.fsPath && uri.fsPath.startsWith(mirrorDir() + path.sep)) return; // 防镜像自触发
+  if (!isSave && !syncing && Date.now() < ignoringUntil) return; // 防同步自身写入回触发（用户手动保存不受忽略窗口影响）
+  if (syncing) { pendingSync = true; return; } // 正在更新：记下来，本次结束后补跑一次
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(() => { runSyncAuto(); }, twoWayOn() ? 900 : 2000);
+}
+
+// ---------- 手机文件管理面板（Webview）：浏览共享存储全内容，不止沙箱 ----------
+let managerPanel = null;
+let listSeq = 0;
+let _realShared = null;
+function sharedRoots() {
+  const s = path.resolve(sharedRoot());
+  if (_realShared === null) { try { _realShared = fs.realpathSync(s); } catch (e) { _realShared = s; } }
+  return [s, _realShared, '/sdcard', '/storage/emulated/0'];
+}
+function guardShared(p) {
+  const r = realResolve(String(p || ''));
+  return sharedRoots().some(b => r === b || r.startsWith(b + path.sep)) ? r : null;
+}
+// 面包屑在扩展侧生成：根 + 各级绝对路径，客户端只渲染与回点，不做路径猜测
+function crumbsFor(p) {
+  const base = sharedRoots().find(b => p === b || p.startsWith(b + path.sep)) || path.resolve(sharedRoot());
+  const out = [{ label: '📱 内部存储', path: base }];
+  let acc = base;
+  for (const seg of p.slice(base.length).split('/').filter(Boolean)) {
+    acc = path.join(acc, seg);
+    out.push({ label: seg, path: acc });
+  }
+  return out;
+}
+async function listDir(p) {
+  const ents = await fsp.readdir(p, { withFileTypes: true });
+  const out = [];
+  for (const e of ents) {
+    const st = await stat(path.join(p, e.name));
+    out.push({ name: e.name, isDir: e.isDirectory(), size: st ? st.size : 0, mtime: st ? st.mtimeMs : 0 });
+  }
+  out.sort((a, b) => (b.isDir - a.isDir) || a.name.localeCompare(b.name, 'zh'));
+  return out;
+}
+// 文件管理辅助：二进制判定（扩展名 + 头 512 字节是否含 NUL）、条目名校验、文件/目录通用拷贝
+const BINARY_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.apk', '.zip', '.rar', '.7z', '.gz', '.tar', '.pdf', '.mp3', '.mp4', '.m4a', '.ogg', '.flac', '.wav', '.avi', '.mkv', '.woff', '.woff2', '.ttf', '.otf', '.so', '.o', '.a', '.bin', '.exe', '.class', '.jar', '.wasm']);
+async function looksBinary(file) {
+  if (BINARY_EXT.has(path.extname(file).toLowerCase())) return true;
+  try {
+    const fh = await fsp.open(file, 'r');
+    const buf = Buffer.alloc(512);
+    const r = await fh.read(buf, 0, 512, 0);
+    await fh.close();
+    return buf.slice(0, r.bytesRead).includes(0);
+  } catch (e) { return false; }
+}
+function validEntryName(clean) {
+  if (!clean || clean === '.' || clean === '..') return false;
+  if (/[\/\\:*?"<>|\x00-\x1f]/.test(clean)) return false;
+  if (clean !== clean.trim()) return false;
+  if (/[. ]$/.test(clean)) return false;
+  return true;
+}
+async function copyAny(src, dst) {
+  const st = await fsp.stat(src);
+  if (st.isDirectory()) {
+    await mkdirTree(src, dst);
+    for (const rel of await walk(src, src, [], [])) await copyPreserve(path.join(src, rel), path.join(dst, rel));
+  } else {
+    await copyPreserve(src, dst);
+  }
+}
+// ============================================================
+// v0.9.1 面板内自绘输入弹层（form + input + 确定/取消）
+// 背景：安卓软键盘右下角「确定」是 IME 动作（keyCode 229），VS Code 原生 QuickInput 原生输入框（QuickInput）不认，
+// 导致手机上面板里的新建 / 重命名 / 设密钥无法提交。改为 webview 自绘 <form>：软键盘确定 / 回车 / 点「确定」都能提交；
+// 校验失败时错误显示在弹层内、弹层不关、已输内容保留。
+// ============================================================
+const OV_CSS = `
+ #ov{position:fixed;left:0;right:0;top:0;bottom:0;background:rgba(0,0,0,.35);display:none;align-items:flex-start;justify-content:center;z-index:99;padding:8px;overflow:auto}
+ #ov.show{display:flex}
+ #ovBox{background:var(--vscode-editorWidget-background,#252526);color:var(--vscode-editor-foreground);border:1px solid var(--vscode-widget-border,var(--vscode-panel-border));border-radius:8px;padding:12px;width:min(100%,520px);box-shadow:0 2px 12px rgba(0,0,0,.45);margin-top:4px}
+ #ovTitle{font-weight:600;font-size:14px;margin-bottom:6px;word-break:break-all}
+ #ovHint{font-size:12px;opacity:.8;line-height:1.55;margin-bottom:8px}
+ #ovFields{display:flex;flex-direction:column;gap:8px}
+ .ovRow{display:flex;flex-direction:column;gap:3px}
+ .ovRow label{font-size:12px;opacity:.8;line-height:1.4}
+ .ovRow input,.ovRow select{box-sizing:border-box;width:100%;padding:9px 10px;font-size:16px;border-radius:4px;border:1px solid var(--vscode-input-border,var(--vscode-panel-border));background:var(--vscode-input-background,#3c3c3c);color:var(--vscode-input-foreground,#ccc);outline:none}
+ .ovRow input:focus,.ovRow select:focus{border-color:var(--vscode-focusBorder,#0e639c)}
+ #ovErr{color:var(--vscode-errorForeground,#f48771);font-size:12px;min-height:16px;margin-top:6px;line-height:1.45;white-space:pre-wrap;word-break:break-all}
+ #ovBtns{display:flex;gap:8px;justify-content:flex-end;margin-top:8px}
+ #ovBtns button{padding:9px 18px;font-size:14px}
+ #ovBtns #ovOk{font-weight:600}
+ #ovTip{display:none;margin-top:8px;padding:7px 8px;border:1px solid var(--vscode-inputValidation-warningBorder,#b89500);border-radius:4px;font-size:12px;line-height:1.5;word-break:break-all;background:var(--vscode-inputValidation-warningBackground,rgba(184,149,0,.12))}
+ #ovTip button{margin-top:6px}
+`;
+const OV_HTML = `
+<div id="ov"><div id="ovBox"><div id="ovTitle"></div><div id="ovHint"></div>
+<form id="ovForm" autocomplete="off" novalidate>
+<div id="ovFields"><div class="ovRow"><input id="ovInput" name="name" type="text" enterkeyhint="done" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" autofocus></div></div>
+<div id="ovTip" role="note"></div>
+<div id="ovErr" role="alert"></div>
+<div id="ovBtns"><button type="submit" id="ovOk">确定</button><button type="button" id="ovCancel">取消</button></div>
+</form>
+</div></div>`;
+function managerHtml(cspSource) {
+  const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  return `<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src ${cspSource} 'nonce-${nonce}';">
+<style>
+ body{font-family:var(--vscode-font-family);color:var(--vscode-editor-foreground);background:var(--vscode-editor-background);margin:0;padding:12px;font-size:13px}
+ #top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;position:sticky;top:0;background:var(--vscode-editor-background);padding:6px 0;z-index:2}
+ .title{font-size:15px;font-weight:600;margin-right:auto}
+ button{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border:none;border-radius:4px;padding:5px 10px;cursor:pointer;font-size:12px}
+ button:hover{background:var(--vscode-button-hoverBackground)}
+ button.link{background:none;color:var(--vscode-textLink-foreground);padding:2px 6px}
+ #crumb{margin:6px 0;display:flex;flex-wrap:wrap;gap:2px;align-items:center}
+ #crumb button{background:none;color:var(--vscode-textLink-foreground);padding:2px 4px}
+ #crumb .sep{opacity:.45;padding:0 1px}
+ #meta{opacity:.75;font-size:12px;margin-bottom:8px;line-height:1.6}
+ table{width:100%;border-collapse:collapse}
+ th{text-align:left;opacity:.65;font-weight:500;padding:6px 8px;border-bottom:1px solid var(--vscode-panel-border)}
+ td{padding:6px 8px;border-bottom:1px solid var(--vscode-panel-border);vertical-align:middle}
+ tr:hover td{background:var(--vscode-list-hoverBackground)}
+ td.name{cursor:pointer;font-weight:500}
+ td.num{opacity:.7;white-space:nowrap;font-variant-numeric:tabular-nums}
+ #toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:var(--vscode-notifications-background);color:var(--vscode-notifications-foreground);border:1px solid var(--vscode-notifications-border);padding:8px 14px;border-radius:6px;display:none;max-width:80%}
+ .empty{opacity:.6;padding:24px;text-align:center}
+${OV_CSS}
+</style></head><body>
+<div id="top"><span class="title">📱 手机文件管理 · v${EXT_VERSION}</span>
+<button id="bRefresh">刷新</button><button id="bSync">更新镜像</button><button id="bMkdir">新建文件夹</button><button id="bCopy">复制当前路径</button></div>
+<div id="crumb"></div><div id="meta"></div>
+<table><thead><tr><th>名称</th><th>大小</th><th>修改时间</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table>
+<div id="toast"></div>${OV_HTML}
+<script nonce="${nonce}">
+const api = acquireVsCodeApi(); let cwd = ''; let lastSeq = 0;
+const $ = id => document.getElementById(id);
+const fmtSize = n => n < 1024 ? n + ' B' : n < 1048576 ? (n/1024).toFixed(1) + ' KB' : (n/1048576).toFixed(1) + ' MB';
+function toast(msg){ const t = $('toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 2600); }
+
+// v0.9.1 面板内自绘输入弹层：Enter / 软键盘确定 / 点确定 都能提交
+let ovCb = null, ovBusy = false, ovPendingEnter = false;
+function ovOpen(title, hint, value, password, cb){
+  ovCb = cb; ovBusy = false; ovPendingEnter = false;
+  $('ovTitle').textContent = title; $('ovHint').textContent = hint;
+  const inp = $('ovInput'); inp.parentNode.style.display = ''; inp.value = value || ''; inp.type = password ? 'password' : 'text';
+  inp.setAttribute('enterkeyhint', 'done');
+  $('ovErr').textContent = ''; $('ov').classList.add('show');
+  setTimeout(() => { try { inp.focus(); if (inp.select) inp.select(); } catch (e) {} }, 30);
+}
+function ovClose(){ $('ov').classList.remove('show'); ovCb = null; ovBusy = false; ovPendingEnter = false; }
+function ovErr(msg){ $('ovErr').textContent = msg || ''; ovBusy = false; }
+function ovSubmit(){
+  if (ovBusy || !$('ov').classList.contains('show')) return;
+  ovBusy = true; $('ovErr').textContent = '';
+  const v = $('ovInput').value;
+  try { ovCb(v); } catch (e) { ovErr(String(e && e.message || e)); }
+}
+$('ovForm').addEventListener('submit', e => { e.preventDefault(); ovSubmit(); });
+$('ovInput').addEventListener('keydown', e => {
+  if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') ovPendingEnter = true; return; }
+  if (e.key === 'Enter') { e.preventDefault(); ovSubmit(); }
+});
+$('ovInput').addEventListener('compositionend', () => { if (ovPendingEnter) { ovPendingEnter = false; setTimeout(ovSubmit, 0); } });
+$('ovCancel').onclick = ovClose;
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('ov').classList.contains('show')) { e.preventDefault(); ovClose(); } });
+// v0.9.3：面板内自绘确认弹层（删除/覆盖等，确定/取消按钮，Esc=取消）
+function ovConfirm(title, msg, cb){
+  ovCb = () => cb(); ovBusy = false; ovPendingEnter = false;
+  $('ovTitle').textContent = title; $('ovHint').textContent = msg; $('ovInput').parentNode.style.display = 'none'; $('ovErr').textContent = ''; $('ov').classList.add('show');
+}
+function crumb(list){ const box = $('crumb'); box.textContent = '';
+  (list || []).forEach((c, i) => { if (i) { const s = document.createElement('span'); s.className = 'sep'; s.textContent = '›'; box.appendChild(s); } const b = document.createElement('button'); b.textContent = c.label; const target = c.path; b.onclick = () => api.postMessage({type:'list', path: target}); box.appendChild(b); });
+}
+function render(m){ cwd = m.cwd; crumb(m.crumbs); const tb = $('rows'); tb.textContent = '';
+  if (!m.items.length){ const tr = document.createElement('tr'); const td = document.createElement('td'); td.colSpan = 4; td.className = 'empty'; td.textContent = '（空目录）'; tr.appendChild(td); tb.appendChild(tr); return; }
+  m.items.forEach(it => { const tr = document.createElement('tr');
+    const tdN = document.createElement('td'); tdN.className = 'name'; tdN.textContent = (it.isDir ? '📁 ' : '📄 ') + it.name;
+    tdN.onclick = () => it.isDir ? api.postMessage({type:'list', path: cwd + '/' + it.name}) : api.postMessage({type:'open', path: cwd + '/' + it.name});
+    const tdS = document.createElement('td'); tdS.className = 'num'; tdS.textContent = it.isDir ? '—' : fmtSize(it.size);
+    const tdT = document.createElement('td'); tdT.className = 'num'; tdT.textContent = new Date(it.mtime).toLocaleString();
+    const tdA = document.createElement('td');
+    const mk = (label, msg) => { const b = document.createElement('button'); b.className = 'link'; b.textContent = label; b.onclick = () => api.postMessage(Object.assign({path: cwd + '/' + it.name}, msg)); tdA.appendChild(b); };
+    if (it.isDir){ mk('进入', {type:'list'}); mk('拷入工作区', {type:'copyIn'}); } else { mk('打开', {type:'open'}); mk('拷入工作区', {type:'copyIn'}); }
+    const rn = document.createElement('button'); rn.className = 'link'; rn.textContent = '重命名';
+    rn.onclick = () => { const tp = cwd + '/' + it.name; ovOpen('重命名', '新名称（原名：' + it.name + '）。输入后点确定或按回车。', it.name, false, v => api.postMessage({type:'rename', path: tp, name: v})); };
+    tdA.appendChild(rn);
+    mk('删除', {type:'del'});
+    tr.append(tdN, tdS, tdT, tdA); tb.appendChild(tr); });
+}
+window.addEventListener('message', e => { const m = e.data;
+  if (m.type === 'init'){ $('meta').innerHTML = ''; const d = document.createElement('div');
+    d.textContent = '镜像目录: ' + m.mirror + '　|　模式: ' + m.mode + '　|　工作区: ' + (m.ws || '未打开'); $('meta').appendChild(d); }
+  else if (m.type === 'entries'){ if (m.seq && m.seq < lastSeq) return; lastSeq = m.seq || lastSeq; render(m); }
+  else if (m.type === 'toast'){ toast(m.msg); }
+  else if (m.type === 'confirm'){ ovConfirm(m.confirmType === 'copyIn' ? '覆盖确认' : '删除确认', m.msg, () => api.postMessage({ type: m.confirmType === 'copyIn' ? 'copyIn' : 'del', path: m.path, confirmed: true })); }
+  else if (m.type === 'ovClose'){ ovClose(); }
+  else if (m.type === 'error'){ if ($('ov').classList.contains('show')) ovErr(m.msg); else toast('⚠ ' + m.msg); }
+  else if (m.type === 'refresh'){ api.postMessage({type:'list', path: cwd}); }
+});
+$('bRefresh').onclick = () => api.postMessage({type:'list', path: cwd});
+$('bSync').onclick = () => api.postMessage({type:'sync'});
+$('bMkdir').onclick = () => ovOpen('新建文件夹', '输入文件夹名（新建在当前目录下）。输入后点确定或按回车。', '', false, v => api.postMessage({type:'mkdir', path: cwd, name: v}));
+$('bCopy').onclick = () => api.postMessage({type:'copypath', path: cwd});
+api.postMessage({type:'ready'});
+</script></body></html>`;
+}
+function openManager() {
+  if (managerPanel) { managerPanel.reveal(); return; }
+  if (!fs.existsSync(sharedRoot())) return warnStorage();
+  managerPanel = vscode.window.createWebviewPanel('termuxFileBridgeManager', '文件桥·手机文件管理 · v' + EXT_VERSION, vscode.ViewColumn.One, { enableScripts: true, retainContextWhenHidden: true });
+  managerPanel.webview.html = managerHtml(managerPanel.webview.cspSource);
+  managerPanel.onDidDispose(() => { managerPanel = null; });
+  managerPanel.webview.onDidReceiveMessage(async m => {
+    const post = o => { if (managerPanel) managerPanel.webview.postMessage(o); };
+    try {
+      if (m.type === 'ready') {
+        post({ type: 'init', mirror: shortPath(mirrorDir()), mode: mode(), ws: shortPath(wsRoot() || '') });
+        post({ type: 'entries', cwd: sharedRoot(), items: await listDir(sharedRoot()), seq: ++listSeq, crumbs: crumbsFor(sharedRoot()) });
+      } else if (m.type === 'list') {
+        const p = guardShared(m.path); if (!p) return post({ type: 'error', msg: '路径越界：只允许浏览手机共享存储' });
+        const seq = ++listSeq;
+        const items = await listDir(p);
+        post({ type: 'entries', cwd: p, items, seq, crumbs: crumbsFor(p) });
+      } else if (m.type === 'open') {
+        const p = guardShared(m.path); if (!p) return post({ type: 'error', msg: '路径越界' });
+        const st = await stat(p);
+        if (st && st.isDirectory()) return post({ type: 'error', msg: '这是一个文件夹，请点击「进入」浏览' });
+        if (await looksBinary(p)) return post({ type: 'error', msg: '二进制文件不支持在编辑器内打开（可拷入工作区后用其他 App 打开）' });
+        const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(p));
+        await vscode.window.showTextDocument(doc);
+      } else if (m.type === 'copyIn') {
+        const p = guardShared(m.path); const root = wsRoot();
+        if (!p || !root) return post({ type: 'error', msg: '拷入工作区需要先打开一个文件夹' });
+        const base = path.basename(p);
+        const dst = path.join(root, base);
+        const srcSt = await stat(p);
+        const srcDir = !!(srcSt && srcSt.isDirectory());
+        if (fs.existsSync(dst)) {
+          const dstSt = await stat(dst);
+          const dstDir = !!(dstSt && dstSt.isDirectory());
+          if (srcDir !== dstDir) return post({ type: 'error', msg: `工作区已存在同名${dstDir ? '文件夹' : '文件'} ${base}，未拷贝` });
+          // v0.9.3：覆盖确认改为面板内自绘确认弹层（确定/取消按钮，不依赖原生对话框）
+          if (m.confirmed !== true) return post({ type: 'confirm', confirmType: 'copyIn', path: m.path, msg: `工作区已存在 ${base}，${srcDir ? '覆盖合并' : '覆盖'}？` });
+        }
+        await copyAny(p, dst);
+        post({ type: 'toast', msg: `已拷入工作区: ${base}` });
+      } else if (m.type === 'del') {
+        const p = guardShared(m.path);
+        if (!p || isSharedRoot(p)) return post({ type: 'error', msg: '不允许删除存储根目录' });
+        if (m.confirmed !== true) return post({ type: 'confirm', confirmType: 'del', path: m.path, msg: `删除 ${path.basename(p)}？不可恢复（手机共享存储中的该项会被删除）` });
+        await fsp.rm(p, { recursive: true, force: true });
+        post({ type: 'refresh' });
+      } else if (m.type === 'mkdir') {
+        const p = guardShared(m.path); if (!p) return post({ type: 'error', msg: '路径越界' });
+        if (m.name === undefined || m.name === null) return post({ type: 'error', msg: '缺少文件夹名' });
+        const clean = String(m.name).trim();
+        if (!validEntryName(clean)) return post({ type: 'error', msg: '文件夹名不合法（不能为空、.、..、含 / \\ : * ? " < > | 或结尾是点/空格）' });
+        const target = path.join(p, clean);
+        if (fs.existsSync(target)) return post({ type: 'error', msg: `同名项已存在：${clean}` });
+        await fsp.mkdir(target, { recursive: true });
+        post({ type: 'ovClose' });
+        post({ type: 'refresh' });
+      } else if (m.type === 'rename') {
+        const p = guardShared(m.path); if (!p || isSharedRoot(p)) return post({ type: 'error', msg: '不允许重命名存储根目录' });
+        if (m.name === undefined || m.name === null) return post({ type: 'error', msg: '缺少新名称' });
+        const clean = String(m.name).trim();
+        if (!validEntryName(clean)) return post({ type: 'error', msg: '名称不合法（不能为空、.、..、含 / \\ : * ? " < > | 或结尾是点/空格）' });
+        const target = path.join(path.dirname(p), clean);
+        if (target === p) { post({ type: 'ovClose' }); return; }
+        if (fs.existsSync(target)) return post({ type: 'error', msg: `同名项已存在：${clean}` });
+        await fsp.rename(p, target);
+        post({ type: 'ovClose' });
+        post({ type: 'refresh' });
+      } else if (m.type === 'sync') {
+        const ok = await push(false);
+        post({ type: 'toast', msg: ok ? '镜像已更新' : '镜像更新未完成' });
+      } else if (m.type === 'copypath') {
+        await vscode.env.clipboard.writeText(String(m.path || ''));
+        post({ type: 'toast', msg: '路径已复制' });
+      }
+    } catch (e) { post({ type: 'error', msg: e.message }); }
+  });
+}
+
+// ---------- Git 仓库可视化面板：远程/提交/分支/连通性 + 基础操作 ----------
+let gitPanel = null, gitTimer = null, gitPoll = null, gitTesting = false;
+const GIT_SSH_COMMAND_SAFE = 'ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new';
+// v0.9.2：git 子进程环境 —— ① SSH 非交互（BatchMode/ConnectTimeout/accept-new，避免 passphrase / host-key 询问挂到超时）；
+// ② HOME 兜底（ssh 才能找到 ~/.ssh 密钥与 known_hosts）；③ Termux 下若 PATH 缺 $PREFIX/bin（找不到 git/ssh）则补上。
+function gitEnv() {
+  const env = Object.assign({}, process.env, {
+    GIT_TERMINAL_PROMPT: '0', GIT_MERGE_AUTOEDIT: 'no',
+    GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND || GIT_SSH_COMMAND_SAFE
+  });
+  if (!env.HOME) env.HOME = os.homedir();
+  try {
+    const prefix = process.env.PREFIX || path.join(os.homedir(), '..', 'usr');
+    const bin = prefix && path.resolve(prefix, 'bin');
+    if (bin && fs.existsSync(bin)) {
+      const cur = String(env.PATH || '');
+      const parts = cur.split(':').filter(Boolean);
+      if (!parts.includes(bin)) env.PATH = bin + (cur ? ':' + cur : '');
+    }
+  } catch (e) { /* ignore */ }
+  return env;
+}
+function gitExec(args, cwd, timeout) {
+  return new Promise(res => execFile('git', ['-c', 'core.quotepath=false'].concat(args), {
+    cwd, timeout: timeout || 20000, env: gitEnv()
+  }, (err, stdout, stderr) => res({ err, out: (stdout || '').replace(/\s+$/, ''), errText: (stderr || '').trim() })));
+}
+function gitValidBranchName(name) {
+  const n = String(name || '');
+  if (!n || /\s/.test(n) || n.startsWith('-') || n.startsWith('/') || n.endsWith('/') || n.endsWith('.') || n.endsWith('.lock') || n.includes('..') || n === '@' || /[~^:?*\[\\]/.test(n)) return false;
+  return true;
+}
+function gitValidRemoteUrl(u) {
+  return /^(https?:\/\/[^\s]+|ssh:\/\/[^\s]+|git@[^\s:]+:[^\s]+|git:\/\/[^\s]+|file:\/\/[^\s]+|\/[^\s]+|[A-Za-z]:[\\/][^\s]+)$/.test(String(u || ''));
+}
+function repoNameFromUrl(u) {
+  const s = String(u || '').replace(/\/+$/, '');
+  const b = s.split('/').pop() || s;
+  return b.replace(/\.git$/, '') || '(未知仓库)';
+}
+// v0.9.3：远程仓库「连到哪里」——协议判定 / GitHub HTTPS ↔ SSH 互转 / SSH 密钥与身份检测 / ssh -T 输出解析
+function remoteProtocol(url) {
+  const u = String(url || '').trim();
+  if (!u) return '';
+  if (/^git@[^\s:]+:[^\s]+$/i.test(u) || /^ssh:\/\//i.test(u)) return 'ssh';
+  if (/^https?:\/\//i.test(u)) return 'https';
+  if (/^file:\/\//i.test(u) || /^\//.test(u) || /^[A-Za-z]:[\\/]/.test(u)) return 'local';
+  return 'other';
+}
+function remoteProtocolLabel(proto) {
+  return proto === 'ssh' ? 'SSH' : proto === 'https' ? 'HTTPS' : proto === 'local' ? '本地路径' : proto === 'other' ? '其他' : '';
+}
+// GitHub HTTPS → SSH（例：https://github.com/OWNER/REPO(.git) → git@github.com:OWNER/REPO.git）；非 GitHub HTTPS 返回空串
+function githubHttpsToSsh(url) {
+  const m = String(url || '').trim().match(/^https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/?$/i);
+  if (!m) return '';
+  const repo = m[2].replace(/\.git$/i, '');
+  if (!repo) return '';
+  return 'git@github.com:' + m[1] + '/' + repo + '.git';
+}
+function isGithubHttpsUrl(url) { return !!githubHttpsToSsh(url); }
+function isGithubSshUrl(url) {
+  const u = String(url || '').trim();
+  if (/^git@github\.com:[^\s]+$/i.test(u)) return true;
+  return /^ssh:\/\/(?:[^@\s]+@)?github\.com(?::\d+)?\/[^\s]+$/i.test(u);
+}
+// 只看 ~/.ssh 下文件名/是否存在（existsSync），绝不读取私钥内容！
+function sshKeyStatus() {
+  const dir = path.join(os.homedir(), '.ssh');
+  const ex = n => { try { return fs.existsSync(path.join(dir, n)); } catch (e) { return false; } };
+  const ed25519 = ex('id_ed25519'), ed25519Pub = ex('id_ed25519.pub'), rsa = ex('id_rsa'), rsaPub = ex('id_rsa.pub');
+  let summary;
+  if (ed25519) {
+    summary = '~/.ssh/id_ed25519 已存在' + (ed25519Pub ? '，公钥 ~/.ssh/id_ed25519.pub 已存在' : '（缺 .pub 公钥：可 ssh-keygen -y -f ~/.ssh/id_ed25519 > ~/.ssh/id_ed25519.pub 生成后加到 GitHub）');
+  } else if (rsa) {
+    summary = '未找到 ~/.ssh/id_ed25519；有旧的 ~/.ssh/id_rsa' + (rsaPub ? ' / id_rsa.pub' : '') + '（建议改用 ed25519：ssh-keygen -t ed25519）';
+  } else {
+    summary = '未找到 ~/.ssh/id_ed25519（在 Termux 执行 ssh-keygen -t ed25519 生成，并把 ~/.ssh/id_ed25519.pub 加到 GitHub → Settings → SSH keys）';
+  }
+  return { dir: shortPath(dir), ed25519, ed25519Pub, rsa, rsaPub, hasKey: ed25519 || rsa, summary, pub: sshPubInfo(), ssh443: sshConfig443State() };
+}
+// v0.9.3 图形化 SSH 管理：公钥文本 / 短摘要（只读 id_ed25519.pub，绝不读私钥）、生成密钥、GitHub 443 端口开关
+function sshPubInfo() {
+  const dir = path.join(os.homedir(), '.ssh'); const pub = path.join(dir, 'id_ed25519.pub');
+  let pubText = '', fingerprint = '', keyType = '';
+  try {
+    if (fs.existsSync(pub)) {
+      pubText = fs.readFileSync(pub, 'utf8').trim();
+      const parts = pubText.split(/\s+/); keyType = parts[0] || '';
+      fingerprint = keyType + ' ' + crypto.createHash('sha256').update(pubText).digest('hex').slice(0, 16);
+    }
+  } catch (e) { /* 读不到公钥按不存在处理 */ }
+  return { pubPath: shortPath(pub), exists: !!pubText, pubText, keyType, fingerprint, preview: pubText ? (pubText.slice(0, 24) + '…' + pubText.slice(-12)) : '' };
+}
+function sshGenerateKey() {
+  return new Promise(res => {
+    const dir = path.join(os.homedir(), '.ssh'); const key = path.join(dir, 'id_ed25519');
+    if (fs.existsSync(key)) return res({ ok: false, msg: '~/.ssh/id_ed25519 已存在，不覆盖（如需新密钥请先备份再手动删除旧密钥）' });
+    try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch (e) { /* 目录已存在/无权限时交给 ssh-keygen 报错 */ }
+    execFile('ssh-keygen', ['-t', 'ed25519', '-N', '', '-f', key], { timeout: 15000, env: gitEnv() }, (err, so, se) => {
+      if (err) {
+        const m = err.code === 'ENOENT' ? '未找到 ssh-keygen（Termux 可执行 pkg install openssh）' : String(se || err.message || '').trim().slice(0, 200);
+        return res({ ok: false, msg: '生成 SSH 密钥失败：' + m });
+      }
+      try { fs.chmodSync(key, 0o600); } catch (e) { /* ignore */ }
+      res({ ok: true, msg: '已生成 ~/.ssh/id_ed25519 与 ~/.ssh/id_ed25519.pub（点「复制公钥」粘贴到 GitHub）' });
+    });
+  });
+}
+const SSH443_BEGIN = '# >>> termux-file-bridge github-443 >>>';
+const SSH443_END = '# <<< termux-file-bridge github-443 <<<';
+function sshConfig443State() {
+  const cfg = path.join(os.homedir(), '.ssh', 'config');
+  let txt = ''; try { if (fs.existsSync(cfg)) txt = fs.readFileSync(cfg, 'utf8'); } catch (e) { /* ignore */ }
+  return { enabled: txt.indexOf(SSH443_BEGIN) >= 0, path: shortPath(cfg) };
+}
+// 写/撤 ~/.ssh/config 的 GitHub 443 标记块（Host github.com → ssh.github.com:443），可一键撤销
+function sshSet443(enable) {
+  try {
+    const dir = path.join(os.homedir(), '.ssh'); const cfg = path.join(dir, 'config');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    let txt = ''; try { if (fs.existsSync(cfg)) txt = fs.readFileSync(cfg, 'utf8'); } catch (e) { /* ignore */ }
+    const stripRe = /^# >>> termux-file-bridge github-443 >>>[\s\S]*?# <<< termux-file-bridge github-443 <<<\r?\n?/m;
+    txt = txt.replace(stripRe, '');
+    if (enable) {
+      const block = SSH443_BEGIN + '\nHost github.com\n    HostName ssh.github.com\n    Port 443\n    User git\n' + SSH443_END + '\n';
+      txt = block + txt;
+    }
+    fs.writeFileSync(cfg, txt.trim() ? (txt.endsWith('\n') ? txt : txt + '\n') : '');
+    try { fs.chmodSync(cfg, 0o600); } catch (e) { /* ignore */ }
+    return { ok: true, enabled: !!enable, msg: enable ? '已开启：~/.ssh/config 让 github.com 走 ssh.github.com:443（可再点按钮撤销）' : '已撤销 443 配置（~/.ssh/config 已恢复其余内容）' };
+  } catch (e) { return { ok: false, enabled: sshConfig443State().enabled, msg: '写入 ~/.ssh/config 失败：' + (e && e.message || e) }; }
+}
+// 提取 GitHub owner/repo：支持 HTTPS / SSH / ssh:// / owner/repo 简写；非 GitHub 返回 null
+function extractGithubRepo(raw) {
+  const t = String(raw || '').trim();
+  const pats = [
+    /^https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i,
+    /^git@github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i,
+    /^ssh:\/\/(?:[^@\s]+@)?github\.com(?::\d+)?\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i,
+    /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/
+  ];
+  for (const re of pats) {
+    const m = t.match(re);
+    if (m && m[1] && m[2]) return { owner: m[1], repo: m[2] };
+  }
+  return null;
+}
+function githubSshToHttps(url) {
+  const r = extractGithubRepo(url);
+  if (!r || !isGithubSshUrl(url)) return '';
+  return 'https://github.com/' + r.owner + '/' + r.repo + '.git';
+}
+// 按协议归一化地址：owner/repo 简写、GitHub HTTPS/SSH 互转；非 GitHub 或本地路径原样返回
+function normalizeGitUrl(raw, proto) {
+  const t = String(raw || '').trim();
+  if (!t || (proto !== 'ssh' && proto !== 'https')) return t;
+  const r = extractGithubRepo(t);
+  if (!r) return t;
+  return proto === 'ssh' ? ('git@github.com:' + r.owner + '/' + r.repo + '.git') : ('https://github.com/' + r.owner + '/' + r.repo + '.git');
+}
+function sshAuthUser(greeting) { const m = String(greeting || '').match(/Hi\s+([^\s!]+)\s*!/); return m ? m[1] : ''; }
+// 「测试 GitHub SSH」/「测连通」的展示文案（纯函数）
+function sshTestText(r) {
+  if (r && r.ok) {
+    const u = sshAuthUser(r.greeting);
+    if (u) return '✔ 已认证为 ' + u + '（GitHub SSH 连接正常）';
+    return '✔ ' + (r.greeting || '认证成功') + '（GitHub SSH 连接正常）';
+  }
+  return '✘ 连接失败：' + ((r && r.msg) || '未知错误') + ((r && r.detail) ? '｜' + r.detail : '') + '（若 22 端口被封，可点「GitHub 走 443 端口」）';
+}
+async function gitSetIdentity(name, email) {
+  const n = String(name === undefined || name === null ? '' : name).trim();
+  const e = String(email === undefined || email === null ? '' : email).trim();
+  if (!n) return { ok: false, msg: 'user.name 不能为空' };
+  if (!/^[^\s@]+@[^\s@]+$/.test(e)) return { ok: false, msg: 'user.email 格式不对（示例 you@example.com）' };
+  const r1 = await gitExec(['config', '--global', 'user.name', n], os.homedir());
+  if (r1.err) return { ok: false, msg: '保存 user.name 失败：' + String(r1.errText || r1.err.message).slice(0, 160) };
+  const r2 = await gitExec(['config', '--global', 'user.email', e], os.homedir());
+  if (r2.err) return { ok: false, msg: '保存 user.email 失败：' + String(r2.errText || r2.err.message).slice(0, 160) };
+  return { ok: true, msg: 'Git 身份已保存：' + n + ' <' + e + '>' };
+}
+// 解析 `ssh -T git@github.com` 的输出：GitHub 成功时 exit code 非 0，但输出含 "Hi USERNAME! You've successfully authenticated..."
+function parseSshAuth(output) {
+  const t = String(output || '');
+  const hi = t.match(/Hi\s+([^\s!]+)\s*!/);
+  if (hi) return { ok: true, greeting: 'Hi ' + hi[1] + '!' };
+  if (/successfully authenticated/i.test(t)) return { ok: true, greeting: 'successfully authenticated' };
+  return { ok: false, greeting: '' };
+}
+// 实际跑 `ssh -o BatchMode=yes -o ConnectTimeout=10 -T git@github.com`（只用于远程是 GitHub SSH 时，由「测连通」附带调用）
+function sshProbeGithub() {
+  return new Promise(res => {
+    execFile('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-T', 'git@github.com'], { timeout: 14000, env: gitEnv() }, (err, stdout, stderr) => {
+      const combined = String(stdout || '') + '\n' + String(stderr || '');
+      const parsed = parseSshAuth(combined);
+      if (parsed.ok) return res({ ok: true, greeting: parsed.greeting, msg: parsed.greeting });
+      const r = { err: err || new Error('ssh failed'), errText: String(stderr || '') };
+      const key = gitStderrKeyLine(r.errText || (err && err.message) || '');
+      res({ ok: false, greeting: '', msg: gitTestHint('git@github.com:u/r.git', r).slice(0, 220), detail: key });
+    });
+  });
+}
+async function gitState() {
+  const root = wsRoot();
+  const sshKeys = sshKeyStatus();
+  const readIdent = async () => {
+    const [nm0, em0] = await Promise.all([gitExec(['config', '--global', '--get', 'user.name'], os.homedir()), gitExec(['config', '--global', '--get', 'user.email'], os.homedir())]);
+    const id0 = { name: nm0.err ? '' : nm0.out.trim(), email: em0.err ? '' : em0.out.trim() };
+    id0.ok = !!(id0.name && id0.email);
+    return id0;
+  };
+  if (!root) return { noWs: true, remote: null, remoteProto: '', remoteProtoLabel: '', remoteIsGithub: false, githubSshSuggested: '', identity: await readIdent(), sshKeys, version: EXT_VERSION };
+  const inside = await gitExec(['rev-parse', '--is-inside-work-tree'], root);
+  if (inside.err || inside.out !== 'true') return { root, isRepo: false, remote: null, remoteProto: '', remoteProtoLabel: '', remoteIsGithub: false, githubSshSuggested: '', identity: await readIdent(), sshKeys, version: EXT_VERSION };
+  const [br, head, st, rem, up, lg, brs, sta, nm, em] = await Promise.all([
+    gitExec(['branch', '--show-current'], root),
+    gitExec(['log', '-1', '--format=%h%x1f%s%x1f%an%x1f%ar'], root),
+    gitExec(['status', '--porcelain=v1'], root),
+    gitExec(['remote', '-v'], root),
+    gitExec(['rev-list', '--left-right', '--count', 'HEAD...@{upstream}'], root),
+    gitExec(['log', '-20', '--format=%h%x1f%s%x1f%an%x1f%ar'], root),
+    gitExec(['for-each-ref', '--format=%(refname:short)', 'refs/heads'], root),
+    gitExec(['stash', 'list', '--format=%gd%x1f%s'], root),
+    gitExec(['config', '--global', '--get', 'user.name'], os.homedir()),
+    gitExec(['config', '--global', '--get', 'user.email'], os.homedir())
+  ]);
+  let remote = null;
+  for (const line of rem.out.split('\n')) {
+    const m = line.match(/^(\S+)\s+(\S+)\s+\(fetch\)$/);
+    if (m) { remote = { name: m[1], url: m[2] }; break; }
+  }
+  const hp = head.err ? null : head.out.split('\x1f');
+  const upParts = up.err ? null : up.out.split(/\s+/);
+  const identity = { name: nm.err ? '' : nm.out.trim(), email: em.err ? '' : em.out.trim() };
+  identity.ok = !!(identity.name && identity.email);
+  const proto = remote ? remoteProtocol(remote.url) : '';
+  return {
+    root, isRepo: true,
+    branch: br.out || '(detached)',
+    head: hp ? { hash: hp[0], subject: hp[1], author: hp[2], when: hp[3] } : null,
+    remote, repoName: remote ? repoNameFromUrl(remote.url) : repoNameFromUrl(root),
+    // v0.9.3：远程连到哪里 / SSH 密钥 / Git 身份 / 当前扩展版本（供 Git 面板「远程 / SSH / GitHub 连接」块显示）
+    remoteProto: proto, remoteProtoLabel: remoteProtocolLabel(proto),
+    remoteIsGithub: remote ? (isGithubHttpsUrl(remote.url) || isGithubSshUrl(remote.url)) : false,
+    githubSshSuggested: remote ? githubHttpsToSsh(remote.url) : '',
+    identity, sshKeys, version: EXT_VERSION,
+    ahead: upParts ? +upParts[0] : null, behind: upParts ? +upParts[1] : null,
+    status: st.out ? st.out.split('\n').map(l => ({ xy: l.slice(0, 2), path: l.slice(3) })) : [],
+    log: lg.err ? [] : lg.out.split('\n').map(l => { const p = l.split('\x1f'); return { hash: p[0], subject: p[1], author: p[2], when: p[3] }; }),
+    branches: brs.out ? brs.out.split('\n') : [],
+    stash: sta.out ? sta.out.split('\n').map(l => { const p = l.split('\x1f'); return { id: p[0], subject: p[1] }; }) : []
+  };
+}
+function postGit(o) { if (gitPanel) gitPanel.webview.postMessage(o); }
+async function refreshGit() { postGit(Object.assign({ type: 'gitState' }, await gitState())); }
+function gitSchedule() {
+  if (!gitPanel) return;
+  clearTimeout(gitTimer);
+  gitTimer = setTimeout(() => { refreshGit(); }, 1500);
+}
+// 从 stderr 里挑关键错误行给用户看（最多 2 行、240 字）
+function gitStderrKeyLine(errText) {
+  const lines = String(errText || '').split('\n').map(x => x.trim()).filter(Boolean);
+  const key = lines.filter(l => /fatal:|error:|Permission denied|Could not resolve|timed out|Connection|refused|Host key|not found|does not appear|Authentication failed/i.test(l));
+  return (key.length ? key : lines).slice(0, 2).join(' / ').slice(0, 240);
+}
+// 失败原因 → 中文可操作提示（纯函数，便于单测）
+function gitTestHint(url, r) {
+  const errText = String((r && r.errText) || '').trim();
+  const emsg = String((r && r.err && r.err.message) || '');
+  const code = r && r.err && r.err.code;
+  const all = errText + '\n' + emsg;
+  const isTimeout = !!((r && r.err) && (r.err.killed || code === 'ETIMEDOUT' || /ETIMEDOUT|timed? ?out/i.test(all)));
+  const isHttps = /^https?:\/\//i.test(String(url || ''));
+  const hints = [];
+  if (isTimeout) hints.push('连接超时：检查网络，校园 Wi-Fi 可能拦截 22 端口，可切 5G 再试；也可在 ~/.ssh/config 让 github.com 走 ssh.github.com:443（Host github.com / HostName ssh.github.com / Port 443 / User git）');
+  if (/Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/i.test(all)) hints.push('主机指纹校验失败：在 Termux 执行 ssh-keygen -R github.com（或对应主机）清除旧记录后重试');
+  if (/Permission denied \(publickey|Permission denied, please try again|Authentication failed|could not read Username/i.test(all)) hints.push('SSH/账号认证失败：确认已把 ~/.ssh/id_ed25519.pub 加入 GitHub/Gitee；没有密钥可在 Termux 执行 ssh-keygen -t ed25519 生成');
+  if (/Could not resolve host|Name or service not known|Network is unreachable|Connection refused|Failed to connect/i.test(all)) hints.push('网络/DNS 解析失败：检查是否联网、远程地址是否写对');
+  if (/Repository not found|not found|does not appear to be a git repository|No such file or directory/i.test(all)) hints.push('仓库不存在或无权限：核对 URL 与账号权限（私有仓库需 SSH 密钥或令牌）');
+  if (isHttps) hints.push('HTTPS 需要账号令牌，建议点「改远程」换成 SSH 地址 git@github.com:用户名/仓库.git');
+  if (!hints.length) hints.push('检查网络、远程地址与 SSH 密钥，或点「改远程」确认地址');
+  return Array.from(new Set(hints)).join('；');
+}
+async function gitTest() {
+  const s = await gitState();
+  if (!s.isRepo || !s.remote) {
+    postGit({ type: 'conn', ok: false, noRemote: !!(s.isRepo && !s.remote), msg: s.isRepo ? '未配置远程仓库：点顶部「改远程」填写地址' : '当前不是 Git 仓库（先点「初始化」或「克隆」）' });
+    return;
+  }
+  if (gitTesting) return;
+  gitTesting = true;
+  const t0 = Date.now();
+  try {
+    // v0.9.3：远程是 GitHub SSH 时顺带跑 `ssh -T git@github.com` 取 SSH 身份（exit code 非 0 但输出 Hi xxx! 也算成功）
+    const ghSsh = isGithubSshUrl(s.remote.url);
+    const [r, sshInfo] = await Promise.all([
+      gitExec(['ls-remote', s.remote.name, 'HEAD'], s.root, 28000),
+      ghSsh ? sshProbeGithub() : Promise.resolve(null)
+    ]);
+    const ms = Date.now() - t0;
+    const sshText = sshInfo ? (sshInfo.ok ? ('SSH 身份：' + sshInfo.greeting) : ('SSH 检查：' + sshInfo.msg + (sshInfo.detail ? '｜' + sshInfo.detail : ''))) : '';
+    if (!r.err) { postGit({ type: 'conn', ok: true, ms, msg: '远程可达', ssh: sshInfo, sshText }); return; }
+    const hint = gitTestHint(s.remote.url, r);
+    const key = gitStderrKeyLine(r.errText || r.err.message || '');
+    postGit({ type: 'conn', ok: false, ms, msg: hint + (key ? '｜' + key : ''), detail: key, timeout: !!(r.err && (r.err.killed || r.err.code === 'ETIMEDOUT')), ssh: sshInfo, sshText });
+  } finally { gitTesting = false; }
+}
+async function gitOp(m) {
+  const root = wsRoot(); if (!root) return postGit({ type: 'error', msg: '请先打开一个文件夹' });
+  const run = async (args, okMsg, timeout) => {
+    const r = await gitExec(args, root, timeout);
+    if (r.err) postGit({ type: 'error', msg: (r.errText || r.err.message).slice(0, 300) });
+    else postGit({ type: 'toast', msg: okMsg + (r.out ? '：' + r.out.split('\n')[0].slice(0, 120) : '') });
+    await refreshGit();
+    return r;
+  };
+  switch (m.op) {
+    case 'fetch': return run(['fetch', '--all', '--prune'], 'fetch 完成');
+    case 'pull': return run(['pull', '--ff-only'], 'pull 完成（快进）');
+    case 'push': {
+      const up = await gitExec(['rev-parse', '--abbrev-ref', '@{upstream}'], root);
+      return up.err ? run(['push', '-u', 'origin', 'HEAD'], 'push 完成并设置上游', 60000) : run(['push'], 'push 完成', 60000);
+    }
+    case 'add': return run(['add', '-A'], '已暂存全部改动');
+    // v0.9.2：以下输入全部由 webview 自绘弹层随消息带上来（m.message / m.name / m.url / m.dest / m.value）
+    case 'commit': {
+      const msg = String(m.message === undefined || m.message === null ? '' : m.message).trim();
+      if (!msg) return postGit({ type: 'error', msg: '提交信息不能为空（输入后点确定或按回车）' });
+      // 先查身份再提交：避免 git 报错后再补一条 error 造成双提示（v0.8.0）
+      const em = await gitExec(['config', '--get', 'user.email'], root);
+      const nm = await gitExec(['config', '--get', 'user.name'], root);
+      if (!em.out.trim() || !nm.out.trim()) return postGit({ type: 'error', msg: '请先配置身份：git config --global user.name 与 user.email' });
+      const r = await run(['commit', '-m', msg], '提交完成');
+      if (!r.err) postGit({ type: 'ovClose' });
+      return r;
+    }
+    case 'commitPush': {
+      const msg = String(m.message === undefined || m.message === null ? '' : m.message).trim();
+      if (!msg) return postGit({ type: 'error', msg: '提交信息不能为空（输入后点确定或按回车）' });
+      const em = await gitExec(['config', '--get', 'user.email'], root);
+      const nm = await gitExec(['config', '--get', 'user.name'], root);
+      if (!em.out.trim() || !nm.out.trim()) return postGit({ type: 'error', msg: '请先配置身份：git config --global user.name 与 user.email' });
+      const c = await gitExec(['commit', '-m', msg], root);
+      if (c.err) { postGit({ type: 'error', msg: (c.errText || c.err.message).slice(0, 300) }); await refreshGit(); return; }
+      const r = await run(['push', '-u', 'origin', 'HEAD'], '提交并 push 完成', 60000);
+      if (!r.err) postGit({ type: 'ovClose' });
+      return r;
+    }
+    case 'branchNew': {
+      const name = String(m.name === undefined || m.name === null ? '' : m.name).trim();
+      if (!name) return postGit({ type: 'error', msg: '分支名不能为空（输入后点确定或按回车）' });
+      if (!gitValidBranchName(name)) return postGit({ type: 'error', msg: '分支名不合法：不能含空格、~ ^ : ? * [ \\、不能以 - 或 / 开头/结尾、不能含 ..' });
+      const r = await run(['checkout', '-b', name], '已创建并切换分支');
+      if (!r.err) postGit({ type: 'ovClose' });
+      return r;
+    }
+    case 'branchSwitch': {
+      const s = await gitState();
+      const pick = await vscode.window.showQuickPick(s.branches.map(b => ({ label: b })), { ignoreFocusOut: true, placeHolder: '切换分支' });
+      if (!pick) return;
+      return run(['checkout', pick.label], '已切换分支');
+    }
+    case 'checkout': return run(['checkout', String(m.name || '')], '已切换分支');
+    case 'remoteSet': {
+      const url = normalizeGitUrl(String(m.url === undefined || m.url === null ? '' : m.url).trim(), m.proto);
+      if (!url) return postGit({ type: 'error', msg: '远程仓库 URL 不能为空（输入后点确定或按回车）' });
+      if (!gitValidRemoteUrl(url)) return postGit({ type: 'error', msg: 'URL 格式不对：示例 git@github.com:用户名/仓库.git、https://github.com/用户名/仓库.git 或本地路径 /path/to/repo.git' });
+      const has = await gitExec(['remote', 'get-url', 'origin'], root);
+      const r = has.err ? await run(['remote', 'add', 'origin', url], '已添加远程 origin') : await run(['remote', 'set-url', 'origin', url], '已更新远程 origin');
+      if (!r.err) {
+        postGit({ type: 'ovClose' });
+        // v0.9.3：保存远程时若是 GitHub HTTPS，也给出「需令牌 PAT / 建议换 SSH」提醒
+        if (isGithubHttpsUrl(url)) {
+          const ssh = githubHttpsToSsh(url);
+          const tip = 'GitHub HTTPS 需用户名+个人令牌 PAT；建议改用 SSH 地址 ' + ssh;
+          postGit({ type: 'toast', msg: '提醒：' + tip });
+        }
+      }
+      return r;
+    }
+    case 'stash': return run(['stash', 'push', '-m', '面板暂存 ' + new Date().toLocaleString()], '已 stash');
+    case 'stashPop': return run(['stash', 'pop'], '已恢复 stash');
+    case 'init': return run(['init'], '已初始化仓库');
+    case 'diff': {
+      const s = await gitState();
+      const entry = (s.status || []).find(x => x.path === m.path);
+      let text;
+      if (entry && entry.xy.includes('?')) {
+        try { text = (await fsp.readFile(path.join(root, m.path), 'utf8')).split('\n').slice(0, 200).join('\n'); }
+        catch (e) { text = '（无法读取文件）'; }
+      } else {
+        const r = await gitExec(['diff', 'HEAD', '--', m.path], root);
+        text = r.out || '（与 HEAD 无差异）';
+      }
+      postGit({ type: 'diffView', path: m.path, text });
+      return;
+    }
+    case 'clone': {
+      const url = normalizeGitUrl(String(m.url === undefined || m.url === null ? '' : m.url).trim(), m.proto);
+      if (!url) return postGit({ type: 'error', msg: '仓库 URL 不能为空（输入后点确定或按回车）' });
+      if (!gitValidRemoteUrl(url)) return postGit({ type: 'error', msg: 'URL 格式不对：示例 https://github.com/用户名/仓库.git 或 git@github.com:用户名/仓库.git' });
+      const destTxt = String(m.dest === undefined || m.dest === null ? '' : m.dest).trim();
+      // 落点留空 → 工作区目录下 <仓库名>（默认工作区目录 ~/projects，即 ~/projects/<仓库名>）
+      const target = destTxt ? path.resolve(expandHomePath(destTxt)) : path.join(wsRootAbs(), repoNameFromUrl(url));
+      if (fs.existsSync(target)) { postGit({ type: 'error', msg: '克隆目标已存在：' + shortPath(target) + '（请换一个落点目录）' }); return; }
+      const r = await gitExec(['clone', url, target], os.homedir(), 120000);
+      if (r.err) {
+        const hint = gitTestHint(url, r), key = gitStderrKeyLine(r.errText || r.err.message || '');
+        postGit({ type: 'error', msg: ('克隆失败：' + hint + (key ? '｜' + key : '')).slice(0, 600) });
+      } else {
+        postGit({ type: 'ovClose' });
+        const ghHttps = isGithubHttpsUrl(url);
+        let note = '';
+        if (ghHttps) {
+          const ssh = githubHttpsToSsh(url);
+          note = '｜提醒：GitHub HTTPS 需用户名+个人令牌 PAT；后续 push 建议把远程换成 SSH 地址 ' + ssh;
+        }
+        // v0.9.3：不再用原生通知询问，改为面板内确认弹层（确定 = 打开新仓库，取消 = 留在当前）
+        postGit({ type: 'cloneDone', path: target, text: '克隆完成：' + shortPath(target) + note });
+      }
+      await refreshGit();
+      return;
+    }
+    case 'remoteRemove': { const r = await run(['remote', 'remove', 'origin'], '已删除远程 origin'); if (!r.err) postGit({ type: 'ovClose' }); return r; }
+    case 'copyHash': await vscode.env.clipboard.writeText(String(m.hash || '')); postGit({ type: 'toast', msg: '已复制提交哈希' }); return;
+    case 'copyUrl': {
+      const s = await gitState();
+      await vscode.env.clipboard.writeText(s.remote ? s.remote.url : '');
+      postGit({ type: 'toast', msg: '已复制远程 URL' });
+      return;
+    }
+    default: return postGit({ type: 'error', msg: '未知操作：' + String(m.op || '') });
+  }
+}
+
+function gitHtml(cspSource) {
+  const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  return `<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src ${cspSource} 'nonce-${nonce}';">
+<style>
+ body{font-family:var(--vscode-font-family);color:var(--vscode-editor-foreground);background:var(--vscode-editor-background);margin:0;padding:12px;font-size:13px}
+ #top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;position:sticky;top:0;background:var(--vscode-editor-background);padding:6px 0;z-index:2}
+ .title{font-size:15px;font-weight:600;margin-right:auto}
+ button{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border:none;border-radius:4px;padding:5px 10px;cursor:pointer;font-size:12px}
+ button:hover{background:var(--vscode-button-hoverBackground)}
+ button.link{background:none;color:var(--vscode-textLink-foreground);padding:2px 6px}
+ button.link.cur{font-weight:700;text-decoration:underline}
+ #gremote{opacity:.75;font-size:12px;word-break:break-all;margin:2px 0 6px}
+ #gconn{background:var(--vscode-textBlockQuote-background);border:1px solid var(--vscode-panel-border);border-radius:6px;padding:8px 10px;margin:4px 0 10px;font-size:12px;line-height:1.75}
+ #gconn .connrow{display:flex;align-items:center;gap:6px;flex-wrap:wrap;word-break:break-all}
+ #gconn .url{font-family:var(--vscode-editor-font-family);word-break:break-all}
+ .badge{display:inline-block;border-radius:8px;padding:1px 8px;font-size:11px;font-weight:600;color:#fff;background:#666}
+ .badge.ssh{background:#2f7d32}.badge.https{background:#9a6b00}.badge.local{background:#3a5f9e}.badge.other{background:#666}
+ #gHostRow{opacity:.9}#gSshRow{opacity:.9}#gIdentRow{opacity:.9}
+ #gSshBox{background:var(--vscode-textBlockQuote-background);border:1px solid var(--vscode-panel-border);border-radius:6px;padding:8px 10px;margin:4px 0 10px;font-size:12px;line-height:1.75}
+ #gSshBox .connrow{display:flex;align-items:center;gap:6px;flex-wrap:wrap;word-break:break-all;margin:2px 0}
+ #gSshConn{font-size:12px}
+ button:disabled{opacity:.55;cursor:default}
+ #gchips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+ .chip{border:1px solid var(--vscode-panel-border);border-radius:10px;padding:2px 10px;font-size:12px;opacity:.9}
+ #conn{font-size:12px;margin-left:8px}
+ #conn.ok{color:var(--vscode-testing-iconPassed,#3fb950)}
+ #conn.bad{color:var(--vscode-testing-iconFailed,#f85149)}
+ #conn{max-width:100%;word-break:break-all;white-space:normal}
+ button:disabled{opacity:.55;cursor:default}
+ h3{font-size:13px;margin:14px 0 6px;opacity:.8}
+ table{width:100%;border-collapse:collapse}
+ th{text-align:left;opacity:.65;font-weight:500;padding:5px 8px;border-bottom:1px solid var(--vscode-panel-border)}
+ td{padding:5px 8px;border-bottom:1px solid var(--vscode-panel-border);vertical-align:middle}
+ td.name{cursor:pointer}
+ td.num{opacity:.7;white-space:nowrap;font-variant-numeric:tabular-nums}
+ td.xy{font-family:var(--vscode-editor-font-family);white-space:pre;opacity:.8}
+ tr:hover td{background:var(--vscode-list-hoverBackground)}
+ .empty{opacity:.6;padding:14px;text-align:center}
+ #gBranches{display:flex;gap:4px;flex-wrap:wrap}
+ .stashline{opacity:.8;font-size:12px;padding:2px 0}
+ #gDiff{display:none;background:var(--vscode-textBlockQuote-background);border:1px solid var(--vscode-panel-border);border-radius:6px;padding:8px;font-family:var(--vscode-editor-font-family);font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:300px;overflow:auto;margin-top:10px}
+ #gNoRepo{opacity:.8;padding:10px 0}
+ #toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:var(--vscode-notifications-background);color:var(--vscode-notifications-foreground);border:1px solid var(--vscode-notifications-border);padding:8px 14px;border-radius:6px;display:none;max-width:80%}
+${OV_CSS}
+</style></head><body>
+<div id="top"><span class="title" id="gtitle">🌿 Git 仓库 · v${EXT_VERSION}</span><span id="conn"></span>
+<button id="bGRefresh">刷新</button><button id="bGTest">测连通</button><button id="bGCopyUrl" style="display:none">复制URL</button><button id="bGFetch">fetch</button><button id="bGPull">pull</button><button id="bGPush">push</button><button id="bGAdd">暂存全部</button><button id="bGCommit">提交</button><button id="bGCommitPush">提交并push</button><button id="bGStash">stash</button><button id="bGStashPop">恢复stash</button><button id="bGBranchNew">新分支</button><button id="bGBranchSwitch">切分支</button><button id="bGRemote">改远程</button><button id="bGClone">克隆</button><button id="bGInit">初始化</button></div>
+<div id="gconn">
+ <div id="gRemoteRow" class="connrow"></div>
+ <div id="gNoRemote" class="connrow" style="display:none">未配置远程仓库：点「改远程」填写地址，或点「克隆」拉取远程仓库。
+   <button id="bGrEdit">改远程</button><button id="bGrClone">克隆</button></div>
+ <div id="gRemoteBtns" class="connrow" style="display:none"><button id="bGrEdit2">改远程</button><button id="bGrCopy">复制 URL</button><button id="bGrDel">删除远程</button><button id="bGrClone2">克隆</button></div>
+ <div id="gHostRow" class="connrow"></div>
+ <div id="gSshRow" class="connrow"></div>
+</div>
+<h3>SSH 与 GitHub</h3>
+<div id="gSshBox">
+ <div id="gSshKey"></div>
+ <div id="gSshPub" style="font-family:var(--vscode-editor-font-family);font-size:11px;word-break:break-all;opacity:.85"></div>
+ <div class="connrow"><button id="bSshGen">生成 SSH 密钥</button><button id="bSshCopy">复制公钥</button><button id="bSshTest">测试 GitHub SSH</button><button id="bSsh443">GitHub 走 443 端口</button></div>
+ <div id="gSshConn" class="connrow"></div>
+ <div id="gSshHint" style="opacity:.7">点「测试 GitHub SSH」成功后显示「已认证为 &lt;用户名&gt;」；「测连通」遇到 GitHub SSH 远程会显示「SSH 身份：Hi 用户名!」；失败会给出原因，并可点「GitHub 走 443 端口」。</div>
+ <div id="gIdentRow" class="connrow"></div>
+ <div class="connrow"><button id="bIdSet">设置 Git 身份</button></div>
+</div><div id="gchips"></div><div id="gNoRepo" style="display:none">当前工作区不是 Git 仓库：可点「初始化」新建，或点「克隆」拉取远程仓库。</div>
+<h3>工作区改动（点击看 diff）</h3>
+<table><thead><tr><th>状态</th><th>文件</th></tr></thead><tbody id="gStatus"></tbody></table>
+<h3>最近提交（点击复制哈希）</h3>
+<table><thead><tr><th>哈希</th><th>说明</th><th>作者 · 时间</th></tr></thead><tbody id="gLog"></tbody></table>
+<h3>分支（点击切换）</h3><div id="gBranches"></div>
+<h3>stash</h3><div id="gStash"></div>
+<pre id="gDiff"></pre>
+<div id="toast"></div>${OV_HTML}
+<script nonce="${nonce}">
+const api = acquireVsCodeApi();
+const $ = id => document.getElementById(id);
+function toast(m){ const t = $('toast'); t.textContent = m; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 2600); }
+function el(t, c, txt){ const e = document.createElement(t); if (c) e.className = c; if (txt !== undefined) e.textContent = txt; return e; }
+const EXT_VER = '${EXT_VERSION}';
+function emptyRow(tb, cols, txt){ const tr = el('tr'); const td = el('td', 'empty', txt); td.colSpan = cols; tr.appendChild(td); tb.appendChild(tr); }
+// v0.9.2 Git 面板自绘输入弹层（提交信息 / 新分支 / 改远程 / 克隆 URL+落点）：Enter / 软键盘确定 / 点确定 均可提交；
+// 校验失败或 git 报错由扩展回 error → 显示在弹层内，弹层不关、已输内容保留；成功回 ovClose。
+let ovCb = null, ovBusy = false, ovPendingEnter = false, gsCur = null;
+function ovOpenF(title, hint, fields, cb){
+  ovCb = cb; ovBusy = false; ovPendingEnter = false;
+  $('ovTitle').textContent = title; $('ovHint').textContent = hint;
+  const box = $('ovFields'); box.textContent = '';
+  fields.forEach(f => {
+    const row = el('div', 'ovRow');
+    if (f.label){ const lab = el('label', '', f.label); lab.htmlFor = 'ovf_' + f.key; row.appendChild(lab); }
+    let inp;
+    if (f.type === 'select' || f.type === 'proto') {
+      inp = el('select');
+      (f.options || []).forEach(o => { const op = el('option', '', typeof o === 'string' ? o : o.t); op.value = typeof o === 'string' ? o : o.v; inp.appendChild(op); });
+      inp.value = f.value || (f.options && f.options[0] ? (typeof f.options[0] === 'string' ? f.options[0] : f.options[0].v) : '');
+      inp.addEventListener('change', () => { $('ovErr').textContent = ''; updateGhTip(); });
+    } else {
+      inp = el('input'); inp.type = f.password ? 'password' : 'text';
+      inp.setAttribute('enterkeyhint', 'done'); inp.setAttribute('autocomplete', 'off'); inp.setAttribute('autocorrect', 'off'); inp.setAttribute('autocapitalize', 'off'); inp.setAttribute('spellcheck', 'false');
+      inp.value = f.value || '';
+      inp.addEventListener('keydown', e => {
+        if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') ovPendingEnter = true; return; }
+        if (e.key === 'Enter') { e.preventDefault(); ovSubmit(); }
+      });
+      inp.addEventListener('compositionend', () => { if (ovPendingEnter) { ovPendingEnter = false; setTimeout(ovSubmit, 0); } });
+      inp.addEventListener('input', () => { $('ovErr').textContent = ''; updateGhTip(); });
+    }
+    inp.id = 'ovf_' + f.key; inp.dataset.key = f.key;
+    row.appendChild(inp); box.appendChild(row);
+  });
+  $('ovErr').textContent = ''; $('ov').classList.add('show');
+  updateGhTip();
+  setTimeout(() => { try { const first = box.querySelector('input'); if (first) { first.focus(); if (first.select) first.select(); } } catch (e) {} }, 30);
+}
+function ovOpen(title, hint, value, password, cb){ ovOpenF(title, hint, [{ key: 'v', value: value || '', password: !!password }], vals => cb(vals.v)); }
+function ovClose(){ $('ov').classList.remove('show'); ovCb = null; ovBusy = false; ovPendingEnter = false; const tip = $('ovTip'); if (tip) { tip.style.display = 'none'; tip.textContent = ''; } }
+// v0.9.3：GitHub HTTPS → 弹层内实时提示「需用户名+个人令牌 PAT；建议用 SSH」+「换成 SSH 地址」一键改写输入框
+function ghHttpsToSsh(raw){
+  const m = String(raw || '').trim().match(/^https?:\\/\\/(?:www\\.)?github\\.com\\/([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+)\\/?$/i);
+  if (!m) return '';
+  const repo = m[2].replace(/\\.git$/i, '');
+  return repo ? ('git@github.com:' + m[1] + '/' + repo + '.git') : '';
+}
+function ghExtract(raw){
+  const t = String(raw || '').trim();
+  const pats = [/^https?:\\/\\/(?:www\\.)?github\\.com\\/([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+?)(?:\\.git)?\\/?$/i, /^git@github\\.com:([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+?)(?:\\.git)?\\/?$/i, /^ssh:\\/\\/(?:[^@\\s]+@)?github\\.com(?::\\d+)?\\/([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+?)(?:\\.git)?\\/?$/i, /^([A-Za-z0-9_.-]+)\\/([A-Za-z0-9_.-]+?)(?:\\.git)?\\/?$/];
+  for (const re of pats) { const m = t.match(re); if (m && m[1] && m[2]) return { owner: m[1], repo: m[2] }; }
+  return null;
+}
+function ghBuild(r, proto){ return r ? (proto === 'https' ? ('https://github.com/' + r.owner + '/' + r.repo + '.git') : ('git@github.com:' + r.owner + '/' + r.repo + '.git')) : ''; }
+function ghAutoConvert(raw, proto){ const r = ghExtract(raw); return r ? ghBuild(r, proto) : raw; }
+function updateGhTip(){
+  const tip = $('ovTip'); if (!tip) return;
+  const inp = $('ovf_url') || $('ovf_v');
+  const sel = $('ovf_proto');
+  if (!inp || !$('ov').classList.contains('show')) { tip.style.display = 'none'; tip.textContent = ''; return; }
+  const r = ghExtract(inp.value);
+  if (!r) { tip.style.display = 'none'; tip.textContent = ''; return; }
+  const proto = sel ? sel.value : 'ssh';
+  const target = ghBuild(r, proto);
+  const hasSsh = !!(gsCur && gsCur.sshKeys && gsCur.sshKeys.hasKey);
+  tip.style.display = 'block'; tip.textContent = '';
+  if (sel) tip.appendChild(el('div', '', '按当前协议（' + (proto === 'ssh' ? 'SSH' : 'HTTPS') + '）将使用：' + target + (hasSsh && proto === 'https' ? '（检测到本机 SSH 密钥，建议走 SSH）' : '')));
+  if (proto === 'https') {
+    tip.appendChild(el('div', '', 'GitHub HTTPS 需用户名+个人令牌 PAT；' + (hasSsh ? '本机已配 SSH，建议用 ' : '建议用 ') + ghBuild(r, 'ssh')));
+    const btn = el('button', '', '换成 SSH 地址'); btn.type = 'button'; btn.id = 'bGToSsh';
+    btn.onclick = () => { if (sel) sel.value = 'ssh'; inp.value = ghBuild(r, 'ssh'); inp.dispatchEvent(new Event('input', { bubbles: true })); };
+    tip.appendChild(btn);
+  }
+}
+function ovConfirm(title, msg, cb){
+  ovOpenF(title, msg, [], () => cb());
+}
+function ovErr(msg){ $('ovErr').textContent = msg || ''; ovBusy = false; }
+function ovSubmit(){
+  if (ovBusy || !$('ov').classList.contains('show')) return;
+  ovBusy = true; $('ovErr').textContent = '';
+  const o = {}; $('ovFields').querySelectorAll('[data-key]').forEach(x => { o[x.dataset.key] = x.value; });
+  // v0.9.3：按所选协议自动归一化 GitHub 简写/地址（owner/repo → SSH 或 HTTPS；HTTPS ↔ SSH 互转）
+  if (o.proto && o.url !== undefined) o.url = ghAutoConvert(o.url, o.proto);
+  try { ovCb(o); } catch (e) { ovErr(String(e && e.message || e)); }
+}
+$('ovForm').addEventListener('submit', e => { e.preventDefault(); ovSubmit(); });
+$('ovCancel').onclick = ovClose;
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('ov').classList.contains('show')) { e.preventDefault(); ovClose(); } });
+function protoCls(p){ return p === 'ssh' ? 'ssh' : p === 'https' ? 'https' : p === 'local' ? 'local' : 'other'; }
+function renderRemote(s){
+  const rr = $('gRemoteRow'); rr.textContent = '';
+  const no = $('gNoRemote');
+  const rb = $('gRemoteBtns');
+  if (rb) rb.style.display = s.remote ? '' : 'none';
+  if (s.remote) {
+    no.style.display = 'none'; rr.style.display = '';
+    rr.appendChild(el('span', 'badge ' + protoCls(s.remoteProto), s.remoteProtoLabel || '其他'));
+    rr.appendChild(el('span', 'url', s.remote.name + ' → ' + s.remote.url));
+    $('gHostRow').textContent = s.remoteProto === 'ssh'
+      ? (s.remoteIsGithub ? ('GitHub 连接：SSH（' + s.remote.url + '）；点「测连通」可看 SSH 身份') : '远程协议：SSH')
+      : (s.remoteProto === 'https'
+        ? (s.remoteIsGithub ? ('GitHub 连接：HTTPS（需用户名+个人令牌 PAT）；建议改远程换成 SSH：' + (s.githubSshSuggested || 'git@github.com:OWNER/REPO.git')) : '远程协议：HTTPS（需账号令牌/密码）')
+        : (s.remoteProto === 'local' ? '远程协议：本地路径（不走网络，可直接「测连通」）' : ('远程协议：' + (s.remoteProtoLabel || '其他'))));
+  } else if (s.isRepo) {
+    rr.style.display = 'none'; no.style.display = '';
+    $('gHostRow').textContent = '远程仓库：未配置 origin（点「改远程」填写地址，或「克隆」拉取远程仓库）';
+  } else {
+    rr.style.display = 'none'; no.style.display = 'none';
+    $('gHostRow').textContent = '';
+  }
+  const k = s.sshKeys || {};
+  $('gSshRow').textContent = 'SSH 密钥：' + (k.summary || '未检测到 ~/.ssh/id_ed25519（可点下方「生成 SSH 密钥」）');
+  const pub = k.pub || {};
+  $('gSshKey').textContent = 'SSH 密钥：' + (k.summary || '未检测到 ~/.ssh/id_ed25519（可点「生成 SSH 密钥」）');
+  $('gSshPub').textContent = pub.exists ? ('公钥指纹/短摘要：' + pub.fingerprint + '｜' + pub.pubPath + '｜' + pub.preview) : '公钥：未找到 ~/.ssh/id_ed25519.pub（无密钥时点「生成 SSH 密钥」；生成后点「复制公钥」加到 GitHub → Settings → SSH and GPG keys）';
+  $('bSshGen').style.display = k.hasKey ? 'none' : '';
+  $('bSshCopy').disabled = !pub.exists;
+  const en443 = !!(k.ssh443 && k.ssh443.enabled);
+  $('bSsh443').textContent = en443 ? '已启用 GitHub 443（点击撤销）' : 'GitHub 走 443 端口';
+  const id = s.identity || {};
+  $('gIdentRow').textContent = id.ok ? ('Git 身份：' + id.name + ' <' + id.email + '>') : 'Git 身份：未配置（点「设置 Git 身份」填 user.name / user.email，写入 git config --global）';
+}
+function render(s){
+  gsCur = s;
+  $('gtitle').textContent = '🌿 ' + (s.repoName || '（未打开工作区）') + ' · v' + EXT_VER;
+  renderRemote(s);
+  const chips = $('gchips'); chips.textContent = '';
+  if (s.isRepo){
+    chips.appendChild(el('span', 'chip', '分支 ' + s.branch));
+    chips.appendChild(el('span', 'chip', s.head ? ('HEAD ' + s.head.hash + ' · ' + s.head.subject) : '尚无提交'));
+    chips.appendChild(el('span', 'chip', s.ahead === null ? '无上游' : ('领先 ' + s.ahead + ' / 落后 ' + s.behind)));
+  }
+  const ops = ['bGFetch','bGPull','bGPush','bGAdd','bGCommit','bGCommitPush','bGStash','bGStashPop','bGBranchNew','bGBranchSwitch','bGRemote'];
+  ops.forEach(id => $(id).style.display = s.isRepo ? '' : 'none');
+  $('bGInit').style.display = (!s.isRepo && s.root) ? '' : 'none';
+  $('bGCopyUrl').style.display = s.remote ? '' : 'none';
+  $('gNoRepo').style.display = (!s.isRepo && s.root) ? '' : 'none';
+  const st = $('gStatus'); st.textContent = '';
+  (s.status || []).forEach(f => { const tr = el('tr'); tr.appendChild(el('td', 'xy', f.xy)); const b = el('td', 'name', f.path); b.onclick = () => api.postMessage({ type: 'op', op: 'diff', path: f.path }); tr.appendChild(b); st.appendChild(tr); });
+  if (!(s.status || []).length) emptyRow(st, 2, '工作区干净');
+  const lg = $('gLog'); lg.textContent = '';
+  (s.log || []).forEach(c => { const tr = el('tr'); const h = el('td', 'num', c.hash); h.style.cursor = 'pointer'; h.onclick = () => api.postMessage({ type: 'op', op: 'copyHash', hash: c.hash }); tr.appendChild(h); tr.appendChild(el('td', '', c.subject)); tr.appendChild(el('td', 'num', c.author + ' · ' + c.when)); lg.appendChild(tr); });
+  if (!(s.log || []).length) emptyRow(lg, 3, '（无提交）');
+  const bs = $('gBranches'); bs.textContent = '';
+  (s.branches || []).forEach(b => { const btn = el('button', 'link' + (b === s.branch ? ' cur' : ''), b); btn.onclick = () => api.postMessage({ type: 'op', op: 'checkout', name: b }); bs.appendChild(btn); });
+  const sta = $('gStash'); sta.textContent = '';
+  (s.stash || []).forEach(x => sta.appendChild(el('div', 'stashline', x.id + ' ' + x.subject)));
+  if (!(s.stash || []).length) sta.appendChild(el('div', 'stashline', '（无 stash）'));
+}
+window.addEventListener('message', e => { const m = e.data;
+  if (m.type === 'gitState') render(m);
+  else if (m.type === 'conn'){ const c = $('conn'); const base = m.ok ? ('✔ 连通正常 ' + m.ms + 'ms') : ('✘ 连通失败：' + m.msg); c.textContent = base + (m.sshText ? ' ｜ ' + m.sshText : ''); c.className = m.ok ? 'ok' : 'bad'; const tb = $('bGTest'); tb.disabled = false; tb.textContent = '测连通'; }
+  else if (m.type === 'diffView'){ $('gDiff').textContent = '── ' + m.path + ' ──\\n' + m.text; $('gDiff').style.display = 'block'; }
+  else if (m.type === 'sshTest'){ const c = $('gSshConn'); c.textContent = m.text; c.style.color = m.ok ? 'var(--vscode-testing-iconPassed,#3fb950)' : 'var(--vscode-testing-iconFailed,#f85149)'; }
+  else if (m.type === 'cloneDone'){ ovConfirm('克隆完成', m.text + ' 是否打开新仓库？', () => api.postMessage({ type: 'openFolder', path: m.path })); }
+  else if (m.type === 'ovClose') ovClose();
+  else if (m.type === 'toast') toast(m.msg);
+  else if (m.type === 'error') { if ($('ov').classList.contains('show')) ovErr(m.msg); else toast('⚠ ' + m.msg); }
+});
+$('bGRefresh').onclick = () => api.postMessage({ type: 'refresh' });
+$('bGTest').onclick = () => { const tb = $('bGTest'); if (tb.disabled) return; tb.disabled = true; tb.textContent = '测试中…'; const c = $('conn'); c.textContent = '测试中…'; c.className = ''; api.postMessage({ type: 'test' }); };
+$('bGCopyUrl').onclick = () => api.postMessage({ type: 'op', op: 'copyUrl' });
+[['bGFetch','fetch'],['bGPull','pull'],['bGPush','push'],['bGAdd','add'],['bGStash','stash'],['bGStashPop','stashPop'],['bGBranchSwitch','branchSwitch'],['bGInit','init']].forEach(p => { $(p[0]).onclick = () => api.postMessage({ type: 'op', op: p[1] }); });
+$('bGCommit').onclick = () => ovOpen('提交','输入提交信息（可多行）。输入后点确定或按回车。','',false,v=>api.postMessage({type:'op',op:'commit',message:v}));
+$('bGCommitPush').onclick = () => ovOpen('提交并 push','输入提交信息（提交后自动 push）。输入后点确定或按回车。','',false,v=>api.postMessage({type:'op',op:'commitPush',message:v}));
+$('bGBranchNew').onclick = () => ovOpen('新建分支','输入新分支名（如 dev / feature-x）。输入后点确定或按回车。','',false,v=>api.postMessage({type:'op',op:'branchNew',name:v}));
+function openRemoteOv(){
+  const cur = (gsCur && gsCur.remote) ? gsCur.remote.url : '';
+  const defProto = (gsCur && gsCur.remoteProto) === 'https' ? 'https' : 'ssh';
+  ovOpenF('改远程（origin）','可选 SSH（推荐）/ HTTPS；填 GitHub 简写 owner/repo（如 Guzifeng0613/EditHere）或完整 URL，简写会按所选协议自动拼成 git@github.com:owner/repo.git 或 https://github.com/owner/repo.git。点确定或按回车。',[
+    { key: 'proto', type: 'proto', label: '协议（有 SSH 密钥建议选 SSH）', value: defProto, options: [{ v: 'ssh', t: 'SSH（推荐）' }, { v: 'https', t: 'HTTPS（需令牌 PAT）' }] },
+    { key: 'url', label: '仓库地址（owner/repo 简写或完整 URL）', value: cur }
+  ], vals => api.postMessage({ type: 'op', op: 'remoteSet', url: vals.url, proto: vals.proto }));
+  updateGhTip();
+}
+function openCloneOv(){
+  const hasKey = !!(gsCur && gsCur.sshKeys && gsCur.sshKeys.hasKey);
+  const defProto = hasKey ? 'ssh' : 'https';
+  ovOpenF('克隆仓库','仓库 URL（支持 owner/repo 简写或完整 URL）+ 落点目录（留空 = 工作区目录 <仓库名>，通常 ~/projects/<仓库名>）。' + (hasKey ? '检测到本机 SSH 密钥，默认走 SSH。' : '未检测到 SSH 密钥，默认 HTTPS（需用户名+个人令牌 PAT）。') + ' 点确定或按回车。',[
+    { key: 'proto', type: 'proto', label: '协议', value: defProto, options: [{ v: 'ssh', t: 'SSH（推荐）' }, { v: 'https', t: 'HTTPS（需令牌 PAT）' }] },
+    { key: 'url', label: '仓库 URL（owner/repo 或完整 URL）', value: '' },
+    { key: 'dest', label: '克隆落点目录（留空用默认 ~/projects/<仓库名>）', value: '' }
+  ], vals => api.postMessage({ type: 'op', op: 'clone', url: vals.url, dest: vals.dest, proto: vals.proto }));
+  updateGhTip();
+}
+$('bGRemote').onclick = openRemoteOv; $('bGrEdit').onclick = openRemoteOv; $('bGrEdit2').onclick = openRemoteOv;
+$('bGClone').onclick = openCloneOv; $('bGrClone').onclick = openCloneOv; $('bGrClone2').onclick = openCloneOv;
+$('bGrCopy').onclick = () => api.postMessage({ type: 'op', op: 'copyUrl' });
+$('bGrDel').onclick = () => { const u = (gsCur && gsCur.remote) ? gsCur.remote.url : ''; ovConfirm('删除远程', '删除 origin（' + u + '）？只删除本地 git remote 配置，不删远程仓库和本地文件。', () => api.postMessage({ type: 'op', op: 'remoteRemove' })); };
+$('bSshGen').onclick = () => api.postMessage({ type: 'sshGenerate' });
+$('bSshCopy').onclick = () => api.postMessage({ type: 'sshCopyPub' });
+$('bSshTest').onclick = () => { $('gSshConn').textContent = '正在测试 ssh -T git@github.com …'; $('gSshConn').style.color = ''; api.postMessage({ type: 'sshTest' }); };
+$('bSsh443').onclick = () => api.postMessage({ type: 'sshToggle443' });
+$('bIdSet').onclick = () => { const id = (gsCur && gsCur.identity) || {}; ovOpenF('设置 Git 身份','写入 git config --global user.name / user.email（提交记录的作者信息；GitHub 可用 用户名 与 绑定的邮箱）。',[
+  { key: 'name', label: 'user.name（名字）', value: id.name || '' },
+  { key: 'email', label: 'user.email（邮箱）', value: id.email || '' }
+], vals => api.postMessage({ type: 'gitIdentitySet', name: vals.name, email: vals.email })); };
+api.postMessage({ type: 'ready' });
+</script></body></html>`;
+}
+function openGitPanel() {
+  if (gitPanel) { gitPanel.reveal(); return; }
+  gitPanel = vscode.window.createWebviewPanel('termuxFileBridgeGit', '文件桥·Git 仓库可视化 · v' + EXT_VERSION, vscode.ViewColumn.One, { enableScripts: true, retainContextWhenHidden: true });
+  gitPanel.webview.html = gitHtml(gitPanel.webview.cspSource);
+  gitPanel.onDidDispose(() => { gitPanel = null; clearTimeout(gitTimer); clearInterval(gitPoll); });
+  gitPoll = setInterval(() => { refreshGit(); }, 30000);
+  gitPanel.webview.onDidReceiveMessage(async m => {
+    try {
+      if (m.type === 'ready') { await refreshGit(); gitTest().catch(e => postGit({ type: 'conn', ok: false, msg: e.message })); }
+      else if (m.type === 'refresh') await refreshGit();
+      else if (m.type === 'test') await gitTest();
+      else if (m.type === 'op') await gitOp(m);
+      else if (m.type === 'sshGenerate') {
+        const r = await sshGenerateKey();
+        postGit({ type: r.ok ? 'toast' : 'error', msg: r.msg });
+        await refreshGit();
+      } else if (m.type === 'sshCopyPub') {
+        const info = sshPubInfo();
+        if (!info.pubText) return postGit({ type: 'error', msg: '没有 ~/.ssh/id_ed25519.pub 公钥可复制（先点「生成 SSH 密钥」）' });
+        await vscode.env.clipboard.writeText(info.pubText);
+        postGit({ type: 'toast', msg: '公钥已复制：粘贴到 GitHub → Settings → SSH and GPG keys → New SSH key' });
+      } else if (m.type === 'sshTest') {
+        const r = await sshProbeGithub();
+        postGit({ type: 'sshTest', ok: r.ok, text: sshTestText(r) });
+      } else if (m.type === 'sshToggle443') {
+        const cur = sshConfig443State(); const r = sshSet443(!cur.enabled);
+        postGit({ type: r.ok ? 'toast' : 'error', msg: r.msg });
+        await refreshGit();
+      } else if (m.type === 'gitIdentitySet') {
+        const r = await gitSetIdentity(m.name, m.email);
+        if (r.ok) { postGit({ type: 'ovClose' }); postGit({ type: 'toast', msg: r.msg }); await refreshGit(); }
+        else postGit({ type: 'error', msg: r.msg });
+      } else if (m.type === 'openFolder') {
+        const p = String(m.path || ''); if (p && fs.existsSync(p)) await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(p), false);
+      }
+    } catch (e) { postGit({ type: 'error', msg: e.message }); }
+  });
+}
+
+// ---------- AI 模型供应商切换面板（cc-switch 直连机制：Claude Code / Codex / Gemini CLI 三应用一键切换） ----------
+// 对齐 cc-switch：只改各 CLI 配置文件里的「关键字段」，其余字段（hooks / MCP / 权限 / 注释 / 自建表）原样保留；
+// 首次写入前做字节级备份到 ~/.termux-file-bridge/backups/ai-first-write/；配置文件解析失败则不写入任何内容。
+let aiPanel = null;
+let aiCurrentApp = 'claude';
+// 思考强度档位 → 真实生效 env：MAX_THINKING_TOKENS（0=关）+ CLAUDE_CODE_EFFORT_LEVEL
+const AI_THINK = {
+  off: { tokens: '0', effort: '' },
+  low: { tokens: '4096', effort: 'low' },
+  medium: { tokens: '10240', effort: 'medium' },
+  high: { tokens: '31999', effort: 'high' }
+};
+// 思考档位 → Codex 的 model_reasoning_effort（none 是 Codex 认可的关闭档）
+const CODEX_EFFORT = { off: 'none', low: 'low', medium: 'medium', high: 'high' };
+// 常规预设（Claude Code，Anthropic Messages 兼容端点）；每模型带上下文档位(k)/思考强度/最大输出
+const AI_PRESETS = [
+  { id: 'anthropic', name: 'Anthropic 官方', category: '账号登录', base: 'https://api.anthropic.com', timeoutMs: 600000, fast: 'claude-sonnet-4-5', opus: 'claude-opus-4-5', models: [
+    { name: 'claude-sonnet-4-5', contextK: 200, thinking: 'medium', maxOutput: 32000 },
+    { name: 'claude-opus-4-5', contextK: 200, thinking: 'high', maxOutput: 32000 } ] },
+  { id: 'deepseek', name: 'DeepSeek', category: '模型厂商', base: 'https://api.deepseek.com/anthropic', timeoutMs: 600000, fast: 'deepseek-flash', opus: 'deepseek-v4-pro', models: [
+    { name: 'deepseek-v4-pro', contextK: 256, thinking: 'high', maxOutput: 64000 },
+    { name: 'deepseek-flash', contextK: 128, thinking: 'off', maxOutput: 32000 } ] },
+  { id: 'kimi', name: 'Kimi (Moonshot)', category: '模型厂商', base: 'https://api.moonshot.cn/anthropic', timeoutMs: 600000, fast: 'kimi-for-coding', opus: 'kimi-k3[1m]', models: [
+    { name: 'kimi-k3[1m]', contextK: 1000, thinking: 'high', maxOutput: 64000 },
+    { name: 'kimi-for-coding', contextK: 256, thinking: 'high', maxOutput: 32000 } ] },
+  { id: 'glm', name: '智谱 GLM', category: '模型厂商', base: 'https://open.bigmodel.cn/api/anthropic', timeoutMs: 600000, fast: 'glm-4.5-air', opus: 'glm-4.6', models: [
+    { name: 'glm-4.6', contextK: 200, thinking: 'medium', maxOutput: 32000 },
+    { name: 'glm-4.5-air', contextK: 128, thinking: 'off', maxOutput: 16000 } ] },
+  { id: 'qwen', name: '通义千问 (阿里云)', category: '模型厂商', base: 'https://dashscope.aliyuncs.com/api/v2/apps/claude-code-proxy', timeoutMs: 600000, fast: 'qwen3-coder-plus', opus: 'qwen3-max', models: [
+    { name: 'qwen3-coder-plus', contextK: 1000, thinking: 'medium', maxOutput: 64000 },
+    { name: 'qwen3-max', contextK: 256, thinking: 'high', maxOutput: 32000 } ] },
+  { id: 'minimax', name: 'MiniMax', category: '模型厂商', base: 'https://api.minimaxi.com/anthropic', timeoutMs: 600000, fast: 'MiniMax-M2', opus: 'MiniMax-M2', models: [
+    { name: 'MiniMax-M2', contextK: 200, thinking: 'high', maxOutput: 32000 } ] },
+  { id: 'seed', name: '豆包 (火山方舟)', category: '模型厂商', base: 'https://ark.cn-beijing.volces.com/api/coding', timeoutMs: 600000, fast: 'ark-code-latest', opus: 'ark-code-latest', models: [
+    { name: 'ark-code-latest', contextK: 256, thinking: 'high', maxOutput: 64000 } ] },
+  { id: 'openrouter', name: 'OpenRouter', category: '第三方平台', base: 'https://openrouter.ai/api/v1', timeoutMs: 600000, fast: 'deepseek/deepseek-chat', opus: 'anthropic/claude-sonnet-4.5', models: [
+    { name: 'anthropic/claude-sonnet-4.5', contextK: 200, thinking: 'medium', maxOutput: 32000 },
+    { name: 'deepseek/deepseek-chat', contextK: 128, thinking: 'off', maxOutput: 8000 } ] }
+];
+// Codex（OpenAI Responses/Chat 兼容端点；官方走 ChatGPT 登录态 ~/.codex/auth.json，本扩展不碰它）
+const CODEX_PRESETS = [
+  { id: 'openai', name: 'OpenAI 官方', category: '账号登录', base: '', official: true, wireApi: 'responses', timeoutMs: 600000, models: [
+    { name: 'gpt-5.6-sol', contextK: 272, thinking: 'high', maxOutput: 0 },
+    { name: 'gpt-5.6-terra', contextK: 272, thinking: 'medium', maxOutput: 0 } ] },
+  { id: 'deepseek', name: 'DeepSeek', category: '模型厂商', base: 'https://api.deepseek.com', wireApi: 'responses', timeoutMs: 600000, models: [
+    { name: 'deepseek-flash', contextK: 1024, thinking: 'high', maxOutput: 0 } ] },
+  { id: 'kimi', name: 'Kimi (Moonshot)', category: '模型厂商', base: 'https://api.moonshot.cn/v1', wireApi: 'responses', timeoutMs: 600000, models: [
+    { name: 'kimi-k3.1-pro', contextK: 256, thinking: 'high', maxOutput: 0 },
+    { name: 'kimi-for-coding', contextK: 256, thinking: 'high', maxOutput: 0 } ] },
+  { id: 'glm', name: '智谱 GLM', category: '模型厂商', base: 'https://open.bigmodel.cn/api/v1', wireApi: 'responses', timeoutMs: 600000, models: [
+    { name: 'glm-5.3', contextK: 1024, thinking: 'high', maxOutput: 0 },
+    { name: 'glm-5.3-flash', contextK: 1024, thinking: 'high', maxOutput: 0 } ] },
+  { id: 'seed', name: '豆包 (火山 Coding Plan)', category: '模型厂商', base: 'https://ark.cn-beijing.volces.com/api/coding/v3', wireApi: 'responses', timeoutMs: 600000, models: [
+    { name: 'ark-code-latest', contextK: 256, thinking: 'high', maxOutput: 0 } ] },
+  { id: 'qwen', name: '通义千问 Coding', category: '模型厂商', base: 'https://coding-intl.dashscope.aliyuncs.com/v1', wireApi: 'chat', timeoutMs: 600000, models: [
+    { name: 'qwen3-coder-plus', contextK: 128, thinking: 'medium', maxOutput: 0 } ] },
+  { id: 'openrouter', name: 'OpenRouter', category: '第三方平台', base: 'https://openrouter.ai/api/v1', wireApi: 'responses', timeoutMs: 600000, models: [
+    { name: 'openai/gpt-6.2-sol', contextK: 272, thinking: 'high', maxOutput: 0 } ] }
+];
+// Gemini CLI（原生 Gemini 协议端点；官方走 OAuth 登录态，本扩展不碰 oauth_creds.json）
+const GEMINI_PRESETS = [
+  { id: 'google', name: 'Google 官方', category: '账号登录', base: '', official: true, models: [
+    { name: 'gemini-3.8-flash', contextK: 1000, thinking: 'medium', maxOutput: 0 },
+    { name: 'gemini-4-carbon', contextK: 1000, thinking: 'high', maxOutput: 0 } ] },
+  { id: 'aistudio', name: 'Google AI Studio', category: '模型厂商', base: '', models: [
+    { name: 'gemini-3.8-flash', contextK: 1000, thinking: 'medium', maxOutput: 0 },
+    { name: 'gemini-4-carbon', contextK: 1000, thinking: 'high', maxOutput: 0 } ] },
+  { id: 'openrouter', name: 'OpenRouter', category: '第三方平台', base: 'https://openrouter.ai/api', models: [
+    { name: 'gemini-3.8-flash', contextK: 1000, thinking: 'medium', maxOutput: 0 },
+    { name: 'gemini-4-carbon', contextK: 1000, thinking: 'high', maxOutput: 0 } ] }
+];
+const AI_APP_IDS = ['claude', 'codex', 'gemini'];
+const AI_APPS = {
+  claude: { label: 'Claude Code', presets: AI_PRESETS, activation: 'claude 新会话生效（热重载）' },
+  codex: { label: 'Codex', presets: CODEX_PRESETS, activation: '需重启 codex 后生效' },
+  gemini: { label: 'Gemini CLI', presets: GEMINI_PRESETS, activation: '需重启 gemini 后生效' }
+};
+function aiApp(app) { return AI_APPS[app] ? app : 'claude'; }
+// 每应用独立的 overrides/removed/custom 存储键；Claude 沿用 v0.7.0 的旧键 → 老数据零迁移直接生效
+function aiStoreKeys(app) {
+  if (app === 'claude') return { ov: 'aiOverrides', rm: 'aiRemoved', cu: 'aiCustom' };
+  return { ov: 'ai_' + app + '_overrides', rm: 'ai_' + app + '_removed', cu: 'ai_' + app + '_custom' };
+}
+function aiProviders(app) {
+  app = aiApp(app);
+  const ks = aiStoreKeys(app);
+  const ov = context.globalState.get(ks.ov, {});
+  const removed = context.globalState.get(ks.rm, []);
+  const custom = context.globalState.get(ks.cu, []);
+  return AI_APPS[app].presets.filter(p => !removed.includes(p.id)).map(p => ov[p.id] || p).concat(custom);
+}
+function parseModelsSpec(s) {
+  return String(s).split(',').map(x => x.trim()).filter(Boolean).map(x => {
+    const p = x.split(':');
+    return { name: p[0], contextK: +p[1] || 128, thinking: AI_THINK[p[2]] ? p[2] : 'medium', maxOutput: Math.min(+p[3] || 32000, 64000) };
+  });
+}
+function modelsSpec(list) { return (list || []).map(m => m.name + ':' + m.contextK + ':' + m.thinking + ':' + (m.maxOutput || 0)).join(', '); }
+function aiSettingsFile() { return path.join(os.homedir(), '.claude', 'settings.json'); }
+function codexConfigFile() { return path.join(os.homedir(), '.codex', 'config.toml'); }
+function geminiEnvFile() { return path.join(os.homedir(), '.gemini', '.env'); }
+function geminiSettingsFile() { return path.join(os.homedir(), '.gemini', 'settings.json'); }
+function aiConfigFile(app) { return app === 'claude' ? aiSettingsFile() : app === 'codex' ? codexConfigFile() : geminiEnvFile(); }
+// 严格读 JSON：文件不存在 → obj=null；空文件 → {}；解析失败抛错（调用方据此「不写入」）
+async function readJsonFile(file) {
+  let raw;
+  try { raw = await fsp.readFile(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return { obj: null, raw: null }; throw e; }
+  if (!raw.trim()) return { obj: {}, raw };
+  try { const obj = JSON.parse(raw); return { obj: (obj && typeof obj === 'object') ? obj : {}, raw }; }
+  catch (e) { throw new Error('配置文件 JSON 解析失败（' + path.basename(file) + '）：' + e.message + '。未写入任何内容'); }
+}
+async function aiReadSettings() { try { const r = await readJsonFile(aiSettingsFile()); return r.obj || {}; } catch (e) { return {}; } }
+function aiBackupDir() { return path.join(os.homedir(), '.termux-file-bridge', 'backups', 'ai-first-write'); }
+// 首次写某个配置文件前，先字节级备份一份（只备份一次，不覆盖最早的原件）
+async function aiBackupOnce(file) {
+  try {
+    await fsp.access(file);
+    const dir = aiBackupDir();
+    const tag = crypto.createHash('sha1').update(path.resolve(file)).digest('hex').slice(0, 8);
+    const dest = path.join(dir, path.basename(file) + '.' + tag + '.bak');
+    if (fs.existsSync(dest)) return;
+    await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+    await fsp.copyFile(file, dest);
+    await fsp.writeFile(dest + '.source', path.resolve(file));
+  } catch (e) { /* 原文件不存在/不可读：没有可备份内容 */ }
+}
+// 原子写：临时文件 + rename；含密钥文件 0600（对齐 cc-switch）
+async function aiWriteFile(file, content, mode) {
+  await aiBackupOnce(file);
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  const tmp = file + '.tmp-' + process.pid + '-' + Date.now();
+  await fsp.writeFile(tmp, content, { mode: mode || 0o600 });
+  await fsp.rename(tmp, file);
+  try { await fsp.chmod(file, mode || 0o600); } catch (e) { /* 某些 FS 不支持 chmod，忽略 */ }
+}
+// ---- 文本级 TOML 改改写（无第三方依赖，保留注释/表序/其它表；对齐 cc-switch 的增量补丁思路） ----
+function reEsc(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+function tomlQuote(v) { return JSON.stringify(String(v)); }
+function tomlHeaderName(line) {
+  const t = String(line).trim();
+  if (!t.startsWith('[')) return null;
+  const arr = t.startsWith('[[');
+  const m = t.match(/^\[\[?\s*(.*?)\s*\]\]?\s*(?:#.*)?$/);
+  if (!m) return null;
+  const name = m[1].split('.').map(s => s.trim().replace(/^["']|["']$/g, '')).join('.');
+  return { name, array: arr };
+}
+function tomlFindSection(lines, target) {
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const h = tomlHeaderName(lines[i]);
+    if (!h) continue;
+    if (start >= 0) return [start, i];
+    if (!h.array && h.name === target) start = i;
+  }
+  return start >= 0 ? [start, lines.length] : null;
+}
+function tomlTopEnd(lines) { for (let i = 0; i < lines.length; i++) if (tomlHeaderName(lines[i])) return i; return lines.length; }
+function tomlSetTop(lines, key, raw) {
+  const topEnd = tomlTopEnd(lines);
+  const re = new RegExp('^\\s*' + reEsc(key) + '\\s*=');
+  for (let i = 0; i < topEnd; i++) if (re.test(lines[i])) { lines[i] = key + ' = ' + raw; return; }
+  let at = -1;
+  for (let i = 0; i < topEnd; i++) if (/^\s*[A-Za-z0-9_-]+\s*=/.test(lines[i])) at = i;
+  if (at >= 0) { lines.splice(at + 1, 0, key + ' = ' + raw); return; }
+  let ins = topEnd;
+  while (ins > 0 && (/^\s*#/.test(lines[ins - 1]) || !lines[ins - 1].trim())) ins--;
+  lines.splice(ins, 0, key + ' = ' + raw);
+}
+function tomlRemoveTop(lines, key) {
+  const topEnd = tomlTopEnd(lines);
+  const re = new RegExp('^\\s*' + reEsc(key) + '\\s*=');
+  for (let i = topEnd - 1; i >= 0; i--) if (re.test(lines[i])) { lines.splice(i, 1); return true; }
+  return false;
+}
+function tomlScalar(raw) {
+  const s = String(raw).trim();
+  if (s.startsWith('"')) {
+    const m = s.match(/^"((?:\\.|[^"\\])*)"/);
+    if (m) { try { return JSON.parse('"' + m[1] + '"'); } catch (e) { return m[1]; } }
+  }
+  if (s.startsWith("'")) { const m = s.match(/^'([^']*)'/); if (m) return m[1]; }
+  const t = s.replace(/\s+#.*$/, '').trim();
+  if (t === 'true') return true;
+  if (t === 'false') return false;
+  if (/^-?\d+$/.test(t)) return parseInt(t, 10);
+  return t;
+}
+function parseCodexConfig(text) {
+  const res = { top: {}, table: {}, hasTable: false };
+  let cur = null;
+  for (const line of String(text || '').replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const h = tomlHeaderName(t);
+    if (h) { cur = h.name; if (cur === 'model_providers.custom') res.hasTable = true; continue; }
+    const kv = t.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
+    if (!kv) continue;
+    const val = tomlScalar(kv[2]);
+    if (cur === null) res.top[kv[1]] = val;
+    else if (cur === 'model_providers.custom') res.table[kv[1]] = val;
+  }
+  return res;
+}
+// TOML 粗校验：表头闭合、键值行合法、引号成对（支持三引号多行串与多行数组），防止把坏文件改得更坏
+function codexTomlLooksSane(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  let multi = '', depth = 0;
+  const KEYLINE = /^(?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)(?:\s*\.\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+))*\s*=\s*\S/;
+  for (const line of lines) {
+    if (multi) { if (line.includes(multi)) multi = ''; continue; }
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    if (depth === 0) {
+      if (t.startsWith('[')) {
+        if (!/^\[\[?\s*[^\[\]]+\s*\]\]?\s*(?:#.*)?$/.test(t)) return false;
+        continue;
+      }
+      if (!KEYLINE.test(t)) return false;
+    }
+    if ((t.split('"""').length - 1) % 2 === 1) { multi = '"""'; continue; }
+    if ((t.split("'''").length - 1) % 2 === 1) { multi = "\x27\x27\x27"; continue; }
+    let inD = false, inS = false;
+    for (let i = 0; i < t.length; i++) {
+      const ch = t[i];
+      if (ch === '\\' && inD) { i++; continue; }
+      if (ch === '"' && !inS) inD = !inD;
+      else if (ch === "'" && !inD) inS = !inS;
+      else if (ch === '#' && !inD && !inS) break;
+      else if (!inD && !inS) { if (ch === '[' || ch === '{') depth++; else if (ch === ']' || ch === '}') { depth--; if (depth < 0) return false; } }
+    }
+    if (inD || inS) return false;
+  }
+  return !multi && depth === 0;
+}
+// ---- 三应用各自的「当前激活状态」读取（从真实配置文件反推） ----
+async function aiClaudeActive() {
+  const obj = await aiReadSettings(); const env = obj.env || {};
+  if (!env.ANTHROPIC_BASE_URL) return null;
+  const ctxK = env.CLAUDE_CODE_MAX_CONTEXT_TOKENS ? Math.round(+env.CLAUDE_CODE_MAX_CONTEXT_TOKENS / 1024) : null;
+  const thinkLabel = Object.keys(AI_THINK).find(k => AI_THINK[k].tokens === String(env.MAX_THINKING_TOKENS)) || '';
+  return { base: env.ANTHROPIC_BASE_URL, model: env.ANTHROPIC_MODEL || '', contextK: ctxK, thinking: thinkLabel, effort: env.CLAUDE_CODE_EFFORT_LEVEL || '' };
+}
+async function aiCodexActive() {
+  let text;
+  try { text = await fsp.readFile(codexConfigFile(), 'utf8'); } catch (e) { return null; }
+  const c = parseCodexConfig(text);
+  const prov = String(c.top.model_provider || '');
+  const model = String(c.top.model || '');
+  const ctxK = c.top.model_context_window ? Math.round(+c.top.model_context_window / 1024) : null;
+  const thinking = String(c.top.model_reasoning_effort || '');
+  if (!prov || prov === 'openai') return { base: '', model, official: true, wireApi: '', contextK: ctxK, thinking };
+  if (prov === 'custom') return { base: String(c.table.base_url || ''), model, official: false, contextK: ctxK, thinking, wireApi: String(c.table.wire_api || '') };
+  return { base: '', model, provider: prov, official: false, contextK: ctxK, thinking };
+}
+function parseEnvLoose(text) {
+  const map = {};
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const t = line.trim(); if (!t || t.startsWith('#')) continue;
+    const m = t.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!m) continue;
+    let v = m[2].trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    else v = v.replace(/\s+#.*$/, '').trim();
+    map[m[1]] = v;
+  }
+  return map;
+}
+async function aiGeminiActive() {
+  let envText = ''; try { envText = await fsp.readFile(geminiEnvFile(), 'utf8'); } catch (e) { /* 无 .env */ }
+  let st = {};
+  try { const r = await readJsonFile(geminiSettingsFile()); st = r.obj || {}; } catch (e) { return null; }
+  const env = parseEnvLoose(envText);
+  const sel = (st.security && st.security.auth && st.security.auth.selectedType) || '';
+  const model = (st.model && st.model.name) || env.GEMINI_MODEL || '';
+  if (!sel && !String(envText).trim() && !Object.keys(st).length) return null;
+  return { base: env.GOOGLE_GEMINI_BASE_URL || '', model, auth: sel, keyed: !!(env.GEMINI_API_KEY || env.GOOGLE_API_KEY) };
+}
+async function aiActiveOf(app) {
+  try { return app === 'claude' ? await aiClaudeActive() : app === 'codex' ? await aiCodexActive() : await aiGeminiActive(); } catch (e) { return null; }
+}
+function aiActiveId(app, active, providers) {
+  if (!active) return '';
+  if (app === 'claude') { const p = providers.find(x => x.base === active.base); return p ? p.id : ''; }
+  if (app === 'codex') {
+    if (active.provider) return '';
+    const off = !!active.official;
+    const p = providers.find(x => (x.base || '') === (active.base || '') && !!x.official === off);
+    return p ? p.id : '';
+  }
+  const wantOfficial = active.auth === 'oauth-personal';
+  const p = providers.find(x => (x.base || '') === (active.base || '') && !!x.official === wantOfficial);
+  return p ? p.id : '';
+}
+async function aiState(app) {
+  app = aiApp(app || aiCurrentApp);
+  const meta = AI_APPS[app];
+  const keys = context.globalState.get('aiKeys', {});
+  const providers = aiProviders(app);
+  const active = await aiActiveOf(app);
+  const activeId = aiActiveId(app, active, providers);
+  const apps = [];
+  for (const a of AI_APP_IDS) {
+    const ac = a === app ? active : await aiActiveOf(a);
+    apps.push({ id: a, label: AI_APPS[a].label, activeModel: ac ? String(ac.model || '') : '', activeId: a === app ? activeId : '' });
+  }
+  return {
+    app, appLabel: meta.label, activation: meta.activation,
+    file: aiConfigFile(app), file2: app === 'gemini' ? geminiSettingsFile() : '',
+    active, activeId, apps,
+    providers: providers.map(p => ({
+      id: p.id, name: p.name, base: p.base || '', models: p.models, category: p.category || '自定义',
+      timeoutMs: p.timeoutMs || 600000, thinkingOverride: p.thinkingOverride || '',
+      wireApi: p.wireApi || '', official: !!p.official,
+      custom: !meta.presets.some(x => x.id === p.id),
+      hasKey: !!keys[p.id], keyMask: keys[p.id] ? String(keys[p.id]).slice(0, 4) + '…' + String(keys[p.id]).slice(-4) : ''
+    }))
+  };
+}
+function postAi(o) { if (aiPanel) aiPanel.webview.postMessage(o); }
+async function refreshAi(app) { const st = await aiState(app || aiCurrentApp); postAi(Object.assign({ type: 'aiState' }, st)); return st; }
+// ---- 三应用 writer：只动关键字段 ----
+async function writeClaudeConfig(p, model, key) {
+  const file = aiSettingsFile();
+  const { obj } = await readJsonFile(file);
+  const o = obj || {};
+  const env = Object.assign({}, o.env || {});
+  // 先清掉上一家写入的托管键（cc-switch 口径：ANTHROPIC_* 全清 + 本扩展写过的键），用户自己的键（如 OTHER）保留
+  const managed = ['CLAUDE_CODE_SUBAGENT_MODEL', 'CLAUDE_CODE_MAX_CONTEXT_TOKENS', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'MAX_THINKING_TOKENS', 'CLAUDE_CODE_EFFORT_LEVEL', 'API_TIMEOUT_MS'];
+  for (const k of Object.keys(env)) {
+    if (k.startsWith('ANTHROPIC_') || managed.includes(k)) delete env[k];
+  }
+  const think = AI_THINK[p.thinkingOverride || model.thinking] || AI_THINK.medium;
+  Object.assign(env, {
+    ANTHROPIC_BASE_URL: p.base,
+    ANTHROPIC_MODEL: model.name,
+    ANTHROPIC_SMALL_FAST_MODEL: p.fast || model.name,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: p.opus || model.name,
+    ANTHROPIC_DEFAULT_SONNET_MODEL: model.name,
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: p.fast || model.name,
+    CLAUDE_CODE_SUBAGENT_MODEL: model.name,
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    CLAUDE_CODE_MAX_CONTEXT_TOKENS: String((model.contextK || 128) * 1024),
+    CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(model.maxOutput || 32000),
+    MAX_THINKING_TOKENS: think.tokens,
+    API_TIMEOUT_MS: String(p.timeoutMs || 600000)
+  });
+  if (think.effort) env.CLAUDE_CODE_EFFORT_LEVEL = think.effort;
+  if (key) env.ANTHROPIC_AUTH_TOKEN = key; // 官方可留空走登录态
+  o.env = env;
+  await aiWriteFile(file, JSON.stringify(o, null, 2));
+}
+async function writeCodexConfig(p, model, key) {
+  const file = codexConfigFile();
+  let text = '';
+  try { text = await fsp.readFile(file, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  if (!codexTomlLooksSane(text)) throw new Error('配置文件 TOML 结构校验失败（~/.codex/config.toml），未写入任何内容');
+  let lines = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  if (p.official) {
+    // 官方走 auth.json 的 ChatGPT 登录态：移除 custom 路由并抹掉密钥行，表结构留着给下次切换覆盖
+    tomlRemoveTop(lines, 'model_provider');
+    const sec = tomlFindSection(lines, 'model_providers.custom');
+    if (sec) {
+      const keep = lines.slice(sec[0] + 1, sec[1]).filter(l => !/^\s*(experimental_bearer_token|requires_openai_auth)\s*=/.test(l));
+      lines = lines.slice(0, sec[0] + 1).concat(keep, lines.slice(sec[1]));
+    }
+  } else {
+    tomlSetTop(lines, 'model_provider', '"custom"');
+    const eff = CODEX_EFFORT[p.thinkingOverride || model.thinking] || 'medium';
+    tomlSetTop(lines, 'model_reasoning_effort', tomlQuote(eff));
+    if (model.contextK) tomlSetTop(lines, 'model_context_window', String(Math.round(model.contextK * 1024)));
+    else tomlRemoveTop(lines, 'model_context_window');
+    const block = ['[model_providers.custom]', 'name = ' + tomlQuote(p.name), 'base_url = ' + tomlQuote(p.base), 'wire_api = ' + tomlQuote(p.wireApi || 'responses')];
+    if (key) block.push('experimental_bearer_token = ' + tomlQuote(key));
+    const sec = tomlFindSection(lines, 'model_providers.custom');
+    if (sec) lines = lines.slice(0, sec[0]).concat(block, lines.slice(sec[1]));
+    else {
+      if (lines.length && lines[lines.length - 1].trim() !== '') lines.push('');
+      lines = lines.concat(block);
+    }
+  }
+  tomlSetTop(lines, 'model', tomlQuote(model.name));
+  const outText = lines.join('\n').replace(/\n+$/, '') + '\n';
+  if (!codexTomlLooksSane(outText)) throw new Error('生成的 TOML 校验失败，未写入任何内容');
+  await aiWriteFile(file, outText, 0o600);
+}
+function geminiFloorEnvKey(k) {
+  return k.startsWith('GOOGLE_') || ['GEMINI_API_KEY', 'GEMINI_MODEL', 'GEMINI_API_KEY_AUTH_MECHANISM', 'GEMINI_CLI_CUSTOM_HEADERS', 'GEMINI_DEFAULT_AUTH_TYPE', 'GEMINI_CLI_USE_COMPUTE_ADC', 'CODE_ASSIST_ENDPOINT', 'CODE_ASSIST_API_VERSION'].includes(k);
+}
+function dotenvKeyOf(line) { const m = String(line).match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/); return m ? m[1] : null; }
+function dotenvFormatVal(v) { v = String(v); return /^[A-Za-z0-9_\-.:\/@\[\]+,=]+$/.test(v) ? v : JSON.stringify(v); }
+async function writeGeminiConfig(p, model, key) {
+  const envFile = geminiEnvFile(), stFile = geminiSettingsFile();
+  let envText = '';
+  try { envText = await fsp.readFile(envFile, 'utf8'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+  // 先严格读 settings.json：坏了就直接抛错，两个文件都不写
+  const { obj } = await readJsonFile(stFile);
+  const o = obj || {};
+  // .env：删掉托管行（保留注释、空行、其他用户变量与顺序），再追加目标变量（cc-switch 同口径）
+  let lines = envText.replace(/\r\n/g, '\n').split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  lines = lines.filter(l => { const k = dotenvKeyOf(l); return !(k && geminiFloorEnvKey(k)); });
+  if (!p.official) {
+    lines.push('GEMINI_API_KEY=' + dotenvFormatVal(key || ''));
+    if (p.base) lines.push('GOOGLE_GEMINI_BASE_URL=' + dotenvFormatVal(p.base));
+    lines.push('GEMINI_MODEL=' + dotenvFormatVal(model.name));
+  }
+  // settings.json：只改 security.auth.selectedType 与 model.name，其它字段原样保留
+  o.security = Object.assign({}, o.security);
+  o.security.auth = Object.assign({}, o.security.auth, { selectedType: p.official ? 'oauth-personal' : 'gemini-api-key' });
+  o.model = Object.assign({}, o.model, { name: model.name });
+  const envOut = lines.length ? lines.join('\n') + '\n' : '';
+  await aiWriteFile(stFile, JSON.stringify(o, null, 2));
+  await aiWriteFile(envFile, envOut, 0o600);
+}
+async function applyAi(id, modelName, app) {
+  app = aiApp(app || aiCurrentApp);
+  const p = aiProviders(app).find(x => x.id === id);
+  if (!p) { const msg = '供应商不存在'; postAi({ type: 'error', msg }); return { ok: false, msg }; }
+  const model = (p.models || []).find(x => x.name === modelName);
+  if (!model) { const msg = '模型不在该供应商列表内'; postAi({ type: 'error', msg }); return { ok: false, msg }; }
+  const keys = context.globalState.get('aiKeys', {});
+  const key = keys[p.id];
+  const needKey = app === 'claude' ? (!key && p.id !== 'anthropic') : (!p.official && !key);
+  if (needKey) { const msg = '请先为 ' + p.name + ' 设置 API 密钥'; postAi({ type: 'error', msg }); return { ok: false, msg }; }
+  try {
+    if (app === 'claude') await writeClaudeConfig(p, model, key);
+    else if (app === 'codex') await writeCodexConfig(p, model, key);
+    else await writeGeminiConfig(p, model, key);
+  } catch (e) { const msg = e.message; postAi({ type: 'error', msg }); return { ok: false, msg }; }
+  const msg = '已切换 ' + p.name + ' / ' + model.name + ' · ' + AI_APPS[app].label + '（' + AI_APPS[app].activation + '）';
+  postAi({ type: 'toast', msg });
+  await refreshAi(app);
+  return { ok: true, msg };
+}
+function httpRequest(method, urlStr, headers, body, timeout) {
+  return new Promise(res => {
+    let u;
+    try { u = new URL(urlStr); } catch (e) { return res({ err: e, status: 0, text: '' }); }
+    const mod = u.protocol === 'http:' ? require('http') : require('https');
+    let done = false;
+    const fin = o => { if (!done) { done = true; res(o); } };
+    const req = mod.request(u, { method, timeout: timeout || 15000, headers: Object.assign({}, headers, body ? { 'content-length': Buffer.byteLength(body) } : {}) }, r => {
+      let d = ''; r.on('data', c => { d += c; }); r.on('end', () => fin({ status: r.statusCode, text: d }));
+    });
+    req.on('timeout', () => { req.destroy(); fin({ err: new Error('超时(15s)'), status: 0, text: '' }); });
+    req.on('error', e => fin({ err: e, status: 0, text: '' }));
+    if (body) req.write(body);
+    req.end();
+  });
+}
+// Anthropic 端点：base 已以 /v1 结尾时不再重复拼 /v1（修复 v0.7.0 OpenRouter 双 /v1 问题）
+function anthropicMessagesUrl(base) { const b = String(base).replace(/\/+$/, ''); return /\/v1$/.test(b) ? b + '/messages' : b + '/v1/messages'; }
+async function aiTest(app, p, key, model) {
+  app = aiApp(app);
+  if (app === 'claude') {
+    const body = JSON.stringify({ model, max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] });
+    const r = await httpRequest('POST', anthropicMessagesUrl(p.base), { 'content-type': 'application/json', 'x-api-key': key, authorization: 'Bearer ' + key, 'anthropic-version': '2023-06-01' }, body, 15000);
+    if (r.err) return { ok: false, msg: r.err.message };
+    return { ok: r.status === 200, msg: r.status === 200 ? '端点可用' : 'HTTP ' + r.status + ' ' + r.text.slice(0, 120) };
+  }
+  if (app === 'codex') {
+    if (p.official || !p.base) return { ok: false, msg: '官方登录态无需 API 端点，请直接运行 codex' };
+    const r = await httpRequest('GET', String(p.base).replace(/\/+$/, '') + '/models', { authorization: 'Bearer ' + key, accept: 'application/json' }, null, 15000);
+    if (r.err) return { ok: false, msg: r.err.message };
+    return { ok: r.status === 200, msg: r.status === 200 ? '端点可用' : 'HTTP ' + r.status + ' ' + r.text.slice(0, 120) };
+  }
+  if (p.official) return { ok: false, msg: '官方 OAuth 登录态无需 API 端点，请直接运行 gemini' };
+  const base = (p.base || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
+  const r = await httpRequest('GET', base + '/v1beta/models', { 'x-goog-api-key': key, accept: 'application/json' }, null, 15000);
+  if (r.err) return { ok: false, msg: r.err.message };
+  return { ok: r.status === 200, msg: r.status === 200 ? '端点可用' : 'HTTP ' + r.status + ' ' + r.text.slice(0, 120) };
+}
+// v0.9.1：AI 面板的「设密钥 / 添加自定义供应商 / 编辑」改为面板内自绘表单（多字段），提交时字段一并带上来；
+// 这里只做校验与组装（Claude 4 字段；Codex 多一个 wire_api）。不再调用 QuickInput 原生输入框。
+function aiFieldsToProvider(app, f) {
+  f = f || {};
+  const isCodex = app === 'codex';
+  const name = String(f.name === undefined || f.name === null ? '' : f.name).trim();
+  if (!name) return { err: '供应商名称不能为空' };
+  const base = String(f.base === undefined || f.base === null ? '' : f.base).trim().replace(/\/+$/, '');
+  if (app === 'claude' && !base) return { err: 'Anthropic 兼容端点 base URL 不能为空' };
+  if (base && !/^https?:\/\/\S+$/i.test(base)) return { err: 'base URL 需以 http:// 或 https:// 开头' };
+  const wireRaw = String(f.wireApi === undefined || f.wireApi === null ? 'responses' : f.wireApi).trim().toLowerCase();
+  if (isCodex && wireRaw !== 'chat' && wireRaw !== 'responses') return { err: 'wire_api 只能是 responses 或 chat' };
+  const wireApi = isCodex ? wireRaw : 'responses';
+  const specItems = String(f.models === undefined || f.models === null ? '' : f.models).split(',').map(x => x.trim()).filter(Boolean);
+  const badSpec = !specItems.length || specItems.some(x => {
+    const p = x.split(':');
+    return p.length > 4 || !p[0] || /\s/.test(p[0])
+      || (p.length > 1 && !/^\d+$/.test(p[1]))
+      || (p.length > 2 && !/^(off|low|medium|high)$/i.test(p[2]))
+      || (p.length > 3 && !/^\d+$/.test(p[3]));
+  });
+  if (badSpec) return { err: '模型列表为空或格式不对（示例：model-pro:200:high:32000, model-flash:128:off:16000）' };
+  const list = parseModelsSpec(String(f.models === undefined || f.models === null ? '' : f.models));
+  const toRaw = String(f.timeoutMs === undefined || f.timeoutMs === null ? '' : f.timeoutMs).trim();
+  const to = toRaw === '' ? 600000 : Number(toRaw);
+  if (!Number.isFinite(to) || to < 1000) return { err: '请求超时毫秒需为不小于 1000 的数字' };
+  return { ok: true, value: { name, base, wireApi, models: list, timeoutMs: to } };
+}
+async function aiOp(m) {
+  const app = aiApp(m.app || aiCurrentApp);
+  const ks = aiStoreKeys(app);
+  const presets = AI_APPS[app].presets;
+  if (m.op === 'setKey') {
+    const p = aiProviders(app).find(x => x.id === m.id); if (!p) return;
+    const key = String(m.key === undefined || m.key === null ? '' : m.key).trim();
+    if (!key) return postAi({ type: 'error', msg: 'API 密钥不能为空（输入后点确定或按回车）' });
+    const keys = context.globalState.get('aiKeys', {});
+    keys[m.id] = key;
+    await context.globalState.update('aiKeys', keys);
+    postAi({ type: 'ovClose' });
+    postAi({ type: 'toast', msg: p.name + ' 密钥已保存（仅存本机）' });
+    return refreshAi(app);
+  }
+  if (m.op === 'apply') { await applyAi(m.id, m.model, app); return; }
+  if (m.op === 'test') {
+    const p = aiProviders(app).find(x => x.id === m.id); if (!p) return;
+    const keys = context.globalState.get('aiKeys', {});
+    if (!keys[m.id] && !p.official) return postAi({ type: 'conn', app, id: m.id, ok: false, msg: '未设置密钥' });
+    const t0 = Date.now();
+    const r = await aiTest(app, p, keys[m.id] || '', m.model || ((p.models || [])[0] || {}).name || '');
+    return postAi({ type: 'conn', app, id: m.id, ok: r.ok, ms: Date.now() - t0, msg: r.msg });
+  }
+  if (m.op === 'addCustom') {
+    const r = aiFieldsToProvider(app, m.fields);
+    if (r.err) return postAi({ type: 'error', msg: r.err });
+    const f = r.value;
+    const custom = context.globalState.get(ks.cu, []);
+    custom.push(Object.assign({ id: 'custom-' + app + '-' + Date.now(), category: '自定义', fast: f.models[f.models.length - 1].name, opus: f.models[0].name }, f));
+    await context.globalState.update(ks.cu, custom);
+    postAi({ type: 'ovClose' });
+    postAi({ type: 'toast', msg: '已添加自定义供应商 ' + f.name });
+    return refreshAi(app);
+  }
+  if (m.op === 'edit') {
+    const p = aiProviders(app).find(x => x.id === m.id); if (!p) return;
+    const r = aiFieldsToProvider(app, m.fields);
+    if (r.err) return postAi({ type: 'error', msg: r.err });
+    const f = r.value;
+    const ov = context.globalState.get(ks.ov, {});
+    const val = Object.assign({}, p, f, { fast: f.models[f.models.length - 1].name, opus: f.models[0].name });
+    if (p.custom || p.category === '自定义' || /^custom-/.test(String(p.id))) {
+      // 自定义供应商的编辑直接落到 aiCustom 列表（aiProviders 只对预设套用 ov 覆盖）
+      const custom = context.globalState.get(ks.cu, []);
+      const idx = custom.findIndex(x => x.id === m.id);
+      if (idx >= 0) custom[idx] = val;
+      await context.globalState.update(ks.cu, custom);
+      delete ov[m.id];
+    } else {
+      ov[m.id] = val;
+    }
+    await context.globalState.update(ks.ov, ov);
+    postAi({ type: 'ovClose' });
+    postAi({ type: 'toast', msg: '已更新供应商 ' + f.name });
+    return refreshAi(app);
+  }
+  if (m.op === 'remove') {
+    if (presets.some(x => x.id === m.id)) {
+      const removed = context.globalState.get(ks.rm, []);
+      if (!removed.includes(m.id)) removed.push(m.id);
+      await context.globalState.update(ks.rm, removed);
+    } else {
+      await context.globalState.update(ks.cu, context.globalState.get(ks.cu, []).filter(x => x.id !== m.id));
+    }
+    const ov = context.globalState.get(ks.ov, {});
+    delete ov[m.id];
+    await context.globalState.update(ks.ov, ov);
+    postAi({ type: 'toast', msg: '已删除供应商（可点恢复默认预设找回预设）' });
+    return refreshAi(app);
+  }
+  if (m.op === 'restore') {
+    await context.globalState.update(ks.ov, {});
+    await context.globalState.update(ks.rm, []);
+    postAi({ type: 'toast', msg: '已恢复默认预设（自定义供应商保留）' });
+    return refreshAi(app);
+  }
+  if (m.op === 'think') {
+    const p = aiProviders(app).find(x => x.id === m.id); if (!p) return;
+    const pick = await vscode.window.showQuickPick([
+      { label: '跟随模型预设', description: '清除覆盖' },
+      { label: 'off', description: '关闭思考（Claude: MAX_THINKING_TOKENS=0 / Codex: none）' },
+      { label: 'low', description: '4096 tokens' },
+      { label: 'medium', description: '10240 tokens' },
+      { label: 'high', description: '31999 tokens' }
+    ], { ignoreFocusOut: true, placeHolder: p.name + ' 思考强度覆盖' });
+    if (!pick) return;
+    const ov = context.globalState.get(ks.ov, {});
+    ov[m.id] = Object.assign({}, p, { thinkingOverride: pick.label === '跟随模型预设' ? '' : pick.label });
+    await context.globalState.update(ks.ov, ov);
+    postAi({ type: 'toast', msg: p.name + ' 思考强度：' + pick.label });
+    return refreshAi(app);
+  }
+}
+function aiHtml(cspSource) {
+  const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  return `<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src ${cspSource} 'nonce-${nonce}';">
+<style>
+ body{font-family:var(--vscode-font-family);color:var(--vscode-editor-foreground);background:var(--vscode-editor-background);margin:0;padding:12px;font-size:13px}
+ #top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;position:sticky;top:0;background:var(--vscode-editor-background);padding:6px 0;z-index:2}
+ .title{font-size:15px;font-weight:600;margin-right:auto}
+ button{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border:none;border-radius:4px;padding:5px 10px;cursor:pointer;font-size:12px}
+ button:hover{background:var(--vscode-button-hoverBackground)}
+ button.link{background:none;color:var(--vscode-textLink-foreground);padding:2px 6px}
+ #tabs{display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 10px}
+ .tab{background:transparent;color:var(--vscode-foreground);border:1px solid var(--vscode-panel-border);border-radius:14px;padding:4px 12px}
+ .tab.cur{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border-color:transparent}
+ #note{opacity:.75;font-size:12px;margin-bottom:10px;line-height:1.6}
+ .card{border:1px solid var(--vscode-panel-border);border-radius:8px;padding:10px;margin-bottom:10px}
+ .card.active{border-color:var(--vscode-testing-iconPassed,#3fb950)}
+ .cname{font-weight:600;font-size:14px}
+ .badge{font-size:11px;border:1px solid var(--vscode-panel-border);border-radius:10px;padding:1px 8px;margin-left:6px;opacity:.9}
+ .badge.on{color:var(--vscode-testing-iconPassed,#3fb950);border-color:currentColor}
+ .cbase{opacity:.7;font-size:12px;word-break:break-all;margin:4px 0}
+ .models{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}
+ .mchip{border:1px solid var(--vscode-panel-border);background:none;color:var(--vscode-foreground);border-radius:12px;padding:3px 12px;cursor:pointer;font-size:12px}
+ .mchip.cur{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border-color:transparent}
+ .conn{font-size:12px;margin-left:8px}
+ .conn.ok{color:var(--vscode-testing-iconPassed,#3fb950)}
+ .conn.bad{color:var(--vscode-testing-iconFailed,#f85149)}
+ #toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:var(--vscode-notifications-background);color:var(--vscode-notifications-foreground);border:1px solid var(--vscode-notifications-border);padding:8px 14px;border-radius:6px;display:none;max-width:80%}
+${OV_CSS}
+</style></head><body>
+<div id="tabs"></div>
+<div id="top"><span class="title">⚡ AI 模型切换 · v${EXT_VERSION}</span><button id="bARefresh">刷新</button><button id="bAAdd">添加自定义供应商</button><button id="bARestore">恢复默认预设</button></div>
+<div id="note"></div>
+<div id="cards"></div>
+<div id="toast"></div>${OV_HTML}
+<script nonce="${nonce}">
+const api = acquireVsCodeApi();
+const $ = id => document.getElementById(id);
+function toast(m){ const t = $('toast'); t.textContent = m; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 2600); }
+function el(t, c, txt){ const e = document.createElement(t); if (c) e.className = c; if (txt !== undefined) e.textContent = txt; return e; }
+
+// v0.9.1 AI 面板自绘表单弹层（单字段密钥 / 多字段自定义供应商）：Enter / 软键盘确定 / 点确定 都能提交
+let ovCb = null, ovBusy = false, ovPendingEnter = false;
+function aiFields(app, p){
+  const isCodex = app === 'codex';
+  const fs = [];
+  fs.push({ key: 'name', label: '供应商名称', value: p ? p.name : '' });
+  fs.push({ key: 'base', label: app === 'claude' ? 'Anthropic 兼容端点 base URL（必填）' : isCodex ? 'OpenAI 兼容端点 base URL' : 'Gemini 兼容端点 base URL（留空 = Google 官方端点）', value: p ? (p.base || '') : (app === 'claude' ? 'https://api.example.com/anthropic' : isCodex ? 'https://api.example.com/v1' : '') });
+  if (isCodex) fs.push({ key: 'wireApi', label: 'wire_api', type: 'select', options: ['responses', 'chat'], value: p ? (p.wireApi || 'responses') : 'responses' });
+  const spec = p ? (p.models || []).map(m => m.name + ':' + m.contextK + ':' + m.thinking + ':' + (m.maxOutput || 0)).join(', ') : 'model-pro:200:high:32000, model-flash:128:off:16000';
+  fs.push({ key: 'models', label: '模型列表：名称:上下文k:思考(off/low/medium/high):最大输出（逗号分隔）', value: spec });
+  fs.push({ key: 'timeoutMs', label: '请求超时毫秒', value: String(p ? (p.timeoutMs || 600000) : 600000) });
+  fs[fs.length - 1].last = true;
+  return fs;
+}
+function ovOpen(title, hint, fields, cb){
+  ovCb = cb; ovBusy = false; ovPendingEnter = false;
+  $('ovTitle').textContent = title; $('ovHint').textContent = hint;
+  const box = $('ovFields'); box.textContent = '';
+  fields.forEach(f => {
+    const row = el('div', 'ovRow'); const lab = el('label', '', f.label); lab.htmlFor = 'ovf_' + f.key; row.appendChild(lab);
+    let ctl;
+    if (f.type === 'select') { ctl = el('select'); (f.options || []).forEach(o => { const op = el('option', '', String(o)); op.value = String(o); ctl.appendChild(op); }); ctl.value = f.value || ''; }
+    else {
+      ctl = el('input'); ctl.type = f.type === 'password' ? 'password' : 'text';
+      ctl.setAttribute('enterkeyhint', f.last ? 'done' : 'next'); ctl.setAttribute('autocomplete', 'off'); ctl.setAttribute('autocorrect', 'off'); ctl.setAttribute('autocapitalize', 'off'); ctl.setAttribute('spellcheck', 'false'); ctl.setAttribute('autofocus', '');
+      ctl.value = f.value || '';
+    }
+    ctl.id = 'ovf_' + f.key; ctl.dataset.key = f.key; row.appendChild(ctl); box.appendChild(row);
+  });
+  $('ovErr').textContent = ''; $('ov').classList.add('show');
+  setTimeout(() => { try { const first = box.querySelector('input,select'); if (first) { first.focus(); if (first.select) first.select(); } } catch (e) {} }, 30);
+}
+function ovClose(){ $('ov').classList.remove('show'); ovCb = null; ovBusy = false; ovPendingEnter = false; }
+function ovErr(msg){ $('ovErr').textContent = msg || ''; ovBusy = false; }
+function ovVals(){ const o = {}; $('ovFields').querySelectorAll('[data-key]').forEach(x => { o[x.dataset.key] = x.value; }); return o; }
+function ovSubmit(){
+  if (ovBusy || !$('ov').classList.contains('show')) return;
+  ovBusy = true; $('ovErr').textContent = '';
+  try { ovCb(ovVals()); } catch (e) { ovErr(String(e && e.message || e)); }
+}
+$('ovForm').addEventListener('submit', e => { e.preventDefault(); ovSubmit(); });
+$('ovForm').addEventListener('keydown', e => {
+  const t = e.target; if (!t || t.tagName !== 'INPUT') return;
+  if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') ovPendingEnter = true; return; }
+  if (e.key === 'Enter') { e.preventDefault(); ovSubmit(); }
+});
+$('ovForm').addEventListener('compositionend', () => { if (ovPendingEnter) { ovPendingEnter = false; setTimeout(ovSubmit, 0); } });
+$('ovCancel').onclick = ovClose;
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('ov').classList.contains('show')) { e.preventDefault(); ovClose(); } });
+let curApp = 'claude';
+function renderTabs(s){
+  const tb = $('tabs'); tb.textContent = '';
+  (s.apps || []).forEach(a => {
+    const b = el('button', 'tab' + (a.id === s.app ? ' cur' : ''), a.label + (a.activeModel ? ' · ' + a.activeModel : ''));
+    b.onclick = () => api.postMessage({ type: 'app', app: a.id });
+    tb.appendChild(b);
+  });
+}
+function render(s){
+  curApp = s.app || 'claude';
+  renderTabs(s);
+  $('note').textContent = '当前应用：' + s.appLabel + '（配置文件 ' + s.file + (s.file2 ? ' + ' + s.file2 : '') + '）。切换只改该应用的关键字段（cc-switch 直连机制），其余配置原样保留；' + (s.activation || '') + '；密钥仅存本机；点模型芯片即切换。';
+  const box = $('cards'); box.textContent = '';
+  const TL = { off: '关', low: '低', medium: '中', high: '高' };
+  (s.providers || []).forEach(p => {
+    const isActive = !!s.activeId && p.id === s.activeId;
+    const card = el('div', 'card' + (isActive ? ' active' : ''));
+    const head = el('div'); head.appendChild(el('span', 'cname', p.name));
+    head.appendChild(el('span', 'badge', p.category));
+    if (isActive) head.appendChild(el('span', 'badge on', '当前 ' + (s.active.model || '') + (s.active.contextK ? ' · ' + s.active.contextK + 'k' : '') + (s.active.thinking ? ' · 思考' + (TL[s.active.thinking] || s.active.thinking) : '')));
+    if (p.thinkingOverride) head.appendChild(el('span', 'badge', '思考覆盖:' + (TL[p.thinkingOverride] || p.thinkingOverride)));
+    head.appendChild(el('span', 'badge', p.official ? '官方登录态' : (p.hasKey ? ('密钥 ' + p.keyMask) : '未设密钥')));
+    const conn = el('span', 'conn'); conn.id = 'conn-' + p.id; head.appendChild(conn);
+    card.appendChild(head);
+    card.appendChild(el('div', 'cbase', (p.base || '官方登录态（不写端点）') + (p.wireApi ? ' · wire_api ' + p.wireApi : '') + '　超时 ' + Math.round((p.timeoutMs || 600000) / 1000) + 's'));
+    const ms = el('div', 'models');
+    (p.models || []).forEach(m => {
+      const chip = el('button', 'mchip' + (isActive && s.active.model === m.name ? ' cur' : ''), m.name + ' · ' + m.contextK + 'k · 思考' + (TL[p.thinkingOverride || m.thinking] || m.thinking));
+      chip.onclick = () => api.postMessage({ type: 'op', op: 'apply', id: p.id, model: m.name, app: s.app });
+      ms.appendChild(chip);
+    });
+    card.appendChild(ms);
+    const acts = el('div');
+    const bk = el('button', 'link', p.hasKey ? '改密钥' : '设密钥');
+    bk.onclick = () => ovOpen(p.name + ' · API 密钥', '密钥仅保存在本机（globalState），不写入对话；输入后点确定或按回车（支持粘贴）。', [{ key: 'key', label: p.name + ' 的 API 密钥', type: 'password', value: '', last: true }], vals => api.postMessage({ type: 'op', op: 'setKey', id: p.id, app: s.app, key: vals.key }));
+    const bt = el('button', 'link', '测连通');
+    bt.onclick = () => api.postMessage({ type: 'op', op: 'test', id: p.id, app: s.app });
+    const bth = el('button', 'link', '思考强度');
+    bth.onclick = () => api.postMessage({ type: 'op', op: 'think', id: p.id, app: s.app });
+    const be = el('button', 'link', '编辑');
+    be.onclick = () => ovOpen('编辑供应商 · ' + p.name, '只改本机保存的参数；输入后点确定或按回车。', aiFields(s.app, p), vals => api.postMessage({ type: 'op', op: 'edit', id: p.id, app: s.app, fields: vals }));
+    const bd = el('button', 'link', '删除');
+    bd.onclick = () => api.postMessage({ type: 'op', op: 'remove', id: p.id, app: s.app });
+    acts.append(bk, bt, bth, be, bd);
+    card.appendChild(acts);
+    box.appendChild(card);
+  });
+}
+window.addEventListener('message', e => { const m = e.data;
+  if (m.type === 'aiState') render(m);
+  else if (m.type === 'conn'){ const c = $('conn-' + m.id); if (c){ c.textContent = m.ok ? ('✔ ' + m.ms + 'ms') : ('✘ ' + m.msg); c.className = 'conn ' + (m.ok ? 'ok' : 'bad'); } }
+  else if (m.type === 'ovClose') ovClose();
+  else if (m.type === 'toast') toast(m.msg);
+  else if (m.type === 'error') { if ($('ov').classList.contains('show')) ovErr(m.msg); else toast('⚠ ' + m.msg); }
+});
+$('bARefresh').onclick = () => api.postMessage({ type: 'refresh', app: curApp });
+$('bAAdd').onclick = () => ovOpen('添加自定义供应商 · ' + curApp, '填写后点确定或按回车；点取消关闭。', aiFields(curApp, null), vals => api.postMessage({ type: 'op', op: 'addCustom', app: curApp, fields: vals }));
+$('bARestore').onclick = () => api.postMessage({ type: 'op', op: 'restore', app: curApp });
+api.postMessage({ type: 'ready' });
+</script></body></html>`;
+}
+function openAiPanel(app) {
+  if (app) aiCurrentApp = aiApp(app);
+  if (aiPanel) { aiPanel.reveal(); refreshAi(aiCurrentApp).catch(() => {}); return; }
+  aiPanel = vscode.window.createWebviewPanel('termuxFileBridgeAi', '文件桥·AI 模型切换 · v' + EXT_VERSION, vscode.ViewColumn.One, { enableScripts: true, retainContextWhenHidden: true });
+  aiPanel.webview.html = aiHtml(aiPanel.webview.cspSource);
+  aiPanel.onDidDispose(() => { aiPanel = null; });
+  aiPanel.webview.onDidReceiveMessage(async m => {
+    try {
+      if (m.type === 'ready') await refreshAi(aiCurrentApp);
+      else if (m.type === 'refresh') { if (m.app) aiCurrentApp = aiApp(m.app); await refreshAi(aiCurrentApp); }
+      else if (m.type === 'app') { aiCurrentApp = aiApp(m.app); await refreshAi(aiCurrentApp); }
+      else if (m.type === 'op') await aiOp(m);
+    } catch (e) { postAi({ type: 'error', msg: e.message }); }
+  });
+}
+// AI 一键切换入口：选应用 → 选供应商 → 选模型，无需打开面板（命令面板 / 设置菜单 / 快捷菜单均可进）
+async function quickSwitchAi() {
+  const appPick = await vscode.window.showQuickPick(AI_APP_IDS.map(a => ({
+    label: AI_APPS[a].label, id: a,
+    description: a === 'claude' ? '~/.claude/settings.json' : a === 'codex' ? '~/.codex/config.toml' : '~/.gemini/.env + settings.json'
+  })), { ignoreFocusOut: true, placeHolder: 'AI 一键切换：选择应用' });
+  if (!appPick) return;
+  const app = appPick.id;
+  const provs = aiProviders(app);
+  const pPick = await vscode.window.showQuickPick(provs.map(p => ({
+    label: p.name, id: p.id,
+    description: (p.official ? '官方登录态' : (p.base || '')) + ((p.models || [])[0] ? ' · ' + p.models[0].name : '')
+  })), { ignoreFocusOut: true, placeHolder: AI_APPS[app].label + '：选择供应商' });
+  if (!pPick) return;
+  const p = provs.find(x => x.id === pPick.id);
+  if (!p) return;
+  const mPick = await vscode.window.showQuickPick((p.models || []).map(m => ({
+    label: m.name, description: m.contextK + 'k · 思考 ' + (p.thinkingOverride || m.thinking), model: m.name
+  })), { ignoreFocusOut: true, placeHolder: p.name + '：选择模型（选中即写入配置）' });
+  if (!mPick) return;
+  const r = await applyAi(p.id, mPick.model, app);
+  if (r.ok) vscode.window.showInformationMessage('文件桥：' + r.msg);
+  else vscode.window.showErrorMessage('文件桥：' + r.msg);
+}
+
+// ============================================================
+// v0.9.0 工作区目录（workspaceRoot）+ 自动打开干净工作区 + 工作区管理面板
+// ============================================================
+const DEFAULT_WS_ROOT = '~/projects';
+const WS_SEED_README = [
+  '# 我的工作区',
+  '',
+  '- 这里是文件桥的「工作区目录」（默认 ~/projects），里面只放项目文件夹。',
+  '- 新建 / 打开 / 改名 / 删除项目：点 code-server 左下角 📂 图标（工作区管理），或命令面板搜「文件桥: 打开工作区管理」。',
+  '- 以后开项目就用它或自动打开，不用再走「文件 → 打开文件夹…」原生对话框手敲 /data/data/com.termux/files/home/... 长路径。',
+  '- 想换工作区目录位置：工作区管理面板顶部「修改工作区目录」，或设置 termuxFileBridge.workspaceRoot（必须在 ~ 家目录内，不能是家目录本身，不能放手机共享存储）。',
+  ''
+].join('\n');
+function wsRootSetting() { return String(cfg().get('workspaceRoot', DEFAULT_WS_ROOT) || DEFAULT_WS_ROOT); }
+// 工作区目录校验：必须在 $HOME 内（realpath 判定，穿掉符号链接）、不能是家目录本身、不能落手机共享存储
+function describeWsRootIssue(abs) {
+  const homeR = realResolve(os.homedir());
+  const r = realResolve(abs);
+  if (r === homeR) return '不能是家目录本身（会满屏点文件）';
+  if (!r.startsWith(homeR + path.sep)) return '必须在 Termux 家目录（~）内';
+  if (underShared(abs) || underShared(r)) return '不能放在手机共享存储里（共享存储无执行位/符号链接，git 不健康）';
+  return '';
+}
+// 校验后的绝对路径；设置无效时回退默认 ~/projects
+function wsRootAbs() {
+  const abs = path.resolve(expandHome(wsRootSetting()));
+  const issue = describeWsRootIssue(abs);
+  if (!issue) return abs;
+  log('workspaceRoot 设置无效（' + issue + '）：' + wsRootSetting() + '，回退 ' + DEFAULT_WS_ROOT);
+  return path.resolve(expandHome(DEFAULT_WS_ROOT));
+}
+// 确保工作区目录存在；初次建库（空目录 / 无 README 与 .gitkeep）时放一份简短引导 README
+async function ensureWorkspaceRoot() {
+  const abs = wsRootAbs();
+  const st = await stat(abs);
+  if (!st) await fsp.mkdir(abs, { recursive: true });
+  else if (!st.isDirectory()) throw new Error('工作区目录被同名文件占用：' + shortPath(abs));
+  let names = [];
+  try { names = await fsp.readdir(abs); } catch (e) {}
+  const hasGuide = names.some(n => /^readme/i.test(n)) || names.includes('.gitkeep');
+  if (!hasGuide) { try { await fsp.writeFile(path.join(abs, 'README.md'), WS_SEED_README, 'utf8'); } catch (e) {} }
+  return abs;
+}
+// 自动打开判定：只在 ① 没打开任何文件夹 ② 打开的是家目录本身 时，自动打开 workspaceRoot；
+// 已打开 workspaceRoot 下某项目、或用户打开的是别处真实项目 → 不抢；本次会话（workspaceState）已尝试过不再试（防循环）。
+async function maybeAutoOpenWorkspace(abs) {
+  if (context.workspaceState.get('autoOpenTried', false)) return { ok: false, reason: '已尝试过自动打开，跳过（防循环）' };
+  if (!wsRoot() && vscode.workspace.workspaceFile) return { ok: false, reason: '已打开 .code-workspace 工作区文件，不抢' };
+  const cur = wsRoot();
+  const targetR = realResolve(abs);
+  const homeR = realResolve(os.homedir());
+  let why = '';
+  if (!cur) why = '当前没有打开任何文件夹';
+  else {
+    const curR = realResolve(cur);
+    if (curR === targetR) return { ok: false, reason: '已在目标工作区' };
+    if (curR !== homeR) return { ok: false, reason: '已打开其他工作区，不抢' };
+    why = '当前打开的是家目录本身（满屏点文件）';
+  }
+  await context.workspaceState.update('autoOpenTried', true);
+  try {
+    const st = await stat(abs);
+    if (!st || !st.isDirectory()) return { ok: false, reason: '工作区目录不可用' };
+    log('自动打开工作区（' + why + '）→ ' + shortPath(abs));
+    await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(abs), false);
+    return { ok: true, reason: why, target: abs };
+  } catch (e) {
+    log('自动打开工作区失败：' + e.message);
+    return { ok: false, reason: e.message };
+  }
+}
+// 保存工作区目录：校验（须在 ~ 内、非家目录本身、非共享存储、非同名文件）→ 写设置 → 确保目录存在（含引导 README）
+// 面板走 saveWorkspaceRoot(m.value)；v0.9.3 起命令面板 / 设置菜单也走面板弹层，全扩展不再使用原生 QuickInput 原生输入框
+async function saveWorkspaceRoot(raw) {
+  const cur = wsRootSetting();
+  const txt = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (!txt) return { ok: false, msg: '工作区目录无效：路径不能为空' };
+  const abs = path.resolve(expandHome(txt));
+  const issue = describeWsRootIssue(abs);
+  if (issue) return { ok: false, msg: '工作区目录无效：' + issue };
+  const st = await stat(abs);
+  if (st && !st.isDirectory()) return { ok: false, msg: '工作区目录无效：目标已存在且不是文件夹（' + shortPath(abs) + '）' };
+  await cfg().update('workspaceRoot', txt, vscode.ConfigurationTarget.Global);
+  let made;
+  try { made = await ensureWorkspaceRoot(); }
+  catch (e) { await cfg().update('workspaceRoot', cur, vscode.ConfigurationTarget.Global); return { ok: false, msg: '工作区目录不可用：' + e.message }; }
+  return { ok: true, abs: made || abs };
+}
+// v0.9.3：命令面板 / 设置菜单的「修改工作区目录」不再用原生 QuickInput 原生输入框，改为打开 📂 工作区管理面板并直接弹工作区根目录弹层
+async function setWorkspaceRootCommand() {
+  return openFolderModalInPanel('root');
+}
+
+// v0.9.2：镜像目录 / 直连落点目录的校验与保存（面板弹层与设置菜单共用）
+// 镜像目录：留空 = 恢复默认 ~/storage/shared/CodeMirror；必须在共享存储下；相对路径按家目录展开但会因不在共享存储被拒；
+// 不能与工作区相同 / 是工作区上级 / 在工作区内部。
+function validateMirrorRoot(raw) {
+  const txt0 = String(raw === undefined || raw === null ? '' : raw).trim();
+  const txt = txt0 || DEFAULT_MIRROR_ROOT;
+  const isRel = !(txt === '~' || txt.startsWith('~/') || path.isAbsolute(txt));
+  let abs;
+  try { abs = path.resolve(expandHomePath(txt)); } catch (e) { return { ok: false, msg: '镜像目录无效：路径格式不对' }; }
+  // 先判工作区重叠（给出具体原因），再判是否在共享存储内
+  const r = wsRoot();
+  if (r) {
+    const rootR = realResolve(r), mirR = realResolve(abs);
+    if (rootR === mirR) return { ok: false, msg: '镜像目录无效：不能与工作区相同（工作区在 ~/projects 下，镜像应放手机共享存储）' };
+    if (rootR.startsWith(mirR + path.sep)) return { ok: false, msg: '镜像目录无效：不能是工作区的上级目录（会把整个工作区自我复制）' };
+    if (mirR.startsWith(rootR + path.sep)) return { ok: false, msg: '镜像目录无效：不能在工作区内部（会自我复制并污染工作区）' };
+  }
+  if (!underShared(abs)) {
+    return { ok: false, msg: (isRel ? '镜像目录不能写相对路径（按家目录展开为 ' + shortPath(abs) + '，不在手机共享存储内）；' : '') + '镜像目录无效：必须位于手机共享存储下（~/storage/shared，即手机文件管理器里的「内部存储」）' };
+  }
+  return { ok: true, abs, txt };
+}
+async function saveMirrorRoot(raw) {
+  const v = validateMirrorRoot(raw);
+  if (!v.ok) return v;
+  await cfg().update('mirrorRoot', v.txt, vscode.ConfigurationTarget.Global);
+  renderStatus();
+  return { ok: true, abs: v.abs, txt: v.txt, msg: '镜像目录已改为 ' + shortPath(v.abs) };
+}
+function validateDirectRoot(raw) {
+  const txt = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (!txt) return { ok: false, msg: '直连落点目录不能为空（默认 ~/storage/shared/Code）' };
+  const isRel = !(txt === '~' || txt.startsWith('~/') || path.isAbsolute(txt));
+  let abs;
+  try { abs = path.resolve(expandHomePath(txt)); } catch (e) { return { ok: false, msg: '直连落点目录无效：路径格式不对' }; }
+  if (!underShared(abs)) return { ok: false, msg: (isRel ? '直连落点目录不能写相对路径（按家目录展开为 ' + shortPath(abs) + '）；' : '') + '直连落点目录必须位于手机共享存储下（~/storage/shared）' };
+  return { ok: true, abs, txt };
+}
+async function saveDirectRoot(raw) {
+  const v = validateDirectRoot(raw);
+  if (!v.ok) return v;
+  await cfg().update('directRoot', v.txt, vscode.ConfigurationTarget.Global);
+  renderStatus();
+  return { ok: true, abs: v.abs, txt: v.txt, msg: '直连落点目录已改为 ' + shortPath(v.abs) };
+}
+
+// ---------- 工作区管理面板（原「可视化选文件夹」升级）：默认展示 workspaceRoot，干净的项目文件夹列表 ----------
+let folderPanel = null, folderPendingModal = null;
+function guardWorkspace(p) {
+  const rootR = realResolve(wsRootAbs());
+  const r = realResolve(String(p || ''));
+  return (r === rootR || r.startsWith(rootR + path.sep)) ? r : null;
+}
+function guardBrowse(p) {
+  const roots = [path.resolve(sharedRoot())].concat(sharedRoots().slice(1), [os.homedir()]);
+  const r = realResolve(String(p || ''));
+  return roots.some(b => r === b || r.startsWith(b + path.sep)) ? r : null;
+}
+function crumbsWorkspace(p, rootR) {
+  const out = [{ label: '工作区', path: rootR }];
+  let acc = rootR;
+  for (const seg of p.slice(rootR.length).split('/').filter(Boolean)) { acc = path.join(acc, seg); out.push({ label: seg, path: acc }); }
+  return out;
+}
+function crumbsBrowse(p) {
+  const home = path.resolve(os.homedir());
+  const base = [path.resolve(sharedRoot())].concat(sharedRoots().slice(1), [home]).find(b => p === b || p.startsWith(b + path.sep)) || home;
+  const out = [{ label: base === home ? '家目录' : '内部存储', path: base }];
+  let acc = base;
+  for (const seg of p.slice(base.length).split('/').filter(Boolean)) { acc = path.join(acc, seg); out.push({ label: seg, path: acc }); }
+  return out;
+}
+// 面板状态：面包屑只给短标签（绝不渲染长斜杠路径），cwd 仅回传给扩展侧使用
+async function wsPanelState(view, p) {
+  const rootR = realResolve(wsRootAbs());
+  const home = path.resolve(os.homedir());
+  const v = view === 'browse' ? 'browse' : 'workspace';
+  const cur = v === 'browse' ? (guardBrowse(p) || home) : (guardWorkspace(p) || rootR);
+  let ents = [];
+  try { ents = await fsp.readdir(cur, { withFileTypes: true }); } catch (e) { ents = []; }
+  const entries = [];
+  for (const e of ents) {
+    let isDir = e.isDirectory();
+    if (!isDir && e.isSymbolicLink()) { const st = await stat(path.join(cur, e.name)); isDir = !!(st && st.isDirectory()); }
+    if (isDir) entries.push({ name: e.name, path: path.join(cur, e.name) });
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name, 'zh'));
+  let directRaw = '~/storage/shared/Code';
+  try { directRaw = String(cfg().get('directRoot', directRaw) || directRaw).trim() || directRaw; } catch (e) {}
+  const curWs = wsRoot();
+  return {
+    view: v, cwd: cur, rootShort: shortPath(rootR), rootRaw: wsRootSetting(),
+    // v0.9.2：镜像目录状态（面板说明行显示当前实际镜像位置；「镜像目录」弹层预填 mirrorRaw 并做实时预览）
+    mirrorRaw: mirrorRootRaw(), mirrorBase: shortPath(mirrorRootAbs()), mirrorNow: shortPath(mirrorDir()),
+    appendProjectName: !!cfg().get('appendProjectName', true), projName: curWs ? path.basename(curWs) : '', directRaw,
+    crumbs: v === 'browse' ? crumbsBrowse(cur) : crumbsWorkspace(cur, rootR),
+    dirs: entries.map(x => x.name), entries,
+    roots: v === 'browse' ? [{ label: '家目录', path: home }, { label: '内部存储', path: path.resolve(sharedRoot()) }] : [{ label: '工作区', path: rootR }]
+  };
+}
+function postFolder(o) { if (folderPanel) folderPanel.webview.postMessage(o); }
+async function postFolderState(view, p) { postFolder(Object.assign({ type: 'pickState' }, await wsPanelState(view, p))); }
+function folderHtml(cspSource) {
+  const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  return `<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src ${cspSource} 'nonce-${nonce}';">
+<style>
+ body{font-family:var(--vscode-font-family);color:var(--vscode-editor-foreground);background:var(--vscode-editor-background);margin:0;padding:12px;font-size:13px}
+ #top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;position:sticky;top:0;background:var(--vscode-editor-background);padding:6px 0;z-index:2}
+ .title{font-size:15px;font-weight:600;margin-right:auto}
+ button{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border:none;border-radius:4px;padding:5px 10px;cursor:pointer;font-size:12px}
+ button:hover{background:var(--vscode-button-hoverBackground)}
+ button.link{background:none;color:var(--vscode-textLink-foreground);padding:2px 6px}
+ #crumb{margin:8px 0;display:flex;flex-wrap:wrap;gap:2px;align-items:center}
+ #crumb button{background:none;color:var(--vscode-textLink-foreground);padding:2px 4px}
+ #note{opacity:.75;font-size:12px;margin-bottom:8px;line-height:1.6}
+ table{width:100%;border-collapse:collapse}
+ th{text-align:left;opacity:.65;font-weight:500;padding:6px 8px;border-bottom:1px solid var(--vscode-panel-border)}
+ td{padding:6px 8px;border-bottom:1px solid var(--vscode-panel-border)}
+ td.name{cursor:pointer;font-weight:500}
+ tr:hover td{background:var(--vscode-list-hoverBackground)}
+ .empty{opacity:.6;padding:24px;text-align:center}
+ #toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:var(--vscode-notifications-background);color:var(--vscode-notifications-foreground);border:1px solid var(--vscode-notifications-border);padding:8px 14px;border-radius:6px;display:none;max-width:80%}
+${OV_CSS}
+</style></head><body>
+<div id="top"><span class="title">📂 工作区管理 · v${EXT_VERSION}</span>
+<button id="bNewProject">新建项目</button><button id="bNewFolder">新建文件夹</button><button id="bSetRoot">修改工作区目录</button><button id="bMirror">镜像目录</button><button id="bBrowse">浏览其他目录</button><button id="bBackWs">返回工作区</button>
+<span id="roots"></span><button id="bRefresh">刷新</button><button id="bCopy">复制路径</button></div>
+<div id="crumb"></div>
+<div id="note"></div>
+<table><thead><tr><th>文件夹</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table>
+<div id="toast"></div>${OV_HTML}
+<script nonce="${nonce}">
+const api = acquireVsCodeApi(); let st = { view: 'workspace', cwd: '' }; let rootRaw = '~/projects';
+let mirrorRaw = '~/storage/shared/CodeMirror', mirrorNow = '', projName = '', appendProj = true, directRaw = '~/storage/shared/Code';
+const $ = id => document.getElementById(id);
+function toast(m){ const t = $('toast'); t.textContent = m; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 2600); }
+function el(t, c, txt){ const e = document.createElement(t); if (c) e.className = c; if (txt !== undefined) e.textContent = txt; return e; }
+
+// v0.9.1 面板内自绘输入弹层：Enter / 软键盘确定 / 点确定 都能提交
+let ovCb = null, ovBusy = false, ovPendingEnter = false;
+function ovOpen(title, hint, value, password, cb){
+  ovCb = cb; ovBusy = false; ovPendingEnter = false;
+  $('ovTitle').textContent = title; $('ovHint').textContent = hint;
+  const inp = $('ovInput'); inp.parentNode.style.display = ''; inp.value = value || ''; inp.type = password ? 'password' : 'text'; inp.oninput = () => { $('ovErr').textContent = ''; };
+  inp.setAttribute('enterkeyhint', 'done');
+  $('ovErr').textContent = ''; $('ov').classList.add('show');
+  setTimeout(() => { try { inp.focus(); if (inp.select) inp.select(); } catch (e) {} }, 30);
+}
+function ovClose(){ $('ov').classList.remove('show'); ovCb = null; ovBusy = false; ovPendingEnter = false; }
+function ovErr(msg){ $('ovErr').textContent = msg || ''; ovBusy = false; }
+function ovSubmit(){
+  if (ovBusy || !$('ov').classList.contains('show')) return;
+  ovBusy = true; $('ovErr').textContent = '';
+  const v = $('ovInput').value;
+  try { ovCb(v); } catch (e) { ovErr(String(e && e.message || e)); }
+}
+$('ovForm').addEventListener('submit', e => { e.preventDefault(); ovSubmit(); });
+$('ovInput').addEventListener('keydown', e => {
+  if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') ovPendingEnter = true; return; }
+  if (e.key === 'Enter') { e.preventDefault(); ovSubmit(); }
+});
+$('ovInput').addEventListener('compositionend', () => { if (ovPendingEnter) { ovPendingEnter = false; setTimeout(ovSubmit, 0); } });
+$('ovCancel').onclick = ovClose;
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('ov').classList.contains('show')) { e.preventDefault(); ovClose(); } });
+// v0.9.3：面板内自绘确认弹层（删除等，确定/取消按钮，Esc=取消）
+function ovConfirm(title, msg, cb){
+  ovCb = () => cb(); ovBusy = false; ovPendingEnter = false;
+  $('ovTitle').textContent = title; $('ovHint').textContent = msg; $('ovInput').parentNode.style.display = 'none'; $('ovErr').textContent = ''; $('ov').classList.add('show');
+}
+// v0.9.2：镜像目录弹层（预填 mirrorRaw；输入时实时预览实际镜像短路径）+ 直连落点弹层
+function shortMirrorInput(raw){
+  let v = String(raw || '').trim();
+  if (!v) v = '~/storage/shared/CodeMirror';
+  let p = v === '~' ? '~' : (v.startsWith('~/') ? v : (v.startsWith('/') ? v : '~/' + v));
+  const SH = '~/storage/shared', SD = '/storage/emulated/0', SD2 = '/sdcard';
+  if (p === SH || p === SD || p === SD2) return '内部存储';
+  if (p.startsWith(SH + '/')) return '内部存储' + p.slice(SH.length);
+  if (p.startsWith(SD + '/')) return '内部存储' + p.slice(SD.length);
+  if (p.startsWith(SD2 + '/')) return '内部存储' + p.slice(SD2.length);
+  return p;
+}
+function mirrorPreview(raw){ const b = shortMirrorInput(raw); return (appendProj && projName) ? b + '/' + projName : b; }
+function mirrorHint(raw, live){
+  const now = mirrorNow || mirrorPreview(mirrorRaw);
+  return '镜像目录须在 ~/storage/shared 下（手机文件管理器里的「内部存储 / …」）。' + (live ? '预览：' + mirrorPreview(raw) + '；' : '') + '当前实际镜像路径：' + now + '（项目名子文件夹' + (appendProj ? '开' : '关') + '）。留空 = 恢复默认 ~/storage/shared/CodeMirror；输入后点确定或按回车。';
+}
+function openMirrorModal(){
+  ovOpen('镜像目录（手机文件管理器里可见的镜像位置）', mirrorHint(mirrorRaw, false), mirrorRaw, false, v => api.postMessage({ type: 'setMirror', value: v, path: st.cwd }));
+  const inp = $('ovInput');
+  inp.oninput = () => { $('ovErr').textContent = ''; $('ovHint').textContent = mirrorHint(inp.value, true); };
+}
+function openRootModal(){
+  ovOpen('修改工作区目录', '须在 Termux 家目录 ~ 内、不能是家目录本身、不能放手机共享存储；默认 ~/projects。输入后点确定或按回车。', rootRaw, false, v => api.postMessage({ type: 'setRoot', value: v }));
+  const inp = $('ovInput');
+  inp.oninput = () => { $('ovErr').textContent = ''; };
+}
+function openDirectModal(){
+  ovOpen('直连落点目录 (directRoot)', '直连迁移（迁移当前项目到共享存储）的落点根目录，须在 ~/storage/shared 下（手机文件管理器里的「内部存储」）；默认 ~/storage/shared/Code。输入后点确定或按回车。', directRaw, false, v => api.postMessage({ type: 'setDirect', value: v, path: st.cwd }));
+}
+function render(s){
+  st = { view: s.view || 'workspace', cwd: s.cwd };
+  if (s.rootRaw) rootRaw = s.rootRaw;
+  if (s.mirrorRaw) mirrorRaw = s.mirrorRaw;
+  if (s.mirrorNow) mirrorNow = s.mirrorNow;
+  if (s.projName !== undefined) projName = s.projName || '';
+  if (s.appendProjectName !== undefined) appendProj = !!s.appendProjectName;
+  if (s.directRaw) directRaw = s.directRaw;
+  const ws = st.view !== 'browse';
+  ['bNewProject','bNewFolder','bSetRoot','bMirror','bBrowse'].forEach(id => { $(id).style.display = ws ? '' : 'none'; });
+  $('bBackWs').style.display = ws ? 'none' : '';
+  const rs = $('roots'); rs.textContent = '';
+  if (!ws) (s.roots || []).forEach(r => { const b = el('button', 'link', r.label); b.onclick = () => api.postMessage({ type: 'list', view: 'browse', path: r.path }); rs.appendChild(b); });
+  const cb = $('crumb'); cb.textContent = '';
+  (s.crumbs || []).forEach((c, i) => { const b = el('button', '', (i ? '› ' : '') + c.label); const t = c.path; b.onclick = () => api.postMessage({ type: 'list', view: st.view, path: t }); cb.appendChild(b); });
+  const mirLine = ' 当前镜像目录：' + (s.mirrorNow || mirrorPreview(mirrorRaw)) + '（手机文件管理器 → 内部存储/…；点顶部「镜像目录」可改）。';
+  $('note').textContent = ws
+    ? '干净的工作区（' + (s.rootShort || '') + '）：只列项目文件夹。点名字进入下级，点「打开」把该项目作为工作区；顶部可新建项目 / 文件夹、改名、删除。新建 / 重命名 / 改目录 / 镜像目录都用面板内输入弹层：输入后点确定或按回车（手机软键盘的确定也能提交）。' + mirLine + ' 以后开项目就用左下角 📂 图标或自动打开，不必走「文件 → 打开文件夹…」手敲长路径。'
+    : '浏览其他目录（只读）：可在家目录（沙箱）与内部存储（手机真实文件）之间切换，只能进入与「打开」为工作区，不能新建 / 改名 / 删除。' + mirLine;
+  const tb = $('rows'); tb.textContent = '';
+  const es = s.entries || (s.dirs || []).map(n => ({ name: n, path: s.cwd + '/' + n }));
+  if (!es.length){ const tr = el('tr'); const td = el('td', 'empty', ws ? '还没有项目：点顶部「新建项目」开始（创建后会自动打开）' : '（无子文件夹）'); td.colSpan = 2; tr.appendChild(td); tb.appendChild(tr); return; }
+  es.forEach(d => {
+    const tr = el('tr'); const n = el('td', 'name', '📁 ' + d.name);
+    n.onclick = () => api.postMessage({ type: 'list', view: st.view, path: d.path });
+    const a = el('td');
+    const go = el('button', 'link', '进入'); go.onclick = () => api.postMessage({ type: 'list', view: st.view, path: d.path });
+    const op = el('button', 'link', '打开'); op.onclick = () => api.postMessage({ type: 'open', view: st.view, path: d.path });
+    a.append(go, op);
+    if (ws) {
+      const rn = el('button', 'link', '重命名'); rn.onclick = () => ovOpen('重命名文件夹', '新名称（原名：' + d.name + '）。输入后点确定或按回车。', d.name, false, v => api.postMessage({ type: 'rename', view: st.view, path: d.path, name: v }));
+      const dl = el('button', 'link', '删除'); dl.onclick = () => api.postMessage({ type: 'del', view: st.view, path: d.path });
+      a.append(rn, dl);
+    }
+    tr.append(n, a); tb.appendChild(tr);
+  });
+}
+window.addEventListener('message', e => { const m = e.data;
+  if (m.type === 'pickState') render(m);
+  else if (m.type === 'openMirror') openMirrorModal();
+  else if (m.type === 'openDirect') openDirectModal();
+  else if (m.type === 'openRoot') openRootModal();
+  else if (m.type === 'confirm') ovConfirm('删除确认', m.msg, () => api.postMessage({ type: 'del', path: m.path, confirmed: true }));
+  else if (m.type === 'ovClose') ovClose();
+  else if (m.type === 'toast') toast(m.msg);
+  else if (m.type === 'error') { if ($('ov').classList.contains('show')) ovErr(m.msg); else toast('⚠ ' + m.msg); }
+});
+$('bNewProject').onclick = () => { const at = st.cwd; ovOpen('新建项目', '输入项目文件夹名（创建后自动打开为工作区）。输入后点确定或按回车。', '', false, v => api.postMessage({ type: 'create', isProject: true, name: v, view: 'workspace', path: at })); };
+$('bNewFolder').onclick = () => { const at = st.cwd; ovOpen('新建文件夹', '输入文件夹名（新建在当前目录，不打开）。输入后点确定或按回车。', '', false, v => api.postMessage({ type: 'create', isProject: false, name: v, view: 'workspace', path: at })); };
+$('bMirror').onclick = openMirrorModal;
+$('bBrowse').onclick = () => api.postMessage({ type: 'browse' });
+$('bBackWs').onclick = () => api.postMessage({ type: 'list', view: 'workspace', path: '' });
+$('bSetRoot').onclick = openRootModal;
+$('bRefresh').onclick = () => api.postMessage({ type: 'list', view: st.view, path: st.cwd });
+$('bCopy').onclick = () => api.postMessage({ type: 'copy', view: st.view, path: st.cwd });
+api.postMessage({ type: 'ready' });
+</script></body></html>`;
+}
+function openFolderPicker() {
+  if (folderPanel) { folderPanel.reveal(); return; }
+  folderPanel = vscode.window.createWebviewPanel('termuxFileBridgeFolder', '文件桥·工作区管理 · v' + EXT_VERSION, vscode.ViewColumn.One, { enableScripts: true, retainContextWhenHidden: true });
+  folderPanel.webview.html = folderHtml(folderPanel.webview.cspSource);
+  folderPanel.onDidDispose(() => { folderPanel = null; });
+  folderPanel.webview.onDidReceiveMessage(async m => {
+    const view = m.view === 'browse' ? 'browse' : 'workspace';
+    const rootNow = () => wsRootAbs();
+    const rootR = () => realResolve(rootNow());
+    try {
+      if (m.type === 'ready') {
+        const issue0 = describeWsRootIssue(path.resolve(expandHome(wsRootSetting())));
+        await ensureWorkspaceRoot();
+        await postFolderState('workspace', rootNow());
+        if (issue0) postFolder({ type: 'error', msg: `workspaceRoot 设置无效（${issue0}），已回退默认 ${DEFAULT_WS_ROOT}` });
+        const pend = folderPendingModal; folderPendingModal = null;
+        if (pend === 'root') postFolder({ type: 'openRoot' });
+        else if (pend === 'mirror') postFolder({ type: 'openMirror' });
+        else if (pend === 'direct') postFolder({ type: 'openDirect' });
+        return;
+      }
+      if (m.type === 'list') {
+        if (view === 'browse') {
+          if (!m.path) return postFolderState('browse', path.resolve(os.homedir()));
+          const p = guardBrowse(m.path); if (!p) return postFolder({ type: 'error', msg: '路径越界：浏览模式仅允许家目录与手机共享存储' });
+          return postFolderState('browse', p);
+        }
+        if (!m.path) return postFolderState('workspace', rootR());
+        const p = guardWorkspace(m.path); if (!p) return postFolder({ type: 'error', msg: '路径越界：只允许访问工作区目录内' });
+        return postFolderState('workspace', p);
+      }
+      if (m.type === 'browse') { await postFolderState('browse', path.resolve(os.homedir())); return; }
+      if (m.type === 'up') {
+        if (view === 'browse') {
+          const cur = m.path ? (guardBrowse(m.path) || path.resolve(os.homedir())) : path.resolve(os.homedir());
+          const parent = path.dirname(cur);
+          return postFolderState('browse', guardBrowse(parent) ? parent : cur);
+        }
+        const cur = (m.path && guardWorkspace(m.path)) || rootR();
+        if (cur === rootR()) return postFolderState('workspace', cur);
+        const parent = path.dirname(cur);
+        return postFolderState('workspace', guardWorkspace(parent) ? parent : cur);
+      }
+      if (m.type === 'open') {
+        const p = view === 'browse' ? guardBrowse(m.path) : guardWorkspace(m.path);
+        if (!p) return postFolder({ type: 'error', msg: '路径越界' });
+        const st = await stat(p); if (!st || !st.isDirectory()) return postFolder({ type: 'error', msg: '只能打开文件夹' });
+        postFolder({ type: 'toast', msg: '正在打开：' + shortPath(p) });
+        await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(p), false);
+        return;
+      }
+      if (m.type === 'copy') {
+        const p = view === 'browse' ? guardBrowse(m.path) : guardWorkspace(m.path); if (!p) return postFolder({ type: 'error', msg: '路径越界' });
+        await vscode.env.clipboard.writeText(p); postFolder({ type: 'toast', msg: '完整路径已复制' }); return;
+      }
+      // 以下为写操作：仅工作区模式可做；浏览模式只读
+      if (m.type === 'create' || m.type === 'newProject' || m.type === 'newFolder' || m.type === 'rename' || m.type === 'del' || m.type === 'setRoot' || m.type === 'setMirror' || m.type === 'setDirect') {
+        if (view !== 'workspace') return postFolder({ type: 'error', msg: '浏览模式为只读：只能查看与打开；新建 / 改名 / 删除请点「返回工作区」' });
+      }
+      // v0.9.1：名称由 webview 自绘表单随消息带上来（m.name / m.value），扩展侧只校验执行，不再调用 QuickInput 原生输入框
+      if (m.type === 'create' || m.type === 'newFolder' || m.type === 'newProject') {
+        let dir;
+        if (m.path) { dir = guardWorkspace(m.path); if (!dir) return postFolder({ type: 'error', msg: '路径越界：只允许在工作区目录内操作' }); }
+        else dir = rootR();
+        const isProject = m.type === 'newProject' || !!m.isProject;
+        const clean = String(m.name === undefined || m.name === null ? '' : m.name).trim();
+        if (!clean || !validEntryName(clean)) return postFolder({ type: 'error', msg: '名称不合法（不能为空、.、..、含 / \\ : * ? " < > | 或控制字符，或结尾是点/空格）' });
+        const target = path.join(dir, clean);
+        if (!guardWorkspace(target)) return postFolder({ type: 'error', msg: '路径越界' });
+        if (fs.existsSync(target)) return postFolder({ type: 'error', msg: '同名项已存在：' + clean });
+        await fsp.mkdir(target, { recursive: true });
+        postFolder({ type: 'ovClose' });
+        postFolder({ type: 'toast', msg: (isProject ? '已创建项目：' : '已新建文件夹：') + clean });
+        if (isProject) { await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(target), false); return; }
+        return postFolderState('workspace', dir);
+      }
+      if (m.type === 'rename') {
+        const p = guardWorkspace(m.path); if (!p) return postFolder({ type: 'error', msg: '路径越界：只允许在工作区目录内操作' });
+        if (p === rootR()) return postFolder({ type: 'error', msg: '工作区根目录不能在这里重命名（可用「修改工作区目录」）' });
+        const clean = String(m.name === undefined || m.name === null ? '' : m.name).trim();
+        if (!clean || !validEntryName(clean)) return postFolder({ type: 'error', msg: '名称不合法（不能为空、.、..、含 / \\ : * ? " < > | 或控制字符，或结尾是点/空格）' });
+        const target = path.join(path.dirname(p), clean);
+        if (target === p) return postFolder({ type: 'ovClose' });
+        if (!guardWorkspace(target)) return postFolder({ type: 'error', msg: '路径越界' });
+        if (fs.existsSync(target)) return postFolder({ type: 'error', msg: '同名项已存在：' + clean });
+        await fsp.rename(p, target);
+        postFolder({ type: 'ovClose' });
+        postFolder({ type: 'toast', msg: '已重命名：' + clean });
+        return postFolderState('workspace', path.dirname(p));
+      }
+      if (m.type === 'del') {
+        const p = guardWorkspace(m.path); if (!p) return postFolder({ type: 'error', msg: '路径越界：只允许在工作区目录内操作' });
+        if (p === rootR()) return postFolder({ type: 'error', msg: '不能删除工作区根目录' });
+        const base = path.basename(p);
+        // v0.9.3：删除确认改为工作区管理面板内自绘确认弹层
+        if (m.confirmed !== true) return postFolder({ type: 'confirm', confirmType: 'del', path: m.path, msg: `删除「${base}」？其中的文件会一并删除，不可恢复。` });
+        await fsp.rm(p, { recursive: true, force: true });
+        postFolder({ type: 'toast', msg: '已删除：' + base });
+        return postFolderState('workspace', path.dirname(p));
+      }
+      if (m.type === 'setRoot') {
+        const r = await saveWorkspaceRoot(m.value);
+        if (!r.ok) return postFolder({ type: 'error', msg: r.msg });
+        postFolder({ type: 'ovClose' });
+        postFolder({ type: 'toast', msg: '工作区目录已改为 ' + shortPath(r.abs) });
+        return postFolderState('workspace', r.abs);
+      }
+      // v0.9.2：镜像目录 / 直连落点目录（面板内自绘弹层提交；校验失败回弹层内错误且不关弹层）
+      if (m.type === 'setMirror') {
+        const r = await saveMirrorRoot(m.value);
+        if (!r.ok) return postFolder({ type: 'error', msg: r.msg });
+        postFolder({ type: 'ovClose' });
+        const cur = (m.path && guardWorkspace(m.path)) || rootR();
+        await postFolderState('workspace', cur);
+        return postFolder({ type: 'toast', msg: '镜像目录已改为 ' + shortPath(r.abs) + '（手机文件管理器 → 内部存储/…）' });
+      }
+      if (m.type === 'setDirect') {
+        const r = await saveDirectRoot(m.value);
+        if (!r.ok) return postFolder({ type: 'error', msg: r.msg });
+        postFolder({ type: 'ovClose' });
+        const cur = (m.path && guardWorkspace(m.path)) || rootR();
+        await postFolderState('workspace', cur);
+        return postFolder({ type: 'toast', msg: '直连落点目录已改为 ' + shortPath(r.abs) });
+      }
+    } catch (e) { postFolder({ type: 'error', msg: e.message }); }
+  });
+}
+// v0.9.2/v0.9.3：设置菜单 / 命令入口 → 打开（或复用）工作区管理面板并直接弹出「工作区根目录」/「镜像目录」/「直连落点」弹层
+function openFolderModalInPanel(kind) {
+  const msgType = kind === 'root' ? 'openRoot' : (kind === 'direct' ? 'openDirect' : 'openMirror');
+  if (folderPanel) { folderPanel.reveal(); folderPanel.webview.postMessage({ type: msgType }); return; }
+  folderPendingModal = kind === 'root' ? 'root' : (kind === 'direct' ? 'direct' : 'mirror');
+  openFolderPicker();
+}
+
+async function openSettings() {
+  const c = cfg();
+  const items = [
+    { label: '打开手机文件管理面板', act: 'manager' },
+    { label: '打开 Git 仓库可视化面板', act: 'git' },
+    { label: '打开 AI 模型切换面板（三应用）', act: 'ai' },
+    { label: 'AI 模型切换 · Claude Code', act: 'aiClaude' },
+    { label: 'AI 模型切换 · Codex', act: 'aiCodex' },
+    { label: 'AI 模型切换 · Gemini CLI', act: 'aiGemini' },
+    { label: 'AI 一键切换（选应用→供应商→模型）', act: 'aiQuick' },
+    { label: '工作区管理（选/建/改名/删项目）', act: 'folder' },
+    { label: '修改工作区目录（打开工作区管理面板 → 弹层）', act: 'wsRoot' },
+    { label: '开关自动打开干净工作区 (autoOpenWorkspace)', act: 'autoOpenWs' },
+    { label: '修改镜像目录（打开工作区管理面板 →「镜像目录」弹层）', act: 'mirrorRoot' },
+    { label: '开关项目名子文件夹 (appendProjectName)', act: 'append' },
+    { label: '开关变更自动同步 (autoSync，默认关；开启后保存/镜像变动自动双向)', act: 'auto' },
+    { label: '开关双向同步 (twoWay，默认开；关掉退回单向 工作区→手机)', act: 'twoWay' },
+    { label: '冲突策略 (conflictPolicy：新者胜/工作区胜/镜像胜)', act: 'conflict' },
+    { label: '查看同步记录/进度（双向同步进度面板）', act: 'syncPanel' },
+    { label: '修改直连落点（打开工作区管理面板 → 弹层）', act: 'directRoot' },
+    { label: '切换存储模式 (mode)', act: 'mode' },
+    { label: '在设置页查看全部文件桥设置', act: 'ui' }
+  ];
+  const pick = await vscode.window.showQuickPick(items, { ignoreFocusOut: true, placeHolder: '文件桥 · 设置与管理' });
+  if (!pick) return;
+  if (pick.act === 'manager') return openManager();
+  if (pick.act === 'git') return openGitPanel();
+  if (pick.act === 'ai') return openAiPanel();
+  if (pick.act === 'aiClaude') return openAiPanel('claude');
+  if (pick.act === 'aiCodex') return openAiPanel('codex');
+  if (pick.act === 'aiGemini') return openAiPanel('gemini');
+  if (pick.act === 'aiQuick') return quickSwitchAi();
+  if (pick.act === 'folder') return openFolderPicker();
+  if (pick.act === 'mirrorRoot') return openFolderModalInPanel('mirror');
+  if (pick.act === 'directRoot') return openFolderModalInPanel('direct');
+  if (pick.act === 'wsRoot') return openFolderModalInPanel('root');
+  if (pick.act === 'autoOpenWs') { await c.update('autoOpenWorkspace', !c.get('autoOpenWorkspace', true), vscode.ConfigurationTarget.Global); vscode.window.showInformationMessage(`文件桥：启动时自动打开干净工作区已${c.get('autoOpenWorkspace', true) ? '开启' : '关闭'}（目标 ${shortPath(wsRootAbs())}）`); return; }
+  if (pick.act === 'ui') return vscode.commands.executeCommand('workbench.action.openSettings', 'termuxFileBridge');
+  if (pick.act === 'mode') return vscode.commands.executeCommand('termuxFileBridge.switchMode');
+  if (pick.act === 'auto') return vscode.commands.executeCommand('termuxFileBridge.toggleAutoSync');
+  if (pick.act === 'twoWay') {
+    await c.update('twoWay', !twoWayOn(), vscode.ConfigurationTarget.Global);
+    renderStatus();
+    vscode.window.showInformationMessage(`文件桥：双向同步已${twoWayOn() ? '开启（工作区 ↔ 手机镜像）' : '关闭，退回单向（工作区 → 手机镜像）'}`);
+    return;
+  }
+  if (pick.act === 'conflict') {
+    const cp = await vscode.window.showQuickPick([
+      { label: 'newer', description: '修改时间较新一方胜出（默认）' },
+      { label: 'workspace', description: '工作区（VS Code）一方胜出' },
+      { label: 'mirror', description: '手机镜像一方胜出' }
+    ], { ignoreFocusOut: true, placeHolder: '双向同步冲突时哪一方胜出（败方备份到 ~/.termux-file-bridge/conflicts/）' });
+    if (!cp) return;
+    await c.update('conflictPolicy', cp.label, vscode.ConfigurationTarget.Global);
+    vscode.window.showInformationMessage(`文件桥：冲突策略已设为 ${cp.label}`);
+    return;
+  }
+  if (pick.act === 'syncPanel') return openSyncPanel();
+  if (pick.act === 'append') {
+    await c.update('appendProjectName', !c.get('appendProjectName', true), vscode.ConfigurationTarget.Global);
+    renderStatus();
+    vscode.window.showInformationMessage(`文件桥：项目名子文件夹已${c.get('appendProjectName', true) ? '开启' : '关闭'}`);
+    return;
+  }
+  // mirrorRoot / directRoot 已在上方改走工作区管理面板的自绘弹层（v0.9.2）；这里不再有原生输入框
+}
+
+function activate(ctx) {
+  context = ctx;
+  out = vscode.window.createOutputChannel('Termux 文件桥');
+  statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+  statusBar.text = '$(cloud-upload)'; // 纯图标：文件桥主按钮，占位最小
+  statusBar.command = 'termuxFileBridge.syncNow'; // 点击 = 立即单向更新一次
+  statusBar.tooltip = '文件桥 · 点击立即单向更新（工作区 → 手机目录）';
+  statusBar.show();
+  ctx.subscriptions.push(out, statusBar);
+  const setBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
+  setBar.text = '$(gear) 设置';
+  setBar.command = 'termuxFileBridge.openSettings';
+  setBar.tooltip = '文件桥 · 设置与管理菜单（镜像目录/自动更新/管理面板）';
+  setBar.show();
+  ctx.subscriptions.push(setBar);
+  const gitBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 98);
+  gitBar.text = '$(git-branch)'; // 纯图标：Git 仓库可视化入口
+  gitBar.command = 'termuxFileBridge.openGitPanel';
+  gitBar.tooltip = '文件桥 · Git 仓库可视化（远程/提交/分支/连通性/基础操作）';
+  gitBar.show();
+  ctx.subscriptions.push(gitBar);
+  const aiBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 97);
+  aiBar.text = '$(zap)'; // 纯图标：AI 模型一键切换入口
+  aiBar.command = 'termuxFileBridge.openAiPanel';
+  aiBar.tooltip = '文件桥 · AI 模型切换：Claude Code / Codex / Gemini CLI 一键换供应商与模型';
+  aiBar.show();
+  ctx.subscriptions.push(aiBar);
+  const folderBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 96);
+  folderBar.text = '$(folder-opened)'; // 纯图标：可视化选文件夹入口
+  folderBar.command = 'termuxFileBridge.openFolderPicker';
+  folderBar.tooltip = '文件桥 · 工作区管理（📂 干净的项目根：选/建/改名/删项目；替代「文件 → 打开文件夹…」手敲长路径）';
+  folderBar.show();
+  ctx.subscriptions.push(folderBar);
+  const reg = (id, fn) => ctx.subscriptions.push(vscode.commands.registerCommand(id, fn));
+
+  reg('termuxFileBridge.openManager', openManager);
+  reg('termuxFileBridge.openGitPanel', openGitPanel);
+  reg('termuxFileBridge.openAiPanel', openAiPanel);
+  reg('termuxFileBridge.openAiClaude', () => openAiPanel('claude'));
+  reg('termuxFileBridge.openAiCodex', () => openAiPanel('codex'));
+  reg('termuxFileBridge.openAiGemini', () => openAiPanel('gemini'));
+  reg('termuxFileBridge.quickSwitchAi', quickSwitchAi);
+  reg('termuxFileBridge.openFolderPicker', openFolderPicker);
+  reg('termuxFileBridge.openWorkspaceManager', openFolderPicker);
+  reg('termuxFileBridge.setWorkspaceRoot', setWorkspaceRootCommand);
+  reg('termuxFileBridge.setMirrorRoot', () => openFolderModalInPanel('mirror'));
+  reg('termuxFileBridge.openSettings', openSettings);
+  reg('termuxFileBridge.syncNow', () => runSyncCommand());
+  reg('termuxFileBridge.showSyncProgress', openSyncPanel);
+  reg('termuxFileBridge.toggleAutoSync', async () => {
+    const next = !autoSync();
+    let saved = false;
+    try { await ctx.workspaceState.update('autoSync', undefined); } catch (e) {}
+    try { await cfg().update('autoSync', next, vscode.ConfigurationTarget.Global); saved = true; } catch (e) {}
+    if (!saved) { try { await ctx.workspaceState.update('autoSync', next); } catch (e) {} }
+    if (autoSync()) startMirrorPolling(); else stopMirrorPolling();
+    renderStatus();
+    vscode.window.showInformationMessage(`文件桥：变更自动同步已${autoSync() ? '开启（保存/镜像变动自动双向同步）' : '关闭（仅启动时自动校验一次，之后点状态栏或同步面板「立即同步」）'}`);
+  });
+  reg('termuxFileBridge.switchMode', async () => {
+    const pick = await vscode.window.showQuickPick([
+      { label: 'mirror', description: '镜像同步：工作区留家目录，镜像到手机目录（git 健康，推荐；默认双向）' },
+      { label: 'direct', description: '直连：工作区本身在共享存储（文件管理器与 git 同目录）' },
+      { label: 'auto', description: '按工作区位置自动判断' }
+    ], { ignoreFocusOut: true, placeHolder: '选择存储模式' });
+    if (!pick) return;
+    await ctx.workspaceState.update('modeOverride', pick.label);
+    renderStatus();
+    if (pick.label === 'direct' && wsRoot() && !underShared(wsRoot())) {
+      vscode.window.showInformationMessage('文件桥：已切直连。请执行「迁移当前项目到共享存储」，或直接打开共享存储中的项目。');
+    }
+  });
+  reg('termuxFileBridge.migrateToShared', migrate);
+  reg('termuxFileBridge.copyPhonePath', async () => {
+    const p = mode() === 'mirror' ? mirrorDir() : wsRoot();
+    if (!p) return warnNoWs();
+    await vscode.env.clipboard.writeText(p);
+    vscode.window.showInformationMessage(`文件桥：已复制手机侧路径 ${p}`);
+  });
+  reg('termuxFileBridge.menu', async () => {
+    const items = [
+      ['打开手机文件管理面板', 'termuxFileBridge.openManager'],
+      ['打开 Git 仓库可视化面板', 'termuxFileBridge.openGitPanel'],
+      ['打开 AI 模型切换面板（三应用）', 'termuxFileBridge.openAiPanel'],
+      ['AI 模型切换 · Claude Code', 'termuxFileBridge.openAiClaude'],
+      ['AI 模型切换 · Codex', 'termuxFileBridge.openAiCodex'],
+      ['AI 模型切换 · Gemini CLI', 'termuxFileBridge.openAiGemini'],
+      ['AI 一键切换（选应用→供应商→模型）', 'termuxFileBridge.quickSwitchAi'],
+      ['工作区管理（选/建/改名/删项目）', 'termuxFileBridge.openFolderPicker'],
+      ['修改工作区目录', 'termuxFileBridge.setWorkspaceRoot'],
+      ['修改镜像目录（📂 工作区管理 → 镜像目录）', 'termuxFileBridge.setMirrorRoot'],
+      ['立即同步（双向：工作区 ↔ 手机镜像；twoWay=false 时单向）', 'termuxFileBridge.syncNow'],
+      ['查看同步记录/进度（进度面板）', 'termuxFileBridge.showSyncProgress'],
+      ['开关变更自动同步（默认关，手动同步）', 'termuxFileBridge.toggleAutoSync'],
+      ['切换存储模式', 'termuxFileBridge.switchMode'],
+      ['迁移当前项目到共享存储', 'termuxFileBridge.migrateToShared'],
+      ['复制手机侧路径', 'termuxFileBridge.copyPhonePath']
+    ];
+    const pick = await vscode.window.showQuickPick(items.map(i => ({ label: i[0], cmd: i[1] })), { ignoreFocusOut: true, placeHolder: '文件桥菜单' });
+    if (pick) vscode.commands.executeCommand(pick.cmd);
+  });
+
+  ctx.subscriptions.push(vscode.workspace.onDidSaveTextDocument(() => { schedule(null, true); gitSchedule(); }));
+  // v0.10.1：设置页直接改 autoSync / twoWay / pollMs 时即时生效（清掉旧 workspaceState 覆盖，让设置项权威；轮询开关随 autoSync 启停）
+  if (typeof vscode.workspace.onDidChangeConfiguration === 'function') {
+    const cfgWatch = vscode.workspace.onDidChangeConfiguration(e => {
+      if (!e || typeof e.affectsConfiguration !== 'function') return;
+      if (!e.affectsConfiguration('termuxFileBridge.autoSync') && !e.affectsConfiguration('termuxFileBridge.twoWay') && !e.affectsConfiguration('termuxFileBridge.pollMs')) return;
+      if (e.affectsConfiguration('termuxFileBridge.autoSync')) {
+        try { const p = ctx.workspaceState.update('autoSync', undefined); if (p && p.catch) p.catch(() => {}); } catch (err) {}
+      }
+      startMirrorPolling();
+      renderStatus();
+    });
+    if (cfgWatch && ctx.subscriptions && ctx.subscriptions.push) ctx.subscriptions.push(cfgWatch);
+  }
+  const watcher = vscode.workspace.createFileSystemWatcher('**/*');
+  watcher.onDidCreate(u => { schedule(u); gitSchedule(); });
+  watcher.onDidDelete(u => { schedule(u); gitSchedule(); });
+  watcher.onDidChange(u => { schedule(u); gitSchedule(); });
+  ctx.subscriptions.push(watcher);
+
+  const root = wsRoot();
+  if (root && mode() === 'direct') {
+    gitCompat(root).then(ok => {
+      if (ok && !ctx.workspaceState.get('directWarned')) {
+        ctx.workspaceState.update('directWarned', true);
+        vscode.window.showWarningMessage('文件桥·直连模式：已配置 git 兼容参数。共享存储不支持可执行位/符号链接，git hooks 与项目脚本无法在其中执行。');
+      }
+    });
+  }
+  renderStatus();
+  // v0.9.0：启动即确保工作区目录存在（mkdir -p + 引导 README）；必要时自动打开干净工作区（不抢已有项目，失败/已尝试不再重试）
+  startMirrorPolling();
+  ensureWorkspaceRoot().then(abs => {
+    if (cfg().get('autoOpenWorkspace', true)) return maybeAutoOpenWorkspace(abs);
+    return null;
+  }).then(() => { startupAutoValidate(); }).catch(e => log('工作区目录初始化失败：' + e.message));
+  log('文件桥已激活，模式=' + mode() + '，twoWay=' + twoWayOn());
+}
+
+function deactivate() { clearTimeout(debounceTimer); clearTimeout(gitTimer); clearInterval(gitPoll); stopMirrorPolling(); }
+
+module.exports = {
+  activate, deactivate,
+  // 供离线单测直接校验的纯函数 / 小工具（VS Code 侧不使用这些导出）
+  _test: { gitEnv, gitTestHint, gitStderrKeyLine, gitValidBranchName, gitValidRemoteUrl, expandHomePath, mirrorRootRaw, mirrorRootAbs, mirrorDir, validateMirrorRoot, validateDirectRoot, EXT_VERSION, remoteProtocol, remoteProtocolLabel, githubHttpsToSsh, githubSshToHttps, isGithubHttpsUrl, isGithubSshUrl, extractGithubRepo, normalizeGitUrl, sshKeyStatus, sshPubInfo, sshGenerateKey, parseSshAuth, sshAuthUser, sshTestText, sshConfig443State, sshSet443, gitSetIdentity, autoSync: () => autoSync(), isMirrorPolling: () => !!mirrorPollTimer, twoWayOn, pollMs, conflictPolicy, syncStatePath, loadBaseline, saveBaseline, sha256File, atomicCopy, twoWayScan, mirrorSnapshot, snapDiff, mirrorDiffersFromBaseline, getSyncProgress: () => syncProgress, getSyncEvents: () => syncEventsLog.slice(), getLastResult: () => lastTwoWayResult, getHistory: () => syncHistory.slice() }
+};

@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""把 termux-file-bridge 打包为 code-server 可安装的 .vsix（手工 OPC 包结构，与 vsce 产物同构）。"""
+import os
+import zipfile
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(os.path.dirname(BASE), "termux-file-bridge-0.10.1.vsix")
+
+CONTENT_TYPES = """<?xml version="1.0" encoding="utf-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="json" ContentType="application/json" />
+  <Default Extension="js" ContentType="application/javascript" />
+  <Default Extension="md" ContentType="text/markdown" />
+  <Default Extension="xml" ContentType="text/xml" />
+  <Default Extension="vsixmanifest" ContentType="text/xml" />
+</Types>
+"""
+
+MANIFEST = """<?xml version="1.0" encoding="utf-8"?>
+<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
+  <Metadata>
+    <Identity Language="zh-CN" Id="termux-file-bridge" Version="0.10.1" Publisher="guzifeng" />
+    <DisplayName>Termux 文件桥</DisplayName>
+    <Description xml:space="preserve">Termux/code-server 文件桥：工作区目录、双向同步（twoWay 默认：工作区 ↔ 手机镜像，三方基线、冲突备份；v0.10.1 起默认手动同步：仅启动时自动校验+双向同步一次并显示进度条/进度面板，之后点状态栏或面板「立即同步」按钮才同步，autoSync 默认关可重新打开自动同步；twoWay=false 可退回单向）、v0.9.3 全图形化（0 原生输入框、SSH/GitHub/远程仓库管理）、直连迁移与 git 兼容、手机文件管理面板、Git 可视化面板，以及 Claude Code / Codex / Gemini CLI 三应用一键切换模型供应商（cc-switch 直连机制）；v0.9.1 面板内自绘输入弹层（手机软键盘确定/回车/点确定均可提交）；v0.9.2 Git 面板全部输入改自绘弹层、测连通健壮化（SSH 非交互/28s 超时/中文排错提示），镜像目录可在工作区管理面板「镜像目录」按钮修改并校验须在 ~/storage/shared 下。</Description>
+    <Tags>termux,android,file,git,sync</Tags>
+    <Categories>Other</Categories>
+    <GalleryFlags>Public</GalleryFlags>
+  </Metadata>
+  <Installation>
+    <InstallationTarget Id="Microsoft.VisualStudio.Code" />
+  </Installation>
+  <Dependencies />
+  <Assets>
+    <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />
+  </Assets>
+</PackageManifest>
+"""
+
+with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("[Content_Types].xml", CONTENT_TYPES)
+    z.writestr("extension.vsixmanifest", MANIFEST)
+    for name in ("package.json", "extension.js", "README.md"):
+        z.write(os.path.join(BASE, name), "extension/" + name)
+
+with zipfile.ZipFile(OUT) as z:
+    bad = z.testzip()
+    assert bad is None, bad
+    print("OK", OUT, os.path.getsize(OUT), "bytes")
+    print("\n".join(z.namelist()))

@@ -1,0 +1,274 @@
+# Termux 文件桥（termux-file-bridge）v0.10.1
+
+为 Termux + code-server（骁龙安卓平板免 root 场景）设计的一体化文件 / 工作区 / Git / AI 供应商管理扩展。
+
+沙箱事实：Termux 家目录对外面（系统文件管理器 / 其他 App）不可见；外面也进不了沙箱。
+因此需要一份手机文件管理器可见的镜像。**v0.10.0 起镜像默认双向同步**：工作区 ↔ 手机镜像同步增 / 改 / 删（`termuxFileBridge.twoWay` 默认 `true`）；把 `twoWay` 设为 `false` 可退回旧版单向（工作区 → 手机目录，只出不进）。**v0.10.1 起默认「手动同步优先」**：只在刚进入 VS Code（插件激活）时自动校验并双向同步一次，并显示通知进度条 + 「文件桥·同步进度」面板；之后改动默认**不会**自动同步（`termuxFileBridge.autoSync` 默认 `false`，且不启动镜像轮询定时器），需要点状态栏云图标 / 进度面板里的「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若希望手机侧改完约 2–3 秒自动回传、VS Code 保存后自动同步，把 `autoSync` 打开即可（设置项或设置菜单开关）。
+
+---
+
+## 零点零零一、v0.10.1：默认手动同步优先（仅启动时自动一次，其余点按钮同步）
+
+用户要求：「除了刚进 VS Code 时自动同步，其他就是我手动点击同步。」
+
+- **默认关闭变更自动同步**：`termuxFileBridge.autoSync` 默认改为 `false`（工作区级开关仍可用 workspaceState 覆盖）。默认情况下：
+  - 工作区侧保存（`onDidSaveTextDocument`）/ `FileSystemWatcher` 事件不触发同步（`schedule` 入口即检查 `autoSync()`）；
+  - 镜像侧**不启动轮询定时器**（`pollMs` 默认 2500ms 的定时扫描仅在 `autoSync=true` 且 `twoWay=true` 时运行），也不挂 `fs.watch`；手机侧新建 / 修改 / 删除 / 保存静置多久都不会自动写回工作区，直到用户手动点同步；
+  - 同步完成后面板 / 状态栏不会留下任何自动轮询；`syncNow` 手动同步一次即停。
+- **启动自动同步保留**：插件激活后仍延迟 1200ms 自动跑一次全量校验 + 双向同步（`trigger=startup`，基于三方基线 / 首次握手，不是旧 push），照旧调用 `vscode.window.withProgress` 通知进度条、状态栏显示 `$(sync~spin) 校验 …` / `同步 …`、并自动打开「文件桥·同步进度」面板；完成后即可关闭面板，不阻塞编辑。
+- **三个手动同步入口**（等价，都是「立即双向同步一次」并刷新进度面板，`twoWay=false` 时仍是旧单向更新）：
+  1. 点状态栏云图标（命令 `termuxFileBridge.syncNow`）；
+  2. 点「文件桥·同步进度」面板页头明显的「**立即同步**」按钮（`#bSyncNow`，同步中置灰显示「同步中…」；webview 发 `{type:'syncNow'}` 消息，扩展侧走 `runSyncCommand()`）；
+  3. 命令面板搜「文件桥：立即同步」或设置菜单对应项。
+- **状态栏 tooltip 文案**：双向模式显示 `双向同步：工作区 ↔ 手机镜像`、`保存自动更新：关（手动点此同步）`（开启后为 `保存自动更新：开（保存/镜像变动自动同步）`）、`点击 = 立即双向同步一次（启动时自动校验一次）`，以及上次同步时间与结果；单向模式同样显示 `保存自动更新：关（手动点此同步）`。
+- **想恢复自动同步**：设置项 `termuxFileBridge.autoSync=true`，或用设置菜单 / 命令「开关变更自动同步」（写入全局设置）；设置页直接改也会通过 `onDidChangeConfiguration` 即时生效，无需重载窗口。开启后立即启动镜像轮询定时器（`pollMs`）并恢复工作区保存防抖（约 0.9s）与镜像侧事件（`fs.watch` 可用时）；再关闭会清掉轮询定时器并回到手动模式。状态栏 tooltip 与提示消息同步反映开 / 关。
+- **升级兼容**：从 v0.10.0 覆盖安装 v0.10.1 后无需重配；若之前在 v0.10.0 从未拨过自动同步开关（workspaceState 无覆盖值），升级后即默认手动；若曾手动拨过开关，沿用你保存的 workspace 覆盖值，可在设置菜单随时切回。README / `package.json` / `build_vsix.py` 版本均为 `0.10.1`。
+
+---
+
+## 零点零零、v0.10.0：双向同步（工作区 ↔ 手机镜像）+ 启动自动校验进度条 + 同步进度面板
+
+用户要求：映射完在手机 `CodeMirror` 文件夹里改内容、增删文件，也要同步回 VS Code 沙箱工作区（同步修改、同步增删，改完保存就生效）；启动 VS Code 后自动校验，并用可见进度条告诉用户正在跑哪些更改。
+
+- **默认双向**：`termuxFileBridge.twoWay` 默认 `true`。关闭（`false`）则完全退回 v0.9.3 的单向行为（工作区 → 手机镜像，手机侧改动不回灌），供兼容/回退。
+- **三方基线**：同步状态保存在 `~/.termux-file-bridge/sync-state/<工作区路径hash>.json`，记录上次同步后每个文件的 `{size, mtimeMs, sha256}`（另存两侧实际 mtime 以吸收 FUSE 时间戳误差）与空目录集合。每次同步用「工作区 vs 镜像 vs 基线」三方对比：
+  - 仅一侧改动（新增 / 修改 / 删除）→ 单向传播到另一侧；删除会传播；空目录新增/删除也传播；重命名按“删 + 增”传播；
+  - 两侧改成相同内容 → 只更新基线；
+  - 两侧都改且内容不同，或一边删一边改 → 冲突：默认「修改时间较新一方胜出」（`conflictPolicy`：`newer` 默认 / `workspace` / `mirror`），败方原文件备份到 `~/.termux-file-bridge/conflicts/<时间戳>/<相对路径>`，结果统计冲突数与备份列表（一边删一边改默认保留被修改、仍存在的一方；若显式策略选删除方胜出则先备份另一边再删）；
+  - **无基线（首次升级 / 首次同步 / 换了镜像目录）**：按内容握手，相同记基线；只在一边存在就复制到另一边（**不当删除**）；两边都有但内容不同按冲突处理。因此从旧版单向升级不会把手机里已有文件删掉。
+- **排除**：沿用 `termuxFileBridge.exclude`（默认 `[.git, node_modules]`），两侧都排除，绝不触碰 `.git`。镜像 == 工作区 / 在工作区内 / 是工作区上级的拒绝保护全部保留。
+- **双向触发（v0.10.1 起默认仅手动，以下为 `autoSync=true` 自动模式的行为）**：
+  - 工作区侧：`onDidSaveTextDocument` + `FileSystemWatcher`，变更后短防抖约 0.9 秒；同步进行中收到改动记下，结束后补跑一次。
+  - 镜像侧：Android FUSE / 共享存储上 `fs.watch` 不可靠，采用**轮询扫描**为主（`termuxFileBridge.pollMs` 默认 2500ms，可设 500–60000）+ `fs.watch` 可用时并用；先 stat 快路径（mtime/size），只有变化（或基线没有）的文件才算 sha256；能感知手机侧新建 / 重命名 / 删除 / 保存（文件管理器或其他 App 写入）。**v0.10.1 起默认 `autoSync=false` 时不启动轮询定时器，也不靠 `fs.watch` 自动同步，必须手动点击同步。**
+  - 防自触发循环：同步自己写入后刷新基线并设短暂忽略窗口；同步中 `syncing` 互斥，`pendingSync` 结束后补跑；同一文件同一时刻只由一方写入，复制走“临时文件 + rename”原子替换，避免半截文件。
+- **状态栏**：同步中显示 `$(sync~spin) 校验 12 个文件` / `$(sync~spin) 同步 4/12`；空闲回到云图标 `$(cloud)`；tooltip 显示上次同步时间与结果（更新 / 回传 / 删除 / 冲突数）与自动同步开关状态；点击状态栏主图标 = 立即双向同步一次；输出面板逐项记录动作。v0.10.1 起默认仅启动时自动一次 + 手动点击。
+- **启动自动校验 + 进度条**：
+  - 插件激活（`mirror` 模式且 `twoWay=true`）后自动跑一次全量校验 + 同步（不是旧 push），用 `vscode.window.withProgress`（Notification 通知进度条，`report` message + increment）显示进度；状态栏同步显示 `校验 …` / `同步 …`。
+  - 同时自动打开「**文件桥·同步进度**」Webview 面板：大进度条 + 当前阶段文字 + 计数/百分比 + 完成汇总（扫描 N 个文件、更新 x、回传 y、删除 z、冲突 c、耗时、失败项）；没有差异也显示“已是最新”并可关闭，不弹原生模态阻塞。完成后面板保留显示最近同步记录；命令面板「查看同步记录/进度」可随时打开。
+  - 手动点状态栏或命令「立即同步」也会更新该面板；`twoWay=false` 时仍是旧单向更新。
+
+---
+
+## 零点零、v0.9.3：全图形化（0 处原生输入框）+ 版本可见 + 远程 / SSH / GitHub 图形化管理
+
+用户真机拍屏显示 Git 面板「克隆」仍弹原生顶部 QuickInput，核对 0.9.2 vsix 已是自绘弹层 → 机上还是 ≤0.9.1 旧版。v0.9.3 因此把「确认装的是新版」和「SSH / Git / 远程仓库全在图形界面里配」一起补齐：
+
+- **最后一处原生输入框清零**：命令面板 / 设置菜单的「修改工作区目录」不再调 `showInputBox`，改为打开 📂 工作区管理面板并直接弹出工作区根目录弹层（与 mirrorRoot 做法一致）；`extension.js` 全文 `showInputBox` 出现次数 = 0；`showQuickPick` 只保留纯点选列表（切分支 / 思考档位 / AI 一键切换选应用·供应商·模型 / 设置与管理菜单 / 模式与快捷菜单），不需要键盘确认。
+- **版本可见**：四个面板页头与标签标题都显示当前版本（`🌿 Git 仓库 · v0.9.3`、`📂 工作区管理 · v0.9.3`、`📱 手机文件管理 · v0.9.3`、`⚡ AI 模型切换 · v0.9.3`），版本号取自同目录 `package.json`。看到原生顶部输入框或页头没有版本号 = 旧版未生效，重启 code-server 并强刷页面。
+- **统一弹层交互**：所有自绘弹层（工作区管理 / 手机文件管理 / AI / Git）都有明显的「确定」「取消」按钮；**Enter / 手机软键盘「确定」= 提交，Esc = 取消**；校验失败内联报错、弹层不关、已输内容保留。删除项目/文件、拷入覆盖、删除远程、克隆完成是否打开新仓库也都改为面板内确认弹层，不再依赖原生模态对话框。
+- **Git 面板「远程 / SSH / GitHub 连接」可视化块**：
+  - 显示 origin 完整 URL + 协议徽章（`SSH` / `HTTPS` / `本地路径` / `其他`），repo 的 `.git/config` 即来源；没有 remote 时明确提示并给「改远程」「克隆」按钮；有 remote 时给「改远程」「复制 URL」「删除远程」（带确认弹层）「克隆」。
+  - 显示 SSH 密钥状态（只检测 `~/.ssh/id_ed25519`、`.pub`、`id_rsa`、`id_rsa.pub` 是否存在，**绝不读取私钥内容**）与 Git 身份 `user.name <user.email>`（读 `git config --global`）。
+  - 「测连通」时若远程是 GitHub SSH，附带 `ssh -o BatchMode=yes -o ConnectTimeout=10 -T git@github.com`（exit≠0 但 stderr 含 `Hi xxx!` / `successfully authenticated` 算成功），显示 `SSH 身份：Hi xxx!`；超时提示除切 5G 外，建议在 `~/.ssh/config` 让 `github.com` 走 `ssh.github.com:443`。
+  - 改远程 / 克隆弹层输入 GitHub HTTPS（`https://github.com/OWNER/REPO(.git)`）时实时提示「GitHub HTTPS 需用户名+个人令牌 PAT；本机已配 SSH，建议用 SSH」，并给「换成 SSH 地址」一键改写输入框；保存远程 / 克隆遇到 GitHub HTTPS 也 toast 提醒。
+- **「SSH 与 GitHub」图形化管理**（Git 面板内，无需终端）：
+  - 显示 `~/.ssh/id_ed25519`（及 `.pub`）是否存在、公钥类型与短摘要（SHA256 前 16 位 hex）；「复制公钥」把 `id_ed25519.pub` 全文复制到剪贴板，并提示粘贴到 GitHub → Settings → SSH and GPG keys → New SSH key。
+  - 无密钥时「生成 SSH 密钥」：扩展直接执行 `ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519`（无终端交互；已有密钥只提示不覆盖），生成后展示公钥与复制按钮。
+  - 「测试 GitHub SSH」：`ssh -T git@github.com`，成功显示「✔ 已认证为 <用户名>」；失败给中文提示与关键行，并可用「GitHub 走 443 端口」一键写 `~/.ssh/config` 标记块（`Host github.com` → `HostName ssh.github.com` / `Port 443` / `User git`），按钮再点即撤销（只删标记块，保留其余配置）。
+  - Git 身份未配时点「设置 Git 身份」弹两字段弹层（`user.name` / `user.email`），写入 `git config --global`。
+- **远程仓库配置全图形化**：改远程弹层可选协议 `SSH（推荐）` / `HTTPS`，填 `owner/repo` 简写（如 `Guzifeng0613/EditHere`）自动拼成 `git@github.com:owner/repo.git` 或 `https://github.com/owner/repo.git`，也可填完整 URL；克隆弹层**检测到 SSH 密钥就默认走 SSH，否则默认 HTTPS**，粘贴 GitHub HTTPS / 简写时按当前协议自动转换；`normalizeGitUrl` 扩展侧再兜底归一化并校验。
+
+---
+
+## 零点、v0.9.2：Git 面板输入全部改自绘弹层 + 连通测试健壮化 + 镜像目录哪里改
+
+**一、Git 面板不再弹原生输入框**（安卓软键盘「确定」按不了的问题在 Git 面板同样存在）：
+- 提交 / 提交并 push / 新分支 / 改远程 / 克隆 / 克隆落点原 6 处 `showInputBox` 全部改为面板内自绘弹层（沿用 v0.9.1 的 `<form>` + `enterkeyhint="done"` + 「确定」「取消」+ 错误内联不关弹层）。
+- 克隆为**一次弹层两字段**：仓库 URL + 克隆落点目录；落点留空默认 `~/projects/<仓库名>`（即工作区目录下以仓库名命名的项目文件夹，克隆完自动切到该仓库）。
+- 改远程预填当前 URL（origin）；`gitOp` 不再调用 `showInputBox`，webview 消息带参：`{type:'op', op:'commit'|'commitPush', message}` / `{op:'branchNew', name}` / `{op:'remoteSet', url}` / `{op:'clone', url, dest}`。
+- **测连通健壮化**：点击后按钮置灰显示「测试中…」（防连点），成功后回「测连通」并显示 `✔ 连通正常 <耗时>ms`；超时从 15s 提到 28s；调用 git 时统一注入 `GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new'`、`GIT_TERMINAL_PROMPT=0`、`HOME` 兜底，Termux 下把 `$PREFIX/bin`（`~/../usr/bin`）前置到 PATH，避免 ssh 遇 passphrase / host-key 询问一直挂到超时。
+- 失败时显示「中文可操作提示 + git stderr 关键行」：
+  - HTTPS 地址 → 「HTTPS 需要账号令牌，建议点「改远程」换成 SSH 地址 git@github.com:用户名/仓库.git」；
+  - 超时 → 「连接超时：检查网络，校园 Wi-Fi 可能拦截 22 端口，可切 5G 再试」；
+  - `Host key verification failed` → 提示 `ssh-keygen -R github.com` 再试；`Permission denied (publickey)` → 提示 `ssh-keygen -t ed25519` 并把公钥加到 GitHub；
+  - 解析失败 → 检查网络 / DNS；`Repository not found` / 不存在 → 仓库地址或权限问题；未配置 remote → 点顶部「改远程」。
+- **还排查了哪些连不通的原因**（结论）：① 原 `gitExec` 只继承 `process.env`，code-server 若不是从 Termux 交互 shell 启动，PATH 里可能没有 `$PREFIX/bin`，`git` / `ssh` 找不到——已补齐 PATH 与 `HOME`；② Termux 的 ssh 首次连接会问 host key、私钥带口令会问 passphrase，非交互环境下会挂满超时——已用 `BatchMode=yes` + `accept-new` 解决，公钥/口令问题由失败提示引导；③ remote 是 HTTPS 时 git 会等账号密码/令牌（匿名不可用，GitHub 已停用密码）——已明确提示换 SSH；④ 校园 / 公共 Wi-Fi 常封 22 端口（SSH），表现为超时——已提示切 5G；⑤ 仓库地址写错、私有仓库无权限、未配置 remote——分别给出中文提示。以上已写入 `docs/08-v0.9.2-验收记录.md`。
+
+**二、镜像目录在哪改**（文件映射/文件桥镜像落在哪，以前只藏在设置项里）：
+- **改镜像目录 = 点状态栏 📂 图标（工作区管理） → 顶部「镜像目录」按钮**，在面板内自绘弹层里改；设置菜单（⚙）里的「修改镜像目录」也会直接打开工作区管理面板并弹出这个弹层；命令面板新增 `文件桥: 修改镜像目录（手机里可见的镜像位置）`。
+- 工作区管理面板说明行直接显示「当前镜像目录：`内部存储/CodeMirror/<项目名>`」这样的短路径，不显示长斜杠路径；弹层里说明「须在 `~/storage/shared` 下（手机文件管理器里的「内部存储」）」，输入时实时预览实际镜像路径。
+- 弹层留空 = 恢复默认 `~/storage/shared/CodeMirror`；保存时校验必须在 `~/storage/shared`（`/sdcard`、`/storage/emulated/0` 同义）下，并拒绝与工作区相同 / 工作区上级 / 工作区内部；失败时弹层内报错不关；成功 toast 新镜像位置并立即生效（下次更新 / 点状态栏云图标即落到新位置）。旧镜像目录里的文件不会自动搬走，需自行清理。
+- **健壮化**：`mirrorRoot` 为空 / 空白 / 非法时回退默认 `~/storage/shared/CodeMirror`；相对路径在读取时按家目录展开；push 时若镜像目录与工作区相同 / 在工作区内 / 是工作区上级，直接报错拒推（后两种情况会自我复制或污染工作区），且面板 / 设置保存时前置拦截。
+- 「直连落点目录 directRoot」同样改走面板弹层（设置菜单 / 命令调起）。
+
+---
+
+## 零点一、v0.9.1：面板内自绘输入弹层（修复手机软键盘「确定」无法提交）
+
+问题：v0.9.0 工作区管理面板里点「新建项目 / 新建文件夹 / 重命名 / 修改工作区目录」弹的是 VS Code 原生 `showInputBox`（顶部 QuickInput，提示「按 Enter 以确认或按 Esc 以取消」）。安卓输入法把软键盘右下角的「确定」当成 IME 动作（keyCode 229），QuickInput 不认，等于没法提交。
+
+修复：工作区管理面板、手机文件管理面板、AI 模型切换面板里的**所有输入都改为面板内自绘弹层**（不再走原生输入框）：
+- 弹层 = HTML `<form>` + `<input type="text" enterkeyhint="done" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" autofocus>` + 显眼的「确定」「取消」按钮；固定在面板顶部/居中、`z-index` 高于内容，软键盘弹出时输入框与按钮仍可见可点；输入框字号 16px 防安卓聚焦自动放大。
+- 提交走 form `submit`：**回车键、手机软键盘「确定」、点「确定」按钮**都能提交；中文输入法组合态时（`e.isComposing` / `keyCode === 229`）先记下回车，等 `compositionend` 再提交，不会把选候选词的确认误当提交。
+- webview 消息直接携带输入值：`{type:'create', name, isProject, view, path}`、`{type:'rename', name, path, view}`、`{type:'setRoot', value}`、`{type:'mkdir'/'rename', path, name}`、`{op:'setKey', id, app, key}`、`{op:'addCustom'/'edit', app, id, fields}`；扩展侧直接校验并执行，**面板路径不再调用 `showInputBox`**。
+- 校验失败（空名 / 非法名 / 重名 / 穿越越界 / 模型列表格式错 / 超时非数字等）→ 错误显示在弹层内（红字），**弹层不关、已输入内容保留**，改一下再提交即可；成功后扩展回 `ovClose` 关闭弹层并刷新。
+- 弹层提示统一为「输入后点确定或按回车」。
+- ~~仍保留原生 `showInputBox` 的入口仅剩命令面板「修改工作区目录」1 处~~ → v0.9.3 已清零（改为打开工作区管理面板弹层），全扩展不再使用原生输入框。
+
+---
+
+## 零、v0.9.0：工作区目录 + 自动打开干净工作区（告别「打开文件夹…」敲长路径）
+
+- **指定工作区目录** `termuxFileBridge.workspaceRoot`，默认 `~/projects`。必须在 Termux 家目录 `~` 内、不能是家目录本身（否则满屏 `.config`/`.ssh`/`.termux` 等点文件）、不能放手机共享存储；设置无效时自动回退默认 `~/projects` 并在日志/面板提示。扩展启动时自动 `mkdir -p`，初次建库（空目录或没有 README/.gitkeep）会放一份简短引导 `README.md`。
+- **自动打开** `termuxFileBridge.autoOpenWorkspace`，默认开。扩展在 `onStartupFinished` 激活时：
+  - ① 当前**没有任何已打开的文件夹**，或 ② 当前打开的工作区**恰好就是家目录 `~` 本身** → 自动 `vscode.openFolder` 打开工作区目录（复用当前窗口）；
+  - 已打开工作区目录下某个项目（如 `~/projects/demo`）、或打开的是工作区目录本身、或打开的是别处真实项目 → **不抢**，照样干活；
+  - 防循环：同一工作区在本次会话（`workspaceState`）已尝试过自动打开就不再试；目标目录不可用只写日志不弹窗。
+- **工作区管理面板**（状态栏左下角 📂 图标 / 命令面板「文件桥: 打开工作区管理」）：默认直接展示工作区目录——一个只有项目文件夹的干净列表。
+  - 面包屑只显示「工作区 › 子目录短名」，**不出现长斜杠路径**；完整路径只有点「复制路径」时才进剪贴板。
+  - 项目行操作：进入 / 打开（作为工作区）/ 重命名 / 删除（模态二次确认）；顶部：**新建项目**（建在当前位置并自动打开）/ **新建文件夹** / **修改工作区目录** / **浏览其他目录** / 刷新 / 复制路径。
+  - 名称校验：非空、不能 `.`/`..`、禁 `/ \ : * ? " < > |` 与控制字符、不能以点或空格结尾、禁重名、禁越界（realpath 守卫，含逃逸符号链接）；工作区根目录本身不能重命名/删除（用「修改工作区目录」换位置）。
+  - **浏览其他目录**（只读）：才切到家目录（沙箱）/ 内部存储（手机真实文件）浏览并「打开」，不能新建/改名/删除；「返回工作区」回到项目列表；面包屑仍短名（`家目录`/`内部存储 › …`）。
+- 使用引导：以后开项目请用左下角 **📂 图标（工作区管理）**，或直接让扩展自动打开；**不要再走「文件 → 打开文件夹…」原生对话框手敲 `/data/data/com.termux/files/home/...` 长路径**。
+
+---
+
+## 一、镜像模式（mirror，默认推荐；v0.10.0 默认双向同步）
+- 工作区 / git 仓库留在 Termux 家目录（git 完全健康）；镜像默认落在 `~/storage/shared/CodeMirror/<项目名>`（手机内部存储 `CodeMirror` 文件夹），文件管理器可见；**要改位置：状态栏 📂 工作区管理 → 顶部「镜像目录」按钮**，`mirrorRoot` 留空/空白时回退默认，相对路径按家目录展开。
+- **双向同步（`termuxFileBridge.twoWay` 默认 true）**：工作区 ↔ 手机镜像同步增 / 改 / 删（含空目录、重命名=删+增）。**v0.10.1 起默认手动优先**：进入 VS Code 时自动校验+双向同步一次，之后手机侧改 / 增 / 删、工作区改 / 增 / 删都**不会自动同步**，需点状态栏云图标或同步进度面板的「立即同步」按钮；想自动可打开 `termuxFileBridge.autoSync`（开启后手机侧轮询默认 2.5s 感知回传、工作区保存后防抖约 0.9s 写过去，同步中收到的改动结束后补跑一次）。冲突默认修改时间较新者胜出并备份败方到 `~/.termux-file-bridge/conflicts/`。详见「零点零零一、v0.10.1」「零点零零、v0.10.0」。
+- **点状态栏主图标（云图标）= 立即双向同步一次**（并弹出同步进度面板）；同步进度面板页头也有「立即同步」按钮；命令面板「文件桥：立即同步」同效。`termuxFileBridge.autoSync` 默认 **false**，可在设置项或设置菜单重新打开自动同步。
+- **首次升级握手**：旧版单向升级到 v0.10.0 / v0.10.1 时没有基线，首次按内容握手——两侧相同记基线、只在一边存在则复制到另一边（不会把手机里原有文件删掉）、两边不同按冲突处理。换了镜像目录也按首次握手处理，不会把工作区文件误删。
+- **关闭双向**：设置项 `termuxFileBridge.twoWay=false` 退回旧单向（工作区 → 手机目录；手机侧改动不回灌，下次更新被覆盖或删除）。
+- 默认排除 `.git`、`node_modules`（`termuxFileBridge.exclude` 可改），两侧都排除；空目录也会同步；一侧删除空目录后另一侧空目录会被清理。
+- 安全护栏：镜像 == 工作区、镜像位于工作区内部（不自我复制）、**镜像被设成工作区的上级目录**（防误删兄弟项目）都会被拒绝。
+- 同步状态基线文件：`~/.termux-file-bridge/sync-state/<工作区路径hash>.json`；冲突备份：`~/.termux-file-bridge/conflicts/<时间戳>/<相对路径>`。
+
+### 已知局限（v0.10.1）
+1. **镜像侧轮询延迟**：Android FUSE/shared 上 `fs.watch` 不可靠，靠轮询（默认 2.5s）感知，手机侧改完保存到写回工作区通常 2–4 秒（大项目/大量变更更久）；想更快可调小 `pollMs`（不建议低于 1000ms）。
+2. **冲突策略**：默认 `newer` 按文件 mtime 判断，FUSE 时间戳精度/回拨或同毫秒修改可能判断偏差，可改 `workspace`/`mirror` 明确指定；一边删一边改默认保留仍存在（被修改）的一方；败方备份在 `~/.termux-file-bridge/conflicts/<时间戳>/<相对路径>`，不会自动合并文本，需手动处理。
+3. **首次全量较慢**：首次升级 / 换镜像目录需要全量握手（每个文件读一遍算 sha256），文件多或体积大时需要等待；后续走 stat 快路径，只对 mtime/size 变了的文件算 hash。
+4. **空目录/重命名**：重命名按“删 + 增”传播（不是原子 rename），冲突可能把重命名两侧分别处理；空目录只传播目录本身，不跟踪更深层的模式/权限。
+5. **排除项**：`.git`、`node_modules` 等被排除目录两侧都不碰，也不会同步其内部改动；`exclude` 改了之后旧基线里被排除的文件不参与对比。
+6. **同步写入与外部写入竞争**：采用“临时文件 + rename”原子替换，但若手机侧应用与轮询恰好同时写同一文件，仍可能以最后一次写入为准；极端情况可在冲突备份里找回。
+7. **符号链接/特殊文件不镜像**：只同步普通文件与目录，镜像侧 symlink 等非普通文件不参与双向；共享存储的限制（大小写不敏感、FUSE 慢）依旧存在。
+8. **默认手动同步的预期行为**：`autoSync=false`（v0.10.1 默认）时手机侧 / 工作区侧改动不会自动传播，必须点状态栏云图标、进度面板「立即同步」或命令面板「立即同步」；不要误以为同步坏了——这是按需求「除了刚进 VS Code 时自动同步，其他手动点击同步」设计的行为。若想恢复旧自动体验，打开 `termuxFileBridge.autoSync`（或设置菜单「开关变更自动同步」）。
+9. **启动自动校验/首次全量**：每次激活插件（进入 VS Code / 重新加载窗口）都会自动跑一次全量校验+双向同步；项目大或首次握手时需等待进度条跑完，期间不要重复点同步。
+10. **面板按钮/状态栏点击**：手动同步当前不提供取消按钮，进行中再点会被 `syncing` 互斥忽略（面板按钮同时置灰「同步中…」）；同步结束后可再点一次。
+11. 自动校验进度条/进度面板在无头 Chromium + code-server 下 E2E 验证；安卓真机文件管理器保存行为与各款输入法未逐款实测。
+
+## 二、直连模式（direct）
+- 工作区本身放共享存储（`~/storage/shared/Code/<项目名>`），文件管理器与 git 同目录。
+- 「迁移当前项目到共享存储」整项目复制（含 `.git`、空目录）并自动配置 `core.fileMode=false`、`core.symlinks=false`、`safe.directory`。
+- 目标已存在时「覆盖合并」= 复制全部文件并清理目标里工作区已不存在的陈旧文件。
+- 已知限制（安卓共享存储文件系统决定）：无可执行位（git hooks / 脚本跑不了）、无符号链接、大小写不敏感、FUSE 较慢。所以**工作区目录不允许设在共享存储**。
+
+## 三、auto
+按工作区路径自动判断；「切换存储模式」命令可按项目覆盖。
+
+---
+
+## 四、状态栏 5 个按钮（从左到右，纯图标相邻，占位最小）
+| 按钮 | 点击作用 |
+|---|---|
+| `$(cloud)`（双向）/ `$(cloud-upload)`（twoWay=false 单向）/ `$(folder-active)` | **立即同步一次**（默认双向；v0.10.1 起除启动自动校验一次外默认手动，点击状态栏/面板「立即同步」按钮/命令才同步；直连模式显示 folder-active，点击提示无需同步）。同步中显示 `$(sync~spin) 校验 …` / `$(sync~spin) 同步 4/12` 进度；tooltip 显示 `保存自动更新：关（手动点此同步）` 或开 |
+| `$(gear) 设置` | 设置与管理菜单 |
+| `$(git-branch)` | 打开 Git 仓库可视化面板 |
+| `$(zap)` | 打开 AI 模型切换面板（Claude Code / Codex / Gemini CLI） |
+| `$(folder-opened)` 📂 | 打开**工作区管理**（干净的项目根：选 / 建 / 改名 / 删项目） |
+
+状态栏字号随全局界面，无法单按钮调字号；想整体更小可设 `window.zoomLevel` 负值。
+
+## 五、命令（命令面板搜「文件桥」，共 19 条声明、18 条可见）
+- 打开手机文件管理面板（手机存储可视）
+- 打开 Git 仓库可视化面板（远程/提交/分支/连通性）
+- 打开 AI 模型切换面板（Claude Code / Codex / Gemini CLI）
+- **AI 模型切换 · Claude Code**（打开切换面板并直达该应用 Tab）
+- **AI 模型切换 · Codex**
+- **AI 模型切换 · Gemini CLI**
+- **AI 一键切换（选应用→供应商→模型）**（不打开面板，QuickPick 三步完成）
+- **打开工作区管理（选/建/改名/删项目）**（命令 id 仍为 `termuxFileBridge.openFolderPicker`）
+- **修改工作区目录（干净的项目根）**
+- **修改镜像目录（手机里可见的镜像位置）**（打开工作区管理面板并弹出镜像目录弹层，`termuxFileBridge.setMirrorRoot`）
+- 文件桥设置与管理菜单（含「工作区管理」「修改工作区目录」「开关自动打开干净工作区」）
+- **立即同步（双向：工作区 ↔ 手机镜像；twoWay=false 时单向）**（并弹出同步进度面板；v0.10.1 起默认手动入口）
+- **查看同步记录/进度（双向同步进度面板，页头「立即同步」按钮）**（`termuxFileBridge.showSyncProgress`）
+- 开关变更自动同步（默认关；开启后恢复保存/镜像轮询自动双向）
+- 切换存储模式（mirror / direct / auto）
+- 迁移当前项目到共享存储（直连模式）
+- 复制手机侧目录路径
+- 打开菜单（快捷入口，含工作区管理与修改工作区目录）
+
+另注册兼容别名命令 `termuxFileBridge.openWorkspaceManager`（与「打开工作区管理」同一实现）；声明了但不在命令面板显示（`menus.commandPalette when:false`），只供旧配置/按键绑定引用。
+
+---
+
+## 六、手机文件管理面板（Webview）
+浏览**手机共享存储全内容**（不止沙箱）：面包屑（用 `›` 分隔，不再满屏斜杠）、目录 / 文件图标、大小与修改时间。
+- 动作：进入、打开（文本文件进编辑器；**二进制文件与文件夹会友好提示而不乱开**）、**拷入工作区（文件与文件夹都支持，目录递归复制；同名冲突有确认 / 类型冲突拒绝）**、重命名、删除（模态确认）、新建文件夹（校验非法名 / 重名）、更新镜像（按实际成败提示）、复制当前路径。
+- **新建文件夹 / 重命名（v0.9.1）**：改为面板内自绘输入弹层（输入后点确定或按回车；手机软键盘「确定」也可提交）；非法名 / 重名 / 重命名为原名等由扩展侧校验，失败时错误显示在弹层内且不关弹层、保留已输内容。
+- 路径安全：所有路径走 `guardShared`（对已存在部分 realpath、不存在尾部按字面拼接）——只允许共享存储内；符号链接逃逸（含「逃逸目录下新建的不存在路径」）会被拒；**存储根的任何别名（`~/storage/shared`、`/sdcard`、`/storage/emulated/0`、realpath）一律不可删 / 不可重命名**。
+- 顶部 meta 行显示短路径（`内部存储/…`、`~/…`），不再铺满长斜杠路径。
+
+## 七、工作区管理面板（原「可视化选文件夹」升级，v0.9.0）
+- 打开方式：状态栏 📂 图标、命令面板「打开工作区管理（选/建/改名/删项目）」、设置菜单、快捷菜单。
+- 默认展示 **workspaceRoot**（`~/projects`）：只有项目文件夹的干净列表；顶部面包屑只显示「工作区 › 子目录短名」，说明行只显示短路径 `~/projects`，**全程不渲染长斜杠路径**（完整路径只在「复制路径」写入剪贴板）。
+- 行操作：点名字/「进入」进下级；「打开」把该文件夹作为工作区打开（`vscode.openFolder` 复用窗口）；「重命名」；「删除」（模态二次确认，递归删除，不可恢复）。
+- 顶部：**新建项目**（输入名字 → 建在当前目录 → 自动打开为工作区）、**新建文件夹**（只建不打开）、**修改工作区目录**（输入新路径 → 校验 → 保存 → 自动建库）、**镜像目录**（v0.9.2：输入新镜像根 → 校验须在 `~/storage/shared` 下 → 保存并 toast 新位置）、**浏览其他目录**（切到只读浏览模式）、刷新、复制路径。
+- 说明行显示「当前镜像目录：`内部存储/CodeMirror/<项目名>`」短路径；点「镜像目录」弹层预填当前 `mirrorRoot`，实时预览实际镜像路径，留空恢复默认。
+- 浏览其他目录（只读）：根按钮切「家目录 / 内部存储」，可进入、可「打开」为工作区，不能新建/改名/删除（扩展侧直接拒绝，不只是藏按钮）；「返回工作区」回到项目列表。
+- **输入方式（v0.9.1）**：新建项目 / 新建文件夹 / 重命名 / 修改工作区目录都在面板内自绘弹层里输入（`<form>` + `enterkeyhint="done"` + 「确定」「取消」按钮）；回车、手机软键盘「确定」、点「确定」都能提交；校验失败在弹层内报错、不关弹层、保留已输内容。
+- 路径与名称安全：工作区相关一切操作都经 `guardWorkspace`（`realResolve` 后必须落在 workspaceRoot 内，逃逸符号链接及其下不存在子路径一律拒）与 `validEntryName`（非空、非 `.`/`..`、无 `/ \ : * ? " < > |` 与控制字符、不以点/空格结尾、不重名）；工作区根目录不可重命名 / 删除；新路径校验 `describeWsRootIssue`（在家目录内、非家目录本身、非共享存储，realpath 判定）。
+
+## 八、Git 仓库可视化面板
+- 顶部：仓库名、版本号（v0.9.3：`🌿 Git 仓库 · v0.9.3`）、连通性（自动测 `git ls-remote`，30s 轮询刷新）。
+- **远程 / SSH / GitHub 连接块（v0.9.3）**：origin URL + 协议徽章（SSH / HTTPS / 本地路径）、无 remote 提示与按钮、SSH 密钥状态、Git 身份；详细见「零点零、v0.9.3」。
+- **SSH 与 GitHub 图形化管理块（v0.9.3）**：生成 / 复制公钥（含短摘要）、测试 GitHub SSH（显示「已认证为 <用户名>」）、GitHub 走 443 端口开关（写/撤 `~/.ssh/config` 标记块）、设置 Git 身份（user.name + user.email 两字段弹层）。
+- 展示：分支芯片、HEAD、领先 / 落后、工作区改动（点击看 diff）、最近提交（点击复制哈希）、分支列表（点击切换）、stash 列表。
+- 操作：刷新、测连通、fetch、pull、push（无上游自动 `-u origin HEAD`）、暂存全部、提交（**提交前先检查 user.name / user.email，缺身份只提示一次**）、提交并 push、stash、恢复 stash、新分支、切分支、改远程、克隆（**落点已存在会提前拒绝**）、初始化。
+- **输入方式（v0.9.2 / v0.9.3）**：提交 / 提交并 push / 新分支 / 改远程 / 克隆（协议 + URL + 落点；落点留空默认 `~/projects/<仓库名>`）都走面板内自绘弹层（`<form>` + `enterkeyhint="done"` + 「确定」「取消」+ 建议 Esc 取消），回车、软键盘「确定」、点「确定」均可提交；校验失败弹层内报错不关、保留已输内容。改远程 / 克隆弹层可选协议（有 SSH 密钥默认 SSH），`owner/repo` 简写自动拼对应协议地址；GitHub HTTPS 实时提示并可一键换 SSH。删除远程 / 克隆完成后打开新仓库也走面板内确认弹层。
+- **测连通（v0.9.2）**：点击置灰「测试中…」防连点，超时 28s，SSH 非交互参数，成功显示耗时，失败显示中文建议 + stderr 关键行（详见「零点、v0.9.2」）。
+- 直连模式下自动配置 git 兼容参数（`core.fileMode=false`、`core.symlinks=false`、`safe.directory`）。
+
+- 已知局限（v0.9.2）：① 命令面板的「修改工作区目录」仍用原生 `showInputBox`（桌面端兜底），手机端请从状态栏 📂 工作区管理 →「修改工作区目录」修改；② Git 面板「切分支」是列表点选（QuickPick）不是输入框；③ 以上弹层在无头 Chromium + code-server 下验证，未在安卓真机软键盘逐款输入法实测；④ `git clone` 支持本地路径 / SSH / HTTPS，但真机网络连通性未实测（校园 Wi-Fi 22 端口被拦时请切 5G）；⑤ 失败提示基于 git / ssh 的英文 stderr 文本匹配，不同版本文案略有差异时回落到通用提示 + 原始关键行；⑥ 镜像目录只允许在 `~/storage/shared` 下（面板 / 设置保存时强制），旧配置若已设到共享存储外仍只在 push 时警告（向后兼容），修改时会要求改到共享存储内；暂无「立即更新镜像」按钮（用状态栏云图标即可）；⑦ 改 mirrorRoot 不搬移旧镜像文件，旧目录需手动清理。
+- 已知局限（v0.9.3）：① 已迁到图形化管理，但「切分支 / 思考档位 / AI 一键切换 / 设置与快捷菜单 / 模式切换」仍是纯点选 QuickPick 列表（不需要键盘确认）；② SSH 公钥「短摘要」是公钥文本 SHA256 的前 16 位 hex，不是 OpenSSH SHA256:base64 指纹格式（仅用于一眼区分密钥）；③ 生成 SSH 密钥调用系统 `ssh-keygen`（Termux 需已装 openssh；未装会提示 `pkg install openssh`），不设置 passphrase（无口令便于 BatchMode 非交互）；④ `~/.ssh/config` 的 443 开关只管理自己的标记块并把块放在文件最前（ssh 首匹配生效）；若手动写了其它 `Host github.com` 冲突项请自行清理；⑤ GitHub SSH 一键换地址只识别标准 GitHub 形态（`github.com/OWNER/REPO`、`git@github.com:OWNER/REPO`、`ssh://…github.com/OWNER/REPO`）与 `OWNER/REPO` 简写，Gist / GitHub Enterprise 域名不自动改写，请直接填完整 URL；⑥ 「测连通」附带 SSH 身份检查只对 GitHub SSH 远程触发；本地 bare 路径 / HTTPS 不会跑 `ssh -T git@github.com`；⑦ 真机软键盘各款输入法与 ssh 实际连通性仍以无头 Chromium + 本地 bare 仓库 E2E 近似验证，未逐款真机输入法实测；⑧ 删除远程只删本地 `.git/config` 的 `origin`，不动远程仓库和本地文件。
+
+## 九、AI 模型供应商切换（三应用，cc-switch 直连机制）
+一键切换 **Claude Code / Codex / Gemini CLI** 的模型供应商与模型；面板顶部三个应用 Tab，各 Tab 有自己的供应商列表与激活态（从真实配置文件反推）。
+
+**只改「关键字段」，其余一律保留**（对齐 cc-switch 的投影 / 增量补丁思路）：
+
+| 应用 | 配置文件 | 改写字段 |
+|---|---|---|
+| Claude Code | `~/.claude/settings.json` | `env` 里 `ANTHROPIC_*`、`CLAUDE_CODE_*`、`MAX_THINKING_TOKENS`、`API_TIMEOUT_MS` 等托管键先清后写（`permissions/hooks/enabledPlugins` 等与用户自己的 env 键保留） |
+| Codex | `~/.codex/config.toml` | 顶层 `model_provider="custom"`、`model`、`model_reasoning_effort`、`model_context_window`；`[model_providers.custom]` 表写 `name/base_url/wire_api/experimental_bearer_token`。文本级 TOML 改写：**注释、其它表（MCP、自建供应商 …）原样保留**；写前粗校验（表头闭合、普通行必须 `key = value`、引号成对、多行数组跟踪），坏文件拒写。官方登录态 = 移除 `model_provider` 与密钥行。**不碰 `~/.codex/auth.json`** |
+| Gemini CLI | `~/.gemini/.env` + `~/.gemini/settings.json` | `.env` 行级 merge：删除 `GEMINI_*` / `GOOGLE_*` 托管行（保留注释、空行、其它用户变量与顺序），再写 `GEMINI_API_KEY`、`GOOGLE_GEMINI_BASE_URL`、`GEMINI_MODEL`；`settings.json` 只改 `security.auth.selectedType`（`oauth-personal` / `gemini-api-key`）与 `model.name`，其余原样保留 |
+
+- **预设**：Claude Code 8 家；Codex 7 家（OpenAI 官方 / DeepSeek / Kimi / 智谱 GLM / 豆包 Coding Plan / 通义千问 Coding / OpenRouter）；Gemini CLI 3 家（Google 官方 / Google AI Studio / OpenRouter）。同一供应商密钥多应用共用（设一次即可）。
+- **模型芯片**：每个模型带 上下文档位(k) · 思考强度 · 最大输出；点芯片即切换。
+- **每个供应商可**：设/改密钥（仅存 globalState 本机，面板只显 `sk-x…1234` 掩码）、测连通、思考强度覆盖、编辑、删除；「恢复默认预设」；「添加自定义供应商」。
+- **三种入口**：① 状态栏 `$(zap)` → 面板三 Tab；② 命令面板：三个直达命令 + `AI 一键切换（选应用→供应商→模型）`；③ 设置与管理菜单 / 快捷菜单。
+- **输入方式（v0.9.1）**：设/改密钥、编辑供应商、添加自定义供应商都走面板内自绘表单弹层（密钥为 password 输入框；供应商为多字段表单：名称 / base URL / wire_api(Codex) / 模型列表 / 超时毫秒）；回车、软键盘确定、点「确定」均可提交；校验失败弹层内报错且不关闭，已输内容保留。
+- **生效方式**：Claude Code 新开会话热重载生效；Codex / Gemini CLI 需重启。
+- **安全与容错**：写前校验；首次写已存在配置文件前字节级备份到 `~/.termux-file-bridge/backups/ai-first-write/`（`*.bak` + `.source`）；原子写（临时文件 + rename）+ 0600 权限；带写锁。
+
+## 十、设置项
+- `termuxFileBridge.workspaceRoot`：**工作区目录**（干净的项目根，只放项目文件夹），默认 `~/projects`；必须在 `~` 家目录内、不能是家目录本身、不能落共享存储；支持 `~` 与绝对路径；启动时自动 mkdir -p 并首次放引导 README
+- `termuxFileBridge.autoOpenWorkspace`：启动时自动打开干净工作区（无文件夹或打开的是家目录本身才打开；不抢已有项目/工作区；本次会话只试一次），默认 true
+- `termuxFileBridge.mirrorRoot`：镜像根目录，默认 `~/storage/shared/CodeMirror`（**推荐用 📂 工作区管理 →「镜像目录」按钮修改**；留空/空白回退默认，相对路径按家目录展开，必须在 `~/storage/shared` 下且不能与工作区重叠）
+- `termuxFileBridge.appendProjectName`：默认 true，在根目录下再建项目名子文件夹
+- `termuxFileBridge.directRoot`：直连迁移落点根目录，默认 `~/storage/shared/Code`（设置菜单「修改直连落点」→ 工作区管理面板弹层）
+- `termuxFileBridge.autoSync`：**变更后自动双向同步（默认关）**，默认 **false**。关闭时：仅插件启动时自动校验+双向同步一次，之后保存/文件监视/镜像轮询都不自动触发（也不启动 `pollMs` 轮询定时器），由用户点状态栏云图标 / 同步进度面板「立即同步」/ 命令面板「立即同步」手动同步。开启 true（或设置菜单「开关变更自动同步」写入全局设置；设置页直接改经 `onDidChangeConfiguration` 即时生效）后恢复工作区保存防抖约 0.9s + 镜像侧轮询（`pollMs`）+ `fs.watch` 可用时并用的自动同步；旧 workspaceState 覆盖值会在改设置项/开关时清除，以全局设置为准
+- `termuxFileBridge.twoWay`：**双向同步**，默认 true；设为 false 退回旧单向（工作区 → 手机镜像，手机侧改动不回灌）
+- `termuxFileBridge.pollMs`：**开启 `autoSync=true` 时**镜像侧轮询间隔（毫秒，默认 2500，范围 500–60000）；Android FUSE 上 fs.watch 不可靠，轮询 stat 快路径为主；`autoSync=false`（默认）时不启动该定时器
+- `termuxFileBridge.conflictPolicy`：两侧冲突策略，`newer`（默认，修改时间较新者胜出）/ `workspace`（工作区胜）/ `mirror`（镜像胜）；败方备份到 `~/.termux-file-bridge/conflicts/`
+- `termuxFileBridge.mode`：auto / mirror / direct（工作区级覆盖存在 workspaceState）
+- `termuxFileBridge.exclude`：同步排除目录名数组（默认 `[.git, node_modules]`，两侧都排除，.git 永不触碰）
+
+以上配置项均支持工作区级覆盖：在项目 `.vscode/settings.json` 里写同名键即可按项目指定不同位置（设置菜单 / 面板弹层的修改只写全局设置）。
+改 mirrorRoot 不会搬移旧镜像目录，旧目录需自行删除。改镜像目录 = **📂 工作区管理 →「镜像目录」按钮**（`termuxFileBridge.setMirrorRoot` 命令 / 设置菜单同效）。
+
+## 十一、前置条件与安装 / 升级
+Termux 中执行一次 `termux-setup-storage` 并点 ALLOW。
+
+```bash
+code-server --install-extension termux-file-bridge-0.10.1.vsix
+```
+重启 code-server 或刷新浏览器。扩展跑在 code-server 的 Node 扩展宿主（`extensionKind=workspace`）。
+从 0.9.x / 0.10.0 升到 0.10.1：直接装新 vsix **覆盖**即可，设置、项目目录、镜像目录都不动；装完**重启 code-server 并强刷页面**，看面板页头出现 `· v0.10.1` 即新版生效。首次启动会自动做一次全量校验（按内容握手，不会把手机里已有文件当删除），并弹出「文件桥·同步进度」面板与通知进度条；**v0.10.1 起之后默认改为手动同步**——改完手机文件或工作区文件后，点状态栏云图标 / 同步面板「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若想恢复「保存/镜像变动自动同步」，到设置菜单打开「开关变更自动同步」（`termuxFileBridge.autoSync=true`）。
+升级到 0.9.0 后首次启动：若没开文件夹或开的是家目录，会自动打开 `~/projects`（带一份 `README.md` 引导），点左下角 📂 图标即可新建/打开项目。
+
+## 十二、开发 / 自测 / 重新打包
+```bash
+node test_extension.js   # mock vscode API，实跑扩展逻辑（当前 439 项断言）
+python3 build_vsix.py    # 产出上级目录 termux-file-bridge-0.10.1.vsix
+```

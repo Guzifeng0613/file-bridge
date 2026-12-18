@@ -1,0 +1,200 @@
+{
+  "name": "termux-file-bridge",
+  "displayName": "Termux 文件桥",
+  "description": "Termux/code-server 文件桥：单向镜像（工作区→手机共享存储，手机侧改动永不回灌）、直连迁移与 git 兼容、手机文件管理面板、工作区管理面板（干净的项目根 workspaceRoot：自动打开 / 新建 / 改名 / 删除项目，告别「打开文件夹…」手敲长路径）、Git 仓库可视化面板、以及 Claude Code / Codex / Gemini CLI 三应用「一键切换模型供应商」（cc-switch 直连机制：只改关键字段）；v0.9.1 所有面板内输入（新建项目/文件夹、重命名、修改工作区目录、手机文件新建/重命名、AI 设密钥/编辑/添加供应商）改为面板内自绘输入弹层，手机软键盘「确定」/回车/点「确定」按钮都能提交；v0.9.2 Git 面板全部输入（提交/提交并push/新分支/改远程/克隆）同样改面板内弹层，连通测试健壮化（SSH 非交互、28s 超时、失败中文提示与按钮防连点），镜像目录可在工作区管理面板「镜像目录」里直接修改并校验；v0.9.3 全图形化：清掉最后一处原生 showInputBox（命令面板/设置菜单的修改工作区目录改为打开工作区管理面板并直接弹根目录弹层，全扩展 0 处原生输入框），四个面板页头/标签显示当前版本号，所有输入/确认（删除、覆盖、删除远程、克隆完成）都有自绘弹层与「确定」「取消」按钮（Enter/软键盘确定=提交，Esc=取消）；Git 面板新增「远程 / SSH / GitHub 连接」可视化块：origin 协议徽章（SSH/HTTPS/本地路径）、无 remote 提示与按钮、SSH 密钥检测（只看是否存在，不读私钥）、Git 身份显示、测连通附带 ssh -T git@github.com 解析 Hi xxx!、GitHub HTTPS→SSH 提示与一键换 SSH；新增「SSH 与 GitHub」图形化管理：生成/复制公钥（带指纹摘要）、测试 GitHub SSH、一键开关 GitHub 走 443 端口（~/.ssh/config 标记块可撤销）、图形化设置 Git 身份；改远程/克隆弹层可选协议（有 SSH 密钥默认走 SSH），owner/repo 简写自动拼成对应协议地址，远程块支持复制/删除远程。；v0.10.0 双向同步（twoWay 默认开）：工作区 ↔ 手机镜像双向传播增/改/删（含空目录、重命名=删+增），sync-state 基线三方对比，冲突默认修改时间较新者胜出（conflictPolicy 可选 newer/workspace/mirror）并备份败方到 ~/.termux-file-bridge/conflicts/；首次升级按内容握手不把单边文件当删除；镜像侧轮询（pollMs 默认 2500ms）+ fs.watch 并用，工作区侧保存/监视防抖；状态栏显示同步进度与上次结果；插件激活后自动全量校验并弹出 code-server 通知进度条（withProgress）+「文件桥·同步进度」进度面板（大进度条/阶段/计数/完成汇总/历史记录），新命令「查看同步记录/进度」；twoWay=false 可退回旧单向行为。；v0.10.1 默认改为「手动同步优先」：autoSync 默认 false（保存/文件监视/镜像轮询不再自动触发，镜像轮询定时器仅在 autoSync=true 时运行），仅保留插件启动时延迟 1200ms 的自动校验+双向同步一次（进度条+「文件桥·同步进度」面板）；之后点状态栏云图标、同步面板里的「立即同步」按钮、命令面板/设置菜单「立即同步」才双向同步一次；需要变更后自动同步可在设置项或设置菜单重新打开 autoSync。",
+  "version": "0.10.1",
+  "publisher": "guzifeng",
+  "engines": {
+    "vscode": "^1.74.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "termuxFileBridge.openManager",
+        "title": "打开手机文件管理面板（手机存储可视）",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.openGitPanel",
+        "title": "打开 Git 仓库可视化面板（远程/提交/分支/连通性）",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.openAiPanel",
+        "title": "打开 AI 模型切换面板（Claude Code / Codex / Gemini CLI）",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.openAiClaude",
+        "title": "AI 模型切换 · Claude Code（打开切换面板）",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.openAiCodex",
+        "title": "AI 模型切换 · Codex（打开切换面板）",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.openAiGemini",
+        "title": "AI 模型切换 · Gemini CLI（打开切换面板）",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.quickSwitchAi",
+        "title": "AI 一键切换（选应用→供应商→模型）",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.openFolderPicker",
+        "title": "打开工作区管理（选/建/改名/删项目）",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.openWorkspaceManager",
+        "title": "打开工作区管理（别名 openWorkspaceManager）",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.openSettings",
+        "title": "文件桥设置与管理菜单",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.syncNow",
+        "title": "立即同步（双向：工作区 ↔ 手机镜像；twoWay=false 时单向）",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.toggleAutoSync",
+        "title": "开关保存自动同步",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.switchMode",
+        "title": "切换存储模式（mirror / direct / auto）",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.migrateToShared",
+        "title": "迁移当前项目到共享存储（直连模式）",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.copyPhonePath",
+        "title": "复制手机侧目录路径",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.menu",
+        "title": "打开菜单",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.setWorkspaceRoot",
+        "title": "修改工作区目录（干净的项目根）",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.setMirrorRoot",
+        "title": "修改镜像目录（手机里可见的镜像位置）",
+        "category": "文件桥"
+      },
+      {
+        "command": "termuxFileBridge.showSyncProgress",
+        "title": "查看同步记录/进度（双向同步进度面板）",
+        "category": "文件桥"
+      }
+    ],
+    "configuration": {
+      "title": "Termux 文件桥",
+      "properties": {
+        "termuxFileBridge.mirrorRoot": {
+          "type": "string",
+          "default": "~/storage/shared/CodeMirror",
+          "description": "镜像根目录（手机文件管理器可见，须位于 ~/storage/shared 下）。支持 ~ 与绝对路径。"
+        },
+        "termuxFileBridge.appendProjectName": {
+          "type": "boolean",
+          "default": true,
+          "description": "在镜像根目录下再建项目名子文件夹。设为 false 则镜像直接落在 mirrorRoot 本身（多项目共用同一目录会互相覆盖删除，慎用）。"
+        },
+        "termuxFileBridge.directRoot": {
+          "type": "string",
+          "default": "~/storage/shared/Code",
+          "description": "直连模式迁移落点根目录（其下建项目名子文件夹）。"
+        },
+        "termuxFileBridge.autoSync": {
+          "type": "boolean",
+          "default": false,
+          "description": "变更后自动双向同步（默认关）：开启后保存/文件变动（防抖约 0.9 秒）与镜像侧轮询（pollMs）会自动同步；默认 false 时仅在插件启动时自动校验+同步一次，之后由用户手动点状态栏同步按钮或「文件桥·同步进度」面板的「立即同步」按钮（命令面板「立即同步」同效）。"
+        },
+        "termuxFileBridge.twoWay": {
+          "type": "boolean",
+          "default": true,
+          "description": "双向同步（默认 true）：工作区 ↔ 手机镜像互相传播增/改/删；false 退回旧单向（工作区 → 手机镜像，手机侧改动不回灌）。"
+        },
+        "termuxFileBridge.pollMs": {
+          "type": "number",
+          "default": 2500,
+          "description": "双向同步时镜像侧轮询间隔（毫秒，默认 2500；Android FUSE/shared 上 fs.watch 不可靠，轮询 stat mtime/size 快路径，变了才算 hash）。范围 500–60000。"
+        },
+        "termuxFileBridge.conflictPolicy": {
+          "type": "string",
+          "enum": [
+            "newer",
+            "workspace",
+            "mirror"
+          ],
+          "default": "newer",
+          "description": "两侧都改且内容不同（或一边删一边改）时的冲突策略：newer=修改时间较新者胜出（默认）；workspace=工作区胜；mirror=手机镜像胜。败方原文件备份到 ~/.termux-file-bridge/conflicts/<时间戳>/<相对路径>。"
+        },
+        "termuxFileBridge.mode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "mirror",
+            "direct"
+          ],
+          "default": "auto",
+          "description": "auto=按工作区位置自动判断；mirror=镜像同步；direct=工作区本身在共享存储。"
+        },
+        "termuxFileBridge.exclude": {
+          "type": "array",
+          "default": [
+            ".git",
+            "node_modules"
+          ],
+          "description": "双向同步/镜像同步时两侧都排除的目录名（任意层级匹配，.git 永不触碰）。直连迁移不受此限制。"
+        },
+        "termuxFileBridge.workspaceRoot": {
+          "type": "string",
+          "default": "~/projects",
+          "description": "工作区目录：干净的项目根（只放项目文件夹）。必须位于 Termux 家目录（~）内、不能是家目录本身、不能放手机共享存储。支持 ~ 展开，启动时自动 mkdir -p 并在空库放一份引导 README。"
+        },
+        "termuxFileBridge.autoOpenWorkspace": {
+          "type": "boolean",
+          "default": true,
+          "description": "启动（onStartupFinished）时若没有打开任何文件夹、或当前恰好打开的是家目录本身，则自动打开上面的工作区目录（workspaceRoot）；已打开工作区目录下某个项目、或打开的是别处真实项目时不抢；本次会话已尝试过不再重试。"
+        }
+      }
+    },
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "termuxFileBridge.openWorkspaceManager",
+          "when": "false"
+        }
+      ]
+    }
+  }
+}

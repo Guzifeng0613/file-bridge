@@ -1,0 +1,1813 @@
+'use strict';
+// Termux 文件桥功能测试：mock vscode API，真跑 extension.js 逻辑。
+// 运行：node test_extension.js
+const Module = require('module');
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
+const os = require('os');
+const assert = require('assert');
+const { execSync } = require('child_process');
+
+const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-test-'));
+process.env.HOME = ROOT; // os.homedir() 在 POSIX 优先读 $HOME
+const HOME = ROOT;
+const SHARED = path.join(HOME, 'storage', 'shared');
+fs.mkdirSync(SHARED, { recursive: true });
+const HOMER = fs.realpathSync(HOME); // 真实路径（realResolve 口径）
+
+// ---------- mock vscode ----------
+const configStore = {};
+const calls = { info: [], warn: [], error: [], quick: [], exec: [], execArgs: [], clipboard: null, statusTexts: [], opened: [], panels: [], webviewPosts: [], webviewMsgCb: null, statusItems: [], reveals: 0, progressCalls: [], progressReports: [] };
+const lastConfirm = () => calls.webviewPosts.filter(p => p.type === 'confirm').pop();
+const responses = { info: undefined, warn: undefined, pick: null, input: undefined, inputs: null };
+const registered = new Map();
+let saveCb = null;
+const watcherCbs = { create: [], delete: [], change: [] };
+const cfgCbs = [];
+const disposable = { dispose() {} };
+
+const mock = {
+  StatusBarAlignment: { Left: 1, Right: 2 },
+  ViewColumn: { One: 1 },
+  ConfigurationTarget: { Global: 1, Workspace: 2 },
+  ProgressLocation: { Notification: 15, Window: 10 },
+  Uri: { file: p => ({ fsPath: p }) },
+  env: { clipboard: { writeText: async t => { calls.clipboard = t; } } },
+  workspace: {
+    workspaceFolders: null,
+    getConfiguration: () => ({
+      get: (k, d) => (configStore[k] !== undefined ? configStore[k] : d),
+      update: async (k, v, target) => { configStore[k] = v; }
+    }),
+    onDidSaveTextDocument: cb => { saveCb = cb; return disposable; },
+    onDidChangeConfiguration: cb => { cfgCbs.push(cb); return disposable; },
+    openTextDocument: async uri => ({ uri }),
+    createFileSystemWatcher: () => ({
+      onDidCreate: cb => { watcherCbs.create.push(cb); return disposable; },
+      onDidDelete: cb => { watcherCbs.delete.push(cb); return disposable; },
+      onDidChange: cb => { watcherCbs.change.push(cb); return disposable; },
+      dispose() {}
+    })
+  },
+  window: {
+    createOutputChannel: () => ({ appendLine(l) { if (process.env.BRIDGE_DEBUG) console.log('[ext]', l); }, dispose() {} }),
+    createStatusBarItem: (align, prio) => {
+      const item = {
+        prio,
+        set text(v) { calls.statusTexts.push(v); this._t = v; },
+        get text() { return this._t; },
+        tooltip: '', command: '', show() {}, dispose() {}
+      };
+      calls.statusItems.push(item);
+      return item;
+    },
+    createWebviewPanel: (id, title, col, opts) => {
+      const panel = {
+        id, title, _msgCb: null, _disposeCbs: [],
+        webview: {
+          html: '',
+          cspSource: 'vscode-webview://test',
+          postMessage: o => { calls.webviewPosts.push(o); },
+          onDidReceiveMessage: cb => { calls.webviewMsgCb = cb; panel._msgCb = cb; }
+        },
+        reveal: () => { calls.reveals++; },
+        onDidDispose: cb => { panel._disposeCbs.push(cb); },
+        dispose: () => { panel._disposeCbs.forEach(cb => cb()); }
+      };
+      calls.panels.push(panel);
+      return panel;
+    },
+    showTextDocument: async doc => { calls.opened.push(doc.uri.fsPath); },
+    showInputBox: async opts => (responses.inputs && responses.inputs.length ? responses.inputs.shift() : responses.input),
+    showInformationMessage: async (m, ...rest) => { calls.info.push(m); return responses.info; },
+    showWarningMessage: async (m, ...rest) => { calls.warn.push(m); return responses.warn; },
+    showErrorMessage: async (m, ...rest) => { calls.error.push(m); return undefined; },
+    showQuickPick: async (items, opts) => { calls.quick.push(items); return responses.pick ? responses.pick(items) : undefined; },
+    withProgress: async (opts, task) => { calls.progressCalls.push(opts); return task({ report: r => { calls.progressReports.push(r || {}); } }, { isCancellationRequested: false }); }
+  },
+  commands: {
+    registerCommand: (id, fn) => { registered.set(id, fn); return disposable; },
+    executeCommand: async (id, ...args) => { calls.exec.push(id); calls.execArgs.push({ id, args }); }
+  }
+};
+const origLoad = Module._load;
+Module._load = function (req, parent, isMain) {
+  if (req === 'vscode') return mock;
+  return origLoad.apply(this, arguments);
+};
+const ext = require('./extension.js');
+
+function newContext() {
+  const state = new Map();
+  const gstate = new Map();
+  return {
+    subscriptions: [],
+    workspaceState: {
+      get: (k, d) => (state.has(k) ? state.get(k) : d),
+      update: async (k, v) => { state.set(k, v); }
+    },
+    globalState: {
+      get: (k, d) => (gstate.has(k) ? gstate.get(k) : d),
+      update: async (k, v) => { gstate.set(k, v); }
+    }
+  };
+}
+function setWs(p) { mock.workspace.workspaceFolders = p ? [{ uri: { fsPath: p } }] : null; }
+const cmd = id => registered.get(id)();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const read = p => fs.readFileSync(p, 'utf8');
+const write = (p, c) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, c); };
+let passed = 0;
+function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' + name); }
+
+(async () => {
+  // S1 默认镜像推送 + 排除目录
+  const proj = path.join(HOME, 'projects', 'demo');
+  write(path.join(proj, 'a.txt'), 'v1');
+  write(path.join(proj, 'sub', 'b.txt'), 'b1');
+  write(path.join(proj, 'node_modules', 'x.js'), 'x');
+  write(path.join(proj, '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n');
+  setWs(proj);
+  configStore['twoWay'] = false; // v0.10.1：旧 S1–S33 单向断言在 twoWay=false 下保留；默认 true 的双向测试见 S106+
+  configStore['autoSync'] = true; // v0.10.1：autoSync 默认已改为 false；旧 S5/S28 等自动同步断言在显式 autoSync=true 下保留，默认手动断言见 S113+
+  ext.activate(newContext());
+  await cmd('termuxFileBridge.syncNow');
+  const mir = path.join(SHARED, 'CodeMirror', 'demo');
+  ok('S1 镜像文件到位', read(path.join(mir, 'a.txt')) === 'v1' && read(path.join(mir, 'sub', 'b.txt')) === 'b1');
+  ok('S1 排除 .git/node_modules', !fs.existsSync(path.join(mir, '.git')) && !fs.existsSync(path.join(mir, 'node_modules')));
+
+  // S2 单向：手机侧改动/新建不回灌，且下次更新被覆盖/清除
+  write(path.join(mir, 'a.txt'), 'PHONE-EDIT');
+  write(path.join(mir, 'phone-only.txt'), 'p');
+  write(path.join(proj, 'a.txt'), 'v2');
+  await cmd('termuxFileBridge.syncNow');
+  ok('S2 手机侧编辑被工作区覆盖', read(path.join(mir, 'a.txt')) === 'v2');
+  ok('S2 手机侧新建被清除', !fs.existsSync(path.join(mir, 'phone-only.txt')));
+  ok('S2 工作区未被回灌', read(path.join(proj, 'a.txt')) === 'v2' && !fs.existsSync(path.join(proj, 'phone-only.txt')));
+
+  // S3 工作区删除传播到镜像
+  fs.unlinkSync(path.join(proj, 'sub', 'b.txt'));
+  await cmd('termuxFileBridge.syncNow');
+  ok('S3 删除传播', !fs.existsSync(path.join(mir, 'sub', 'b.txt')));
+
+  // S4 自定义 mirrorRoot + 不套项目名
+  configStore['mirrorRoot'] = '~/storage/shared/Documents/代码镜像';
+  configStore['appendProjectName'] = false;
+  if (process.env.BRIDGE_DEBUG) console.log('[t] S4 before cmd', Date.now());
+  await cmd('termuxFileBridge.syncNow');
+  if (process.env.BRIDGE_DEBUG) console.log('[t] S4 after cmd', Date.now());
+  const mir2 = path.join(SHARED, 'Documents', '代码镜像');
+  ok('S4 自定义位置且无子文件夹', read(path.join(mir2, 'a.txt')) === 'v2');
+  configStore['mirrorRoot'] = '~/storage/shared/CodeMirror';
+  configStore['appendProjectName'] = true;
+
+  // S5 保存自动更新 开/关
+  write(path.join(proj, 'a.txt'), 'v3');
+  if (process.env.BRIDGE_DEBUG) console.log('[t] v3 written', Date.now(), 'mtime=', fs.statSync(path.join(proj, 'a.txt')).mtimeMs);
+  saveCb();
+  await sleep(2600);
+  ok('S5 自动更新生效', read(path.join(mir, 'a.txt')) === 'v3');
+  await cmd('termuxFileBridge.toggleAutoSync'); // off
+  write(path.join(proj, 'a.txt'), 'v4');
+  saveCb();
+  await sleep(2600);
+  ok('S5 关闭后不自动更新', read(path.join(mir, 'a.txt')) === 'v3');
+  await cmd('termuxFileBridge.toggleAutoSync'); // on
+  await cmd('termuxFileBridge.syncNow');
+
+  // S6 直连迁移（含 .git）+ git 兼容参数 + 打开新位置
+  const hasGit = (() => { try { execSync('git --version', { stdio: 'ignore' }); return true; } catch { return false; } })();
+  if (hasGit) execSync('git init -q', { cwd: proj });
+  responses.info = '打开新位置';
+  await cmd('termuxFileBridge.migrateToShared');
+  responses.info = undefined;
+  const dest = path.join(SHARED, 'Code', 'demo');
+  ok('S6 迁移含 .git', fs.existsSync(path.join(dest, 'a.txt')) && (!hasGit || fs.existsSync(path.join(dest, '.git'))));
+  ok('S6 触发打开新位置', calls.exec.includes('vscode.openFolder'));
+  if (hasGit) {
+    ok('S6 git 兼容参数', execSync(`git -C "${dest}" config core.fileMode`, { encoding: 'utf8' }).trim() === 'false'
+      && execSync(`git -C "${dest}" config core.symlinks`, { encoding: 'utf8' }).trim() === 'false');
+  }
+
+  // S7 直连工作区激活自动 gitCompat
+  if (hasGit) {
+    setWs(dest);
+    ext.activate(newContext());
+    await sleep(500);
+    ok('S7 直连激活配好 safe.directory', execSync('git config --global --get-all safe.directory', { encoding: 'utf8' }).includes(dest));
+    ok('S7 状态栏直连标识', calls.statusItems.some(s => String(s.tooltip).includes('直连')) && calls.statusTexts.includes('$(folder-active)'));
+  }
+
+  // S8 复制手机侧路径 + 菜单导航
+  setWs(proj);
+  await cmd('termuxFileBridge.copyPhonePath');
+  ok('S8 复制路径正确', calls.clipboard === mir);
+  responses.pick = items => items.find(i => i.cmd === 'termuxFileBridge.syncNow');
+  await cmd('termuxFileBridge.menu');
+  ok('S8 菜单可导航', calls.exec.includes('termuxFileBridge.syncNow'));
+  responses.pick = null;
+
+  // S9 缺共享存储报错不崩溃
+  fs.renameSync(SHARED, SHARED + '.bak');
+  await cmd('termuxFileBridge.syncNow');
+  ok('S9 缺存储提示', calls.error.some(m => m.includes('termux-setup-storage')));
+  fs.renameSync(SHARED + '.bak', SHARED);
+
+  // S10 无工作区不崩溃
+  setWs(null);
+  await cmd('termuxFileBridge.syncNow');
+  ok('S10 无工作区提示', calls.warn.some(m => m.includes('请先打开一个文件夹')));
+
+  // S11 命令注册与 package.json 声明一致
+  const pkg = JSON.parse(read(path.join(__dirname, 'package.json')));
+  const declared = pkg.contributes.commands.map(c => c.command).sort();
+  const regs = [...registered.keys()].sort();
+  ok('S11 命令声明与注册一致', JSON.stringify(declared) === JSON.stringify(regs));
+  ok('S11 无回灌命令残留', !regs.some(r => /pull/i.test(r)));
+
+  // S12 管理面板可创建，ready 后返回共享存储根目录条目
+  setWs(proj);
+  await cmd('termuxFileBridge.openManager');
+  ok('S12 面板创建且含标题', calls.panels.length === 1 && calls.panels[0].webview.html.includes('手机文件管理'));
+  await calls.webviewMsgCb({ type: 'ready' });
+  const initPost = calls.webviewPosts.find(p => p.type === 'init');
+  const entriesPost = calls.webviewPosts.find(p => p.type === 'entries');
+  ok('S12 初始化含镜像/模式/工作区', !!initPost && initPost.mirror.includes('CodeMirror') && initPost.mode === 'mirror');
+  ok('S12 根目录条目可见（不止沙箱）', !!entriesPost && entriesPost.cwd === SHARED && entriesPost.items.some(i => i.name === 'CodeMirror' && i.isDir));
+
+  // S13 路径越界防护
+  await calls.webviewMsgCb({ type: 'list', path: '/etc' });
+  ok('S13 越界被拒', calls.webviewPosts.some(p => p.type === 'error' && p.msg.includes('越界')));
+
+  // S14 手机文件拷入工作区
+  write(path.join(SHARED, 'phone-doc.txt'), 'hello');
+  await calls.webviewMsgCb({ type: 'copyIn', path: path.join(SHARED, 'phone-doc.txt') });
+  ok('S14 拷入工作区成功', read(path.join(proj, 'phone-doc.txt')) === 'hello');
+
+  // S15 删除需确认；存储根不可删
+  const n15 = calls.webviewPosts.length;
+  await calls.webviewMsgCb({ type: 'del', path: path.join(SHARED, 'phone-doc.txt') });
+  ok('S15 删除先弹面板内确认弹层（不再用原生对话框）', lastConfirm() && lastConfirm().confirmType === 'del' && fs.existsSync(path.join(SHARED, 'phone-doc.txt')) && calls.webviewPosts.slice(n15).every(p => p.type !== 'ovClose'));
+  await calls.webviewMsgCb({ type: 'del', path: path.join(SHARED, 'phone-doc.txt'), confirmed: true });
+  ok('S15 确认后删除生效', !fs.existsSync(path.join(SHARED, 'phone-doc.txt')));
+  await calls.webviewMsgCb({ type: 'del', path: SHARED });
+  ok('S15 存储根拒删', fs.existsSync(SHARED) && calls.webviewPosts.some(p => p.type === 'error' && p.msg.includes('存储根')));
+  responses.warn = undefined;
+
+  // S16 菜单与状态栏管理入口
+  responses.pick = items => items.find(i => i.cmd === 'termuxFileBridge.openManager');
+  await cmd('termuxFileBridge.menu');
+  ok('S16 菜单含管理入口', calls.exec.includes('termuxFileBridge.openManager'));
+  ok('S16 状态栏设置按钮绑定', calls.statusItems.some(s => s.command === 'termuxFileBridge.openSettings' && String(s.text).includes('设置')));
+  responses.pick = null;
+
+  // S17 面板内新建文件夹
+  await calls.webviewMsgCb({ type: 'mkdir', path: SHARED, name: '新目录' });
+  ok('S17 新建文件夹生效（消息带 name）', fs.existsSync(path.join(SHARED, '新目录')));
+
+  // S18 设置菜单改镜像目录：v0.9.2 不再用原生输入框 → 打开工作区管理面板并弹出「镜像目录」弹层
+  responses.pick = items => items.find(i => i.act === 'mirrorRoot');
+  await cmd('termuxFileBridge.openSettings');
+  responses.pick = null;
+  const fpl18 = calls.panels.filter(p => p.id === 'termuxFileBridgeFolder').pop();
+  ok('S18 设置菜单改镜像目录 → 打开工作区管理面板', !!fpl18 && fpl18.webview.html.includes('bMirror'));
+  await fpl18._msgCb({ type: 'ready' });
+  ok('S18 面板直接弹出镜像目录弹层', calls.webviewPosts.some(p => p.type === 'openMirror'));
+  let n18 = calls.webviewPosts.length;
+  await fpl18._msgCb({ type: 'setMirror', value: '~/storage/shared/NewMirror', path: path.join(HOMER, 'projects') });
+  ok('S18 弹层消息改 mirrorRoot 生效并回 ovClose+toast', configStore['mirrorRoot'] === '~/storage/shared/NewMirror' && calls.webviewPosts.slice(n18).some(p => p.type === 'ovClose') && calls.webviewPosts.slice(n18).some(p => p.type === 'toast' && String(p.msg).includes('镜像目录已改为')));
+  fpl18.dispose(); calls.webviewMsgCb = calls.panels.find(p => p.id === 'termuxFileBridgeManager')._msgCb;
+  configStore['mirrorRoot'] = '~/storage/shared/CodeMirror';
+
+  // S19 紧凑双按钮：主按钮纯图标、邻按钮设置、优先级相邻
+  const barA = calls.statusItems.find(s => s.command === 'termuxFileBridge.syncNow');
+  const barB = calls.statusItems.find(s => s.command === 'termuxFileBridge.openSettings');
+  ok('S19 主按钮纯图标无文字', !!barA && !/[一-鿿]/.test(barA.text) && barA.text.includes('$('));
+  ok('S19 邻按钮为设置', !!barB && barB.text.includes('设置'));
+  ok('S19 两按钮并排（优先级相邻）', !!barA && !!barB && Math.abs(barA.prio - barB.prio) === 1);
+
+  // S20 镜像在工作区内部：v0.9.2 起直接拒绝（会自我复制并污染工作区）
+  configStore['mirrorRoot'] = '~/projects/demo/MirrorInside';
+  configStore['appendProjectName'] = false;
+  const e20 = calls.error.length;
+  await cmd('termuxFileBridge.syncNow');
+  ok('S20 工作区内部镜像被拒', calls.error.slice(e20).some(m => m.includes('不能在工作区内部')) && !fs.existsSync(path.join(proj, 'MirrorInside', 'a.txt')));
+  configStore['mirrorRoot'] = '~/storage/shared/CodeMirror';
+  configStore['appendProjectName'] = true;
+
+  // S21 镜像==工作区：拒绝（防同路径复制毁文件）
+  configStore['mirrorRoot'] = '~/projects/demo';
+  configStore['appendProjectName'] = false;
+  await cmd('termuxFileBridge.syncNow');
+  ok('S21 同路径拒绝', calls.error.some(m => m.includes('不能与工作区相同')));
+  configStore['mirrorRoot'] = '~/storage/shared/CodeMirror';
+  configStore['appendProjectName'] = true;
+
+  // S22 镜像在共享存储外：警告
+  configStore['mirrorRoot'] = '~/outside-mirror';
+  configStore['appendProjectName'] = false;
+  await cmd('termuxFileBridge.syncNow');
+  ok('S22 存储外警告', calls.warn.some(m => m.includes('共享存储')));
+  configStore['mirrorRoot'] = '~/storage/shared/CodeMirror';
+  configStore['appendProjectName'] = true;
+
+  // S23 Webview CSP 样式放行、脚本锁 nonce
+  const html = calls.panels[0].webview.html;
+  ok('S23 CSP 样式与脚本策略', html.includes("style-src 'unsafe-inline'") && html.includes("'nonce-") && html.includes('vscode-webview://test'));
+  const mCsp = html.match(/'nonce-([a-z0-9]+)'/);
+  const mScript = html.match(/<script nonce="([a-z0-9]+)">/);
+  ok('S23 meta 与 script nonce 一致', !!mCsp && !!mScript && mCsp[1] === mScript[1]);
+
+  // S24 列表回包带序号（防乱序）
+  await calls.webviewMsgCb({ type: 'list', path: path.join(SHARED, 'Code') });
+  await calls.webviewMsgCb({ type: 'list', path: SHARED });
+  const ent = calls.webviewPosts.filter(p => p.type === 'entries');
+  ok('S24 序号递增', ent.length >= 2 && ent[ent.length - 1].seq > ent[ent.length - 2].seq);
+
+  // S25 符号链接别名路径可浏览（realpath 解析）
+  fs.symlinkSync(SHARED, path.join(HOME, 'alias-shared'));
+  await calls.webviewMsgCb({ type: 'list', path: path.join(HOME, 'alias-shared') });
+  ok('S25 别名路径放行', calls.webviewPosts[calls.webviewPosts.length - 1].cwd === SHARED);
+
+  // S26 面包屑扩展侧生成：各级绝对路径、逐级可点回跳
+  await calls.webviewMsgCb({ type: 'list', path: path.join(SHARED, 'Code') });
+  let e26 = calls.webviewPosts[calls.webviewPosts.length - 1];
+  ok('S26 面包屑根为存储根', !!e26.crumbs && e26.crumbs[0].path === SHARED);
+  ok('S26 面包屑末级为当前目录', e26.crumbs[e26.crumbs.length - 1].path === path.join(SHARED, 'Code'));
+  const errBefore26 = calls.webviewPosts.filter(x => x.type === 'error').length;
+  for (const c of e26.crumbs) await calls.webviewMsgCb({ type: 'list', path: c.path });
+  ok('S26 逐级点面包屑不越界', calls.webviewPosts.filter(x => x.type === 'error').length === errBefore26);
+  // 设备形态复现：cwd 为 /storage/emulated/0 realpath 形态（本机无 /storage 时才构造，测毕清理）
+  let made26 = false;
+  try { if (!fs.existsSync('/storage')) { fs.mkdirSync('/storage/emulated/0/大一资料库/先不用', { recursive: true }); made26 = true; } } catch (e) {}
+  if (made26) {
+    await calls.webviewMsgCb({ type: 'list', path: '/storage/emulated/0/大一资料库/先不用' });
+    e26 = calls.webviewPosts[calls.webviewPosts.length - 1];
+    ok('S26 realpath 形态面包屑根正确', e26.type === 'entries' && e26.crumbs[0].path === '/storage/emulated/0' && e26.crumbs.length === 3);
+    const eb26 = calls.webviewPosts.filter(x => x.type === 'error').length;
+    for (const c of e26.crumbs) await calls.webviewMsgCb({ type: 'list', path: c.path });
+    ok('S26 realpath 形态逐级回点不越界', calls.webviewPosts.filter(x => x.type === 'error').length === eb26);
+    try { fs.rmSync('/storage', { recursive: true, force: true }); } catch (e) {}
+  }
+  // S26b 设备形态单测：直接求值 crumbsFor 源码，注入设备根集合（不依赖本机 /storage）
+  const src26 = fs.readFileSync(path.join(__dirname, 'extension.js'), 'utf8');
+  const fnSrc26 = src26.slice(src26.indexOf('function crumbsFor'), src26.indexOf('async function listDir'));
+  const crumbsFor26 = new Function('path', 'sharedRoots', fnSrc26 + '; return crumbsFor;')(path, () => ['/data/data/com.termux/files/home/storage/shared', '/storage/emulated/0', '/sdcard']);
+  const cb26 = crumbsFor26('/storage/emulated/0/大一资料库/先不用');
+  ok('S26 设备形态面包屑根正确', cb26[0].path === '/storage/emulated/0' && cb26.length === 3);
+  ok('S26 设备形态各级绝对路径', cb26[1].path === '/storage/emulated/0/大一资料库' && cb26[2].path === '/storage/emulated/0/大一资料库/先不用');
+
+  // S27 同尺寸短间隔改动：内容比对兜底
+  const f27 = path.join(proj, 'same.txt');
+  write(f27, 'aaaa');
+  await cmd('termuxFileBridge.syncNow');
+  write(f27, 'bbbb'); // 同尺寸、间隔远小于 TOL
+  await cmd('termuxFileBridge.syncNow');
+  ok('S27 内容兜底生效', read(path.join(mir, 'same.txt')) === 'bbbb');
+
+  // S28 文件监视器触发自动更新
+  write(path.join(proj, 'watched.txt'), 'w1');
+  watcherCbs.create.forEach(cb => cb({ fsPath: path.join(proj, 'watched.txt') }));
+  await sleep(2600);
+  ok('S28 监视器新建触发更新', read(path.join(mir, 'watched.txt')) === 'w1');
+
+  // S29 模式切换与直连复制路径
+  ok('S29 同步中有旋转标识', calls.statusTexts.includes('$(sync~spin)'));
+  responses.pick = items => items.find(i => i.label === 'direct');
+  await cmd('termuxFileBridge.switchMode');
+  ok('S29 直连切换提示迁移', calls.info.some(m => m.includes('已切直连')));
+  await cmd('termuxFileBridge.copyPhonePath');
+  ok('S29 直连复制工作区路径', calls.clipboard === proj);
+  responses.pick = items => items.find(i => i.label === 'auto');
+  await cmd('termuxFileBridge.switchMode');
+  responses.pick = null;
+  await cmd('termuxFileBridge.copyPhonePath');
+  ok('S29 恢复 auto 后复制镜像路径', calls.clipboard === mir);
+
+  // S30 设置菜单其余分支
+  responses.pick = items => items.find(i => i.act === 'append');
+  await cmd('termuxFileBridge.openSettings');
+  ok('S30 append 开关翻转', configStore['appendProjectName'] === false);
+  await cmd('termuxFileBridge.openSettings');
+  ok('S30 append 翻回', configStore['appendProjectName'] === true);
+  // v0.9.2：设置菜单的直连落点也改走工作区管理面板弹层（不再用原生输入框）
+  responses.pick = items => items.find(i => i.act === 'directRoot');
+  await cmd('termuxFileBridge.openSettings');
+  responses.pick = null;
+  const fpl30 = calls.panels.filter(p => p.id === 'termuxFileBridgeFolder').pop();
+  await fpl30._msgCb({ type: 'ready' });
+  ok('S30 设置菜单直连落点 → 面板弹 openDirect', calls.webviewPosts.some(p => p.type === 'openDirect'));
+  let e30 = calls.webviewPosts.filter(p => p.type === 'error').length;
+  await fpl30._msgCb({ type: 'setDirect', value: '~/outside-direct' });
+  let err30 = calls.webviewPosts.filter(p => p.type === 'error').pop();
+  ok('S30 存储外直连落点被拒且不关弹层', calls.webviewPosts.filter(p => p.type === 'error').length === e30 + 1 && String(err30.msg).includes('必须位于手机共享存储') && configStore['directRoot'] === undefined && calls.webviewPosts[calls.webviewPosts.length - 1].type === 'error');
+  let n30 = calls.webviewPosts.length;
+  await fpl30._msgCb({ type: 'setDirect', value: '~/storage/shared/Code2' });
+  ok('S30 直连落点可改', configStore['directRoot'] === '~/storage/shared/Code2' && calls.webviewPosts.slice(n30).some(p => p.type === 'ovClose') && calls.webviewPosts.slice(n30).some(p => p.type === 'toast'));
+  fpl30.dispose(); calls.webviewMsgCb = calls.panels.find(p => p.id === 'termuxFileBridgeManager')._msgCb;
+  configStore['directRoot'] = '~/storage/shared/Code';
+  responses.pick = items => items.find(i => i.act === 'ui');
+  await cmd('termuxFileBridge.openSettings');
+  ok('S30 设置页入口', calls.exec.includes('workbench.action.openSettings'));
+  responses.pick = items => items.find(i => i.act === 'manager');
+  await cmd('termuxFileBridge.openSettings');
+  ok('S30 菜单开面板复用 reveal', calls.reveals >= 1);
+  responses.pick = null; responses.input = undefined;
+
+  // S31 面板其余操作：打开/覆盖确认/取消删除/更新镜像/复制路径
+  await calls.webviewMsgCb({ type: 'open', path: path.join(mir, 'a.txt') });
+  ok('S31 打开文件进编辑器', calls.opened.includes(path.join(mir, 'a.txt')));
+  write(path.join(SHARED, 'dup.txt'), 'phone-version');
+  write(path.join(proj, 'dup.txt'), 'ws-version');
+  await calls.webviewMsgCb({ type: 'copyIn', path: path.join(SHARED, 'dup.txt') });
+  ok('S31 拷入覆盖先弹面板内确认弹层（不覆盖）', lastConfirm() && lastConfirm().confirmType === 'copyIn' && read(path.join(proj, 'dup.txt')) === 'ws-version');
+  await calls.webviewMsgCb({ type: 'copyIn', path: path.join(SHARED, 'dup.txt'), confirmed: true });
+  ok('S31 拷入覆盖确认生效', read(path.join(proj, 'dup.txt')) === 'phone-version');
+  write(path.join(SHARED, 'dup.txt'), 'phone-2');
+  await calls.webviewMsgCb({ type: 'copyIn', path: path.join(SHARED, 'dup.txt') });
+  ok('S31 取消覆盖保持原文件', read(path.join(proj, 'dup.txt')) === 'phone-version' && lastConfirm().confirmType === 'copyIn');
+  await calls.webviewMsgCb({ type: 'del', path: path.join(SHARED, 'dup.txt') });
+  ok('S31 取消删除保留文件', fs.existsSync(path.join(SHARED, 'dup.txt')) && lastConfirm().confirmType === 'del');
+  await calls.webviewMsgCb({ type: 'sync' });
+  ok('S31 面板更新镜像按钮', calls.webviewPosts.some(p => p.type === 'toast' && p.msg === '镜像已更新'));
+  await calls.webviewMsgCb({ type: 'copypath', path: SHARED });
+  ok('S31 复制当前路径', calls.clipboard === SHARED);
+
+  // S32 新建文件夹名防穿越
+  await calls.webviewMsgCb({ type: 'mkdir', path: SHARED, name: '../evil' });
+  ok('S32 穿越名被拒', !fs.existsSync(path.join(HOME, 'storage', 'evil')) && calls.webviewPosts.some(p => p.type === 'error' && p.msg.includes('文件夹名')));
+  await calls.webviewMsgCb({ type: 'mkdir', path: SHARED, name: 'ok-dir' });
+  ok('S32 正常名仍可建', fs.existsSync(path.join(SHARED, 'ok-dir')));
+
+  // S33 自定义排除与列表排序
+  configStore['exclude'] = ['.git', 'node_modules', 'skipme'];
+  write(path.join(proj, 'skipme', 's.txt'), 's');
+  await cmd('termuxFileBridge.syncNow');
+  ok('S33 自定义排除生效', !fs.existsSync(path.join(mir, 'skipme')));
+  configStore['exclude'] = ['.git', 'node_modules'];
+  const ent33 = calls.webviewPosts.filter(p => p.type === 'entries').pop();
+  ok('S33 目录优先排序', ent33.items.every((it, i) => i === 0 || !it.isDir || ent33.items[i - 1].isDir));
+
+  // S34-S42 Git 仓库可视化面板（本地 bare 仓库充当远程，真跑网络操作逻辑）
+  const hasGit34 = (() => { try { execSync('git --version', { stdio: 'ignore' }); return true; } catch { return false; } })();
+  if (hasGit34) {
+    execSync(`git -C "${proj}" config user.email t@t.local`);
+    execSync(`git -C "${proj}" config user.name Tester`);
+    const bare = path.join(HOME, 'remote.git');
+    execSync(`git init --bare -q "${bare}"`);
+    execSync(`git -C "${proj}" remote add origin "${bare}"`);
+    setWs(proj);
+    await cmd('termuxFileBridge.openGitPanel');
+    ok('S34 Git 面板创建', calls.panels.some(p => p.id === 'termuxFileBridgeGit'));
+    await calls.webviewMsgCb({ type: 'ready' });
+    await sleep(500); // 等自动连通测试回包
+    let gs = calls.webviewPosts.filter(p => p.type === 'gitState').pop();
+    ok('S34 状态含远程与仓库名', gs.isRepo === true && gs.remote && gs.remote.url === bare && gs.repoName === 'remote');
+    ok('S34 分支与无上游状态', typeof gs.branch === 'string' && gs.branch.length > 0 && gs.ahead === null);
+    const conn34 = calls.webviewPosts.filter(p => p.type === 'conn').pop();
+    ok('S34 连通测试通过', !!conn34 && conn34.ok === true);
+
+    // S35 暂存+提交反映到 HEAD 与 log
+    write(path.join(proj, 'g.txt'), 'g1');
+    await calls.webviewMsgCb({ type: 'op', op: 'add' });
+    await calls.webviewMsgCb({ type: 'op', op: 'commit', message: 'first commit' });
+    gs = calls.webviewPosts.filter(p => p.type === 'gitState').pop();
+    ok('S35 提交反映到 HEAD 与 log', gs.head && gs.head.subject === 'first commit' && gs.log.length === 1);
+
+    // S36 push 设上游 + pull 快进
+    await calls.webviewMsgCb({ type: 'op', op: 'push' });
+    gs = calls.webviewPosts.filter(p => p.type === 'gitState').pop();
+    ok('S36 push 后领先落后归零', gs.ahead === 0 && gs.behind === 0);
+    await calls.webviewMsgCb({ type: 'op', op: 'pull' });
+    ok('S36 pull 快进成功', calls.webviewPosts.some(p => p.type === 'toast' && String(p.msg).includes('pull 完成')));
+
+    // S37 新分支与点击切换
+    await calls.webviewMsgCb({ type: 'op', op: 'branchNew', name: 'dev' });
+    gs = calls.webviewPosts.filter(p => p.type === 'gitState').pop();
+    ok('S37 新分支创建并切换', gs.branch === 'dev' && gs.branches.includes('dev'));
+    await calls.webviewMsgCb({ type: 'op', op: 'checkout', name: gs.branches.find(b => b !== 'dev') });
+    gs = calls.webviewPosts.filter(p => p.type === 'gitState').pop();
+    ok('S37 分支芯片点击切回', gs.branch !== 'dev');
+
+    // S38 远程 URL 可改
+    const bare2 = path.join(HOME, 'remote2.git');
+    execSync(`git init --bare -q "${bare2}"`);
+    await calls.webviewMsgCb({ type: 'op', op: 'remoteSet', url: bare2 });
+    gs = calls.webviewPosts.filter(p => p.type === 'gitState').pop();
+    ok('S38 远程改后仓库名跟随', gs.remote.url === bare2 && gs.repoName === 'remote2');
+
+    // S39 改动列表与 diff 视图
+    write(path.join(proj, 'g.txt'), 'g2-changed');
+    await calls.webviewMsgCb({ type: 'refresh' });
+    gs = calls.webviewPosts.filter(p => p.type === 'gitState').pop();
+    ok('S39 改动列表含 g.txt 且未暂存位保留', gs.status.some(f => f.path === 'g.txt' && f.xy === ' M'));
+    await calls.webviewMsgCb({ type: 'op', op: 'diff', path: 'g.txt' });
+    const dv39 = calls.webviewPosts.filter(p => p.type === 'diffView').pop();
+    ok('S39 diff 视图含改动内容', !!dv39 && dv39.text.includes('g2-changed'));
+
+    // S40 stash 与恢复
+    await calls.webviewMsgCb({ type: 'op', op: 'stash' });
+    gs = calls.webviewPosts.filter(p => p.type === 'gitState').pop();
+    ok('S40 stash 后工作区干净', gs.status.length === 0 && gs.stash.length === 1);
+    await calls.webviewMsgCb({ type: 'op', op: 'stashPop' });
+    gs = calls.webviewPosts.filter(p => p.type === 'gitState').pop();
+    ok('S40 stash pop 恢复改动', gs.status.some(f => f.path === 'g.txt'));
+
+    // S41 克隆落盘并提示打开
+    responses.info = '打开';
+    await calls.webviewMsgCb({ type: 'op', op: 'clone', url: bare, dest: path.join(HOME, 'cloned') });
+    responses.info = undefined;
+    ok('S41 克隆落盘并提示打开', fs.existsSync(path.join(HOME, 'cloned', '.git')) && calls.exec.includes('vscode.openFolder'));
+
+    // S42 状态栏第三按钮纯图标且相邻
+    const barG = calls.statusItems.find(s => s.command === 'termuxFileBridge.openGitPanel');
+    ok('S42 Git 按钮纯图标相邻', !!barG && barG.text === '$(git-branch)' && Math.abs(barG.prio - 99) === 1);
+  }
+
+  // S43-S50 AI 模型切换面板（cc-switch 机制：改写 ~/.claude/settings.json env）
+  await cmd('termuxFileBridge.openAiPanel');
+  ok('S43 AI 面板创建', calls.panels.some(p => p.id === 'termuxFileBridgeAi'));
+  await calls.webviewMsgCb({ type: 'ready' });
+  let as = calls.webviewPosts.filter(p => p.type === 'aiState').pop();
+  ok('S43 预置供应商齐全', as.providers.some(p => p.id === 'deepseek') && as.providers.some(p => p.id === 'kimi') && as.active === null);
+  await calls.webviewMsgCb({ type: 'op', op: 'apply', id: 'kimi', model: 'kimi-k3[1m]' });
+  ok('S44 无密钥_apply 被拒', calls.webviewPosts.some(p => p.type === 'error' && String(p.msg).includes('请先为')));
+  await calls.webviewMsgCb({ type: 'op', op: 'setKey', id: 'deepseek', key: 'sk-test-deepseek-123456' });
+  await calls.webviewMsgCb({ type: 'op', op: 'apply', id: 'deepseek', model: 'deepseek-v4-pro' });
+  const sf = path.join(HOME, '.claude', 'settings.json');
+  let sj = JSON.parse(read(sf));
+  ok('S44 env 写入正确', sj.env.ANTHROPIC_BASE_URL === 'https://api.deepseek.com/anthropic' && sj.env.ANTHROPIC_MODEL === 'deepseek-v4-pro' && sj.env.ANTHROPIC_AUTH_TOKEN === 'sk-test-deepseek-123456');
+  as = calls.webviewPosts.filter(p => p.type === 'aiState').pop();
+  ok('S44 激活态跟随', as.active && as.active.base === 'https://api.deepseek.com/anthropic' && as.active.model === 'deepseek-v4-pro');
+  await calls.webviewMsgCb({ type: 'op', op: 'apply', id: 'deepseek', model: 'deepseek-flash' });
+  sj = JSON.parse(read(sf));
+  ok('S45 模型芯片一键换', sj.env.ANTHROPIC_MODEL === 'deepseek-flash' && sj.env.ANTHROPIC_SMALL_FAST_MODEL === 'deepseek-flash');
+  await calls.webviewMsgCb({ type: 'op', op: 'setKey', id: 'kimi', key: 'sk-test-kimi-abcdef' });
+  await calls.webviewMsgCb({ type: 'op', op: 'apply', id: 'kimi', model: 'kimi-k3[1m]' });
+  sj = JSON.parse(read(sf));
+  ok('S46 供应商一键换', sj.env.ANTHROPIC_BASE_URL === 'https://api.moonshot.cn/anthropic' && sj.env.ANTHROPIC_MODEL === 'kimi-k3[1m]');
+  await calls.webviewMsgCb({ type: 'op', op: 'addCustom', fields: { name: 'MyProxy', base: 'https://proxy.example.com/anthropic', models: 'p-pro,p-flash' } });
+  as = calls.webviewPosts.filter(p => p.type === 'aiState').pop();
+  const cust = as.providers.find(p => p.custom);
+  ok('S47 自定义供应商可加', !!cust && cust.name === 'MyProxy' && cust.models.length === 2);
+  sj = JSON.parse(read(sf)); sj.foo = 1; sj.env.OTHER = 'x';
+  fs.writeFileSync(sf, JSON.stringify(sj));
+  await calls.webviewMsgCb({ type: 'op', op: 'apply', id: 'deepseek', model: 'deepseek-v4-pro' });
+  sj = JSON.parse(read(sf));
+  ok('S48 合并不毁无关字段', sj.foo === 1 && sj.env.OTHER === 'x' && sj.env.ANTHROPIC_MODEL === 'deepseek-v4-pro');
+  await calls.webviewMsgCb({ type: 'op', op: 'test', id: 'deepseek' });
+  const conn49 = calls.webviewPosts.filter(p => p.type === 'conn' && p.id === 'deepseek').pop();
+  ok('S49 假密钥连通判失败', !!conn49 && conn49.ok === false);
+  const barA2 = calls.statusItems.find(s => s.command === 'termuxFileBridge.openAiPanel');
+  ok('S50 AI 按钮纯图标相邻', !!barA2 && barA2.text === '$(zap)' && Math.abs(barA2.prio - 98) === 1);
+
+  // S51-S58 预设参数（上下文k/思考/输出/超时）与全自定义
+  as = calls.webviewPosts.filter(p => p.type === 'aiState').pop();
+  ok('S51 预设分类与参数齐全', as.providers.length >= 8 && as.providers.every(p => p.category && p.models.every(m => m.contextK > 0 && m.thinking && m.maxOutput > 0)));
+  await calls.webviewMsgCb({ type: 'op', op: 'apply', id: 'deepseek', model: 'deepseek-v4-pro' });
+  sj = JSON.parse(read(sf));
+  ok('S52 上下文/思考/输出/超时写入JSON', sj.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS === '262144' && sj.env.MAX_THINKING_TOKENS === '31999' && sj.env.CLAUDE_CODE_EFFORT_LEVEL === 'high' && sj.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS === '64000' && sj.env.API_TIMEOUT_MS === '600000');
+  await calls.webviewMsgCb({ type: 'op', op: 'apply', id: 'deepseek', model: 'deepseek-flash' });
+  sj = JSON.parse(read(sf));
+  ok('S53 思考off写0并清effort', sj.env.MAX_THINKING_TOKENS === '0' && sj.env.CLAUDE_CODE_EFFORT_LEVEL === undefined);
+  await calls.webviewMsgCb({ type: 'op', op: 'apply', id: 'kimi', model: 'kimi-k3[1m]' });
+  sj = JSON.parse(read(sf));
+  ok('S54 1M上下文档位', sj.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS === '1024000');
+  await calls.webviewMsgCb({ type: 'op', op: 'edit', id: 'deepseek', fields: { name: 'MyDS', base: 'https://ds.example.com/anthropic', models: 'm1:64:low:8000', timeoutMs: '300000' } });
+  as = calls.webviewPosts.filter(p => p.type === 'aiState').pop();
+  const eds = as.providers.find(p => p.id === 'deepseek');
+  ok('S55 预设可编辑', eds.name === 'MyDS' && eds.base === 'https://ds.example.com/anthropic' && eds.models[0].contextK === 64);
+  await calls.webviewMsgCb({ type: 'op', op: 'apply', id: 'deepseek', model: 'm1' });
+  sj = JSON.parse(read(sf));
+  ok('S55 编辑后apply用新参数', sj.env.ANTHROPIC_BASE_URL === 'https://ds.example.com/anthropic' && sj.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS === '65536' && sj.env.API_TIMEOUT_MS === '300000');
+  await calls.webviewMsgCb({ type: 'op', op: 'remove', id: 'glm' });
+  as = calls.webviewPosts.filter(p => p.type === 'aiState').pop();
+  ok('S56 预设可删除', !as.providers.some(p => p.id === 'glm'));
+  await calls.webviewMsgCb({ type: 'op', op: 'restore' });
+  as = calls.webviewPosts.filter(p => p.type === 'aiState').pop();
+  ok('S56 可恢复且编辑清空', as.providers.some(p => p.id === 'glm') && as.providers.find(p => p.id === 'deepseek').name === 'DeepSeek');
+  responses.pick = items => items.find(i => i.label === 'low');
+  await calls.webviewMsgCb({ type: 'op', op: 'think', id: 'deepseek' });
+  responses.pick = null;
+  await calls.webviewMsgCb({ type: 'op', op: 'apply', id: 'deepseek', model: 'deepseek-v4-pro' });
+  sj = JSON.parse(read(sf));
+  ok('S57 思考强度覆盖生效', sj.env.MAX_THINKING_TOKENS === '4096' && sj.env.CLAUDE_CODE_EFFORT_LEVEL === 'low');
+  await calls.webviewMsgCb({ type: 'op', op: 'addCustom', fields: { name: 'SpecCo', base: 'https://spec.example.com/anthropic', models: 'a:512:high:64000,b:32:off:4000' } });
+  as = calls.webviewPosts.filter(p => p.type === 'aiState').pop();
+  const sc = as.providers.find(p => p.name === 'SpecCo');
+  ok('S58 自定义模型参数解析', !!sc && sc.models[0].contextK === 512 && sc.models[1].thinking === 'off' && sc.models[1].maxOutput === 4000);
+
+// S59-S64 工作区管理面板（原可视化选文件夹升级）+ 输入防失焦取消
+  await cmd('termuxFileBridge.openFolderPicker');
+  ok('S59 工作区管理面板创建', calls.panels.some(p => p.id === 'termuxFileBridgeFolder') && calls.panels.filter(p => p.id === 'termuxFileBridgeFolder').pop().webview.html.includes('工作区管理'));
+  await calls.webviewMsgCb({ type: 'ready' });
+  let ps = calls.webviewPosts.filter(p => p.type === 'pickState').pop();
+  ok('S59 默认工作区目录与简洁面包屑', ps.view === 'workspace' && ps.cwd === path.join(HOMER, 'projects') && ps.crumbs[0].label === '工作区' && ps.dirs.includes('demo'));
+  await calls.webviewMsgCb({ type: 'list', view: 'browse', path: SHARED });
+  ps = calls.webviewPosts.filter(p => p.type === 'pickState').pop();
+  ok('S60 可浏览手机存储且短标签', ps.view === 'browse' && ps.dirs.includes('CodeMirror') && ps.crumbs[0].label === '内部存储' && ps.crumbs.every(c => !c.label.includes('/data/')));
+  await calls.webviewMsgCb({ type: 'open', view: 'workspace', path: path.join(HOME, 'projects', 'demo') });
+  const oa = calls.execArgs.filter(x => x.id === 'vscode.openFolder').pop();
+  ok('S61 一键打开为工作区', !!oa && oa.args[0].fsPath === path.join(HOMER, 'projects', 'demo'));
+  const errN62 = calls.webviewPosts.filter(p => p.type === 'error').length;
+  await calls.webviewMsgCb({ type: 'list', view: 'workspace', path: '/etc' });
+  ok('S62 越界被拒', calls.webviewPosts.filter(p => p.type === 'error').length === errN62 + 1 && String(calls.webviewPosts.filter(p => p.type === 'error').pop().msg).includes('越界'));
+  await calls.webviewMsgCb({ type: 'up', view: 'browse', path: path.join(SHARED, 'CodeMirror') });
+  ps = calls.webviewPosts.filter(p => p.type === 'pickState').pop();
+  ok('S63 浏览模式上级回存储根', ps.view === 'browse' && ps.cwd === SHARED);
+  const src64 = fs.readFileSync(path.join(__dirname, 'extension.js'), 'utf8');
+  ok('S64 选择列表全防失焦取消（v0.10.1 已无 showInputBox）', (src64.match(/ignoreFocusOut: true/g) || []).length >= 8 && !/showInputBox/.test(src64));
+  const barF = calls.statusItems.find(s => s.command === 'termuxFileBridge.openFolderPicker');
+  ok('S64 选文件夹按钮纯图标相邻', !!barF && barF.text === '$(folder-opened)' && Math.abs(barF.prio - 97) === 1);
+
+
+// ================================================================
+  // v0.8.0：三应用模型切换（Claude Code / Codex / Gemini CLI）+ 审计修复回归
+  // ================================================================
+  const panelOf = id => calls.panels.filter(p => p.id === id).pop();
+  const sendTo = async (id, msg) => { const p = panelOf(id); assert.ok(p && p._msgCb, 'panel missing: ' + id); await p._msgCb(msg); };
+  const lastPost = (type, pred) => calls.webviewPosts.filter(p => p.type === type && (!pred || pred(p))).pop();
+  const errPosts = () => calls.webviewPosts.filter(p => p.type === 'error');
+
+  // S65 三应用 Tab：切到 Codex / Gemini，各自预设与参数
+  await sendTo('termuxFileBridgeAi', { type: 'app', app: 'codex' });
+  let cs = lastPost('aiState');
+  ok('S65 三应用 Tab 存在', cs.app === 'codex' && cs.apps.map(a => a.id).join(',') === 'claude,codex,gemini');
+  ok('S65 Codex 预设齐全', cs.providers.some(p => p.id === 'deepseek') && cs.providers.some(p => p.id === 'kimi') && cs.providers.some(p => p.id === 'openai' && p.official) && cs.active === null);
+  ok('S65 Codex 模型参数齐全', cs.providers.every(p => p.models.length > 0 && p.models.every(m => m.contextK > 0 && m.thinking)));
+  await sendTo('termuxFileBridgeAi', { type: 'app', app: 'gemini' });
+  cs = lastPost('aiState');
+  ok('S65 Gemini 预设齐全', cs.app === 'gemini' && cs.providers.some(p => p.id === 'google' && p.official) && cs.providers.some(p => p.id === 'aistudio') && cs.providers.some(p => p.id === 'openrouter'));
+
+  // S66 Codex 一键切换：只改关键字段，保留注释 / MCP / 自建表 / auth.json
+  const codexDir = path.join(HOME, '.codex');
+  const codexCfg = path.join(codexDir, 'config.toml');
+  const codexAuth = path.join(codexDir, 'auth.json');
+  const origToml = [
+    '# Codex 配置（用户注释）',
+    'model = "old-model"',
+    'model_reasoning_effort = "low"',
+    '',
+    '# MCP 服务',
+    '[mcp_servers.fetch]',
+    'command = "uvx"',
+    'args = ["mcp-server-fetch"]',
+    '',
+    '# 用户自建供应商',
+    '[model_providers.myown]',
+    'name = "MyOwn"',
+    'base_url = "https://myown.example.com/v1"',
+    'wire_api = "responses"',
+    ''
+  ].join('\n');
+  write(codexCfg, origToml);
+  write(codexAuth, '{"OPENAI_API_KEY":"chatgpt-login-token-keep"}');
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'codex', id: 'deepseek', model: 'deepseek-flash' });
+  let ct = read(codexCfg);
+  ok('S66 Codex 关键字段写入', /^model_provider = "custom"$/m.test(ct) && /^model = "deepseek-flash"$/m.test(ct) && /^model_reasoning_effort = "high"$/m.test(ct) && /^model_context_window = 1048576$/m.test(ct));
+  ok('S66 Codex custom 表含端点/协议/密钥', ct.includes('[model_providers.custom]') && ct.includes('base_url = "https://api.deepseek.com"') && ct.includes('wire_api = "responses"') && ct.includes('experimental_bearer_token = "sk-test-deepseek-123456"'));
+  ok('S66 Codex 保留注释/MCP/自建表', ct.includes('# Codex 配置（用户注释）') && ct.includes('# MCP 服务') && ct.includes('[mcp_servers.fetch]') && ct.includes('command = "uvx"') && ct.includes('[model_providers.myown]') && ct.includes('https://myown.example.com/v1'));
+  ok('S66 Codex 不碰 auth.json', read(codexAuth) === '{"OPENAI_API_KEY":"chatgpt-login-token-keep"}');
+  cs = lastPost('aiState');
+  ok('S66 Codex 激活态从配置反推', cs.app === 'codex' && cs.active && cs.active.base === 'https://api.deepseek.com' && cs.active.model === 'deepseek-flash' && cs.activeId === 'deepseek');
+
+  // S67 Codex 换供应商：custom 表覆盖不重复、旧密钥消失
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'setKey', app: 'codex', id: 'kimi', key: 'sk-test-kimi-codex-9999' });
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'codex', id: 'kimi', model: 'kimi-for-coding' });
+  ct = read(codexCfg);
+  ok('S67 Codex 覆盖 custom 表', (ct.match(/\[model_providers\.custom\]/g) || []).length === 1 && ct.includes('base_url = "https://api.moonshot.cn/v1"') && ct.includes('experimental_bearer_token = "sk-test-kimi-codex-9999"') && !ct.includes('sk-test-deepseek-123456'));
+  ok('S67 Codex 切后其它表仍在', ct.includes('[mcp_servers.fetch]') && ct.includes('[model_providers.myown]') && /^model = "kimi-for-coding"$/m.test(ct) && /^model_context_window = 262144$/m.test(ct));
+
+  // S68 Codex 切官方登录态：移除路由与密钥行，不动 auth.json
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'codex', id: 'openai', model: 'gpt-5.6-sol' });
+  ct = read(codexCfg);
+  ok('S68 Codex 官方登录态', !/^\s*model_provider\s*=/m.test(ct) && /^model = "gpt-5\.6-sol"$/m.test(ct) && !ct.includes('experimental_bearer_token') && ct.includes('[model_providers.custom]'));
+  ok('S68 Codex 官方不改 auth.json', read(codexAuth).includes('chatgpt-login-token-keep'));
+  cs = lastPost('aiState');
+  ok('S68 Codex 官方激活态', cs.active && cs.active.official === true && cs.activeId === 'openai');
+
+  // S69 Codex 坏 TOML 拒写；修复后可写
+  const badToml = 'model = "oops"\n[broken\n';
+  write(codexCfg, badToml);
+  const errN69 = errPosts().length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'codex', id: 'deepseek', model: 'deepseek-flash' });
+  ok('S69 Codex 坏 TOML 拒写', read(codexCfg) === badToml && errPosts().length === errN69 + 1 && String(lastPost('error').msg).includes('TOML'));
+  // S69b 非法键值行（非 key = value）同样拒写
+  const badToml2 = 'THIS IS NOT = = TOML [[[\nmodel = "x"\n';
+  write(codexCfg, badToml2);
+  const errN69b = errPosts().length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'codex', id: 'deepseek', model: 'deepseek-flash' });
+  ok('S69b Codex 非法键值行拒写', read(codexCfg) === badToml2 && errPosts().length === errN69b + 1 && String(lastPost('error').msg).includes('TOML'));
+  write(codexCfg, origToml);
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'codex', id: 'deepseek', model: 'deepseek-flash' });
+  ok('S69 Codex 恢复后可写', read(codexCfg).includes('experimental_bearer_token = "sk-test-deepseek-123456"') && /^model_reasoning_effort = "high"$/m.test(read(codexCfg)));
+
+  // S70 Codex 自定义供应商（wire_api=chat）增 / 设密钥 / 应用 / 删
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'addCustom', app: 'codex', fields: { name: 'MyCodex', base: 'https://codex.example.com/v1', wireApi: 'chat', models: 'm-a:128:medium:32000,m-b:64:low:32000', timeoutMs: '450000' } });
+  cs = lastPost('aiState');
+  const cc70 = cs.providers.find(p => p.name === 'MyCodex');
+  ok('S70 Codex 自定义供应商可加', !!cc70 && cc70.custom && cc70.wireApi === 'chat' && cc70.models.length === 2 && cc70.models[0].contextK === 128 && cc70.timeoutMs === 450000);
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'setKey', app: 'codex', id: cc70.id, key: 'sk-codex-custom-key' });
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'codex', id: cc70.id, model: 'm-a' });
+  ct = read(codexCfg);
+  ok('S70 Codex 自定义 apply 生效', ct.includes('base_url = "https://codex.example.com/v1"') && ct.includes('wire_api = "chat"') && /^model_reasoning_effort = "medium"$/m.test(ct) && /^model_context_window = 131072$/m.test(ct) && ct.includes('experimental_bearer_token = "sk-codex-custom-key"'));
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'remove', app: 'codex', id: cc70.id });
+  cs = lastPost('aiState');
+  ok('S70 Codex 自定义可删', !cs.providers.some(p => p.name === 'MyCodex'));
+
+  // S71 Gemini 一键切换：.env 行级 merge（保留注释/用户变量）+ settings.json 只改关键字段
+  const gemDir = path.join(HOME, '.gemini');
+  const gemEnv = path.join(gemDir, '.env'), gemSet = path.join(gemDir, 'settings.json');
+  write(gemEnv, ['# 我的 Gemini 配置', 'GEMINI_SANDBOX=docker', 'DEBUG=1', 'GEMINI_API_KEY=old-key', 'GOOGLE_GEMINI_BASE_URL=https://old.example.com', ''].join('\n'));
+  write(gemSet, JSON.stringify({ mcpServers: { fetch: { command: 'uvx', args: ['mcp-server-fetch'] } }, model: { compressionThreshold: 0.7, name: 'old-model' }, security: { auth: { selectedType: 'oauth-personal', useExternal: true } }, ui: { theme: 'Default' } }, null, 2));
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'setKey', app: 'gemini', id: 'openrouter', key: 'sk-or-test-12345678' });
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'gemini', id: 'openrouter', model: 'gemini-3.8-flash' });
+  let ge = read(gemEnv);
+  ok('S71 Gemini .env 清旧写新', ge.includes('GEMINI_API_KEY=sk-or-test-12345678') && ge.includes('GEMINI_MODEL=gemini-3.8-flash') && ge.includes('GOOGLE_GEMINI_BASE_URL=https://openrouter.ai/api') && !ge.includes('old-key') && !ge.includes('old.example.com'));
+  ok('S71 Gemini .env 保留注释与用户变量', ge.includes('# 我的 Gemini 配置') && ge.includes('GEMINI_SANDBOX=docker') && ge.includes('DEBUG=1'));
+  let gs = JSON.parse(read(gemSet));
+  ok('S71 Gemini settings.json 只改关键字段', gs.security.auth.selectedType === 'gemini-api-key' && gs.security.auth.useExternal === true && gs.model.name === 'gemini-3.8-flash' && gs.model.compressionThreshold === 0.7 && gs.mcpServers.fetch.command === 'uvx' && gs.ui.theme === 'Default');
+  cs = lastPost('aiState');
+  ok('S71 Gemini 激活态', cs.active && cs.active.base === 'https://openrouter.ai/api' && cs.activeId === 'openrouter');
+
+  // S72 Gemini 切官方 OAuth：清托管行、selectedType=oauth-personal
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'gemini', id: 'google', model: 'gemini-3.8-flash' });
+  ge = read(gemEnv);
+  ok('S72 Gemini 官方清托管行', !/^GEMINI_API_KEY=/m.test(ge) && !/^GOOGLE_GEMINI_BASE_URL=/m.test(ge) && !/^GEMINI_MODEL=/m.test(ge) && ge.includes('DEBUG=1') && ge.includes('# 我的 Gemini 配置'));
+  gs = JSON.parse(read(gemSet));
+  ok('S72 Gemini 官方 selectedType', gs.security.auth.selectedType === 'oauth-personal' && gs.model.name === 'gemini-3.8-flash' && gs.mcpServers && gs.ui.theme === 'Default');
+  cs = lastPost('aiState');
+  ok('S72 Gemini 官方激活态', cs.activeId === 'google' && cs.active.auth === 'oauth-personal');
+
+  // S73 Gemini AI Studio（无 base = Google 官方端点）+ 坏 JSON 拒写
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'setKey', app: 'gemini', id: 'aistudio', key: 'sk-aistudio-key-1234' });
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'gemini', id: 'aistudio', model: 'gemini-4-carbon' });
+  ge = read(gemEnv);
+  ok('S73 Gemini AI Studio 无 base 行', ge.includes('GEMINI_API_KEY=sk-aistudio-key-1234') && ge.includes('GEMINI_MODEL=gemini-4-carbon') && !/^GOOGLE_GEMINI_BASE_URL=/m.test(ge));
+  const goodSet = read(gemSet);
+  write(gemSet, '{oops');
+  const errN73 = errPosts().length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'gemini', id: 'openrouter', model: 'gemini-3.8-flash' });
+  ok('S73 Gemini 坏 JSON 拒写', read(gemSet) === '{oops' && read(gemEnv) === ge && errPosts().length === errN73 + 1 && String(lastPost('error').msg).includes('JSON'));
+  write(gemSet, goodSet);
+
+  // S74 入口：三个直达命令 + 设置菜单 + 快捷菜单 + quickSwitchAi 三步切换
+  await cmd('termuxFileBridge.openAiCodex'); await sleep(40);
+  cs = lastPost('aiState');
+  ok('S74 openAiCodex 直达 Codex Tab', cs.app === 'codex');
+  await cmd('termuxFileBridge.openAiClaude'); await sleep(40);
+  cs = lastPost('aiState');
+  ok('S74 openAiClaude 直达 Claude Tab', cs.app === 'claude');
+  await cmd('termuxFileBridge.openAiGemini'); await sleep(40);
+  cs = lastPost('aiState');
+  ok('S74 openAiGemini 直达 Gemini Tab', cs.app === 'gemini');
+  let qsteps = [];
+  qsteps = [items => items.find(i => i.id === 'codex'), items => items.find(i => i.id === 'kimi'), items => items.find(i => i.model === 'kimi-for-coding')];
+  responses.pick = items => { const f = qsteps.shift(); return f ? f(items) : undefined; };
+  await cmd('termuxFileBridge.quickSwitchAi');
+  responses.pick = null;
+  ct = read(codexCfg);
+  ok('S74 quickSwitchAi 三步切换', ct.includes('base_url = "https://api.moonshot.cn/v1"') && /^model = "kimi-for-coding"$/m.test(ct) && calls.info.some(m => String(m).includes('已切换') && String(m).includes('Kimi')));
+  responses.pick = items => items.find(i => i.act === 'aiCodex');
+  await cmd('termuxFileBridge.openSettings'); await sleep(40);
+  cs = lastPost('aiState');
+  ok('S74 设置菜单 AI 直达入口', cs.app === 'codex');
+  let msteps = 0;
+  qsteps = [items => items.find(i => i.id === 'claude'), items => items.find(i => i.id === 'deepseek'), items => items.find(i => i.model === 'deepseek-v4-pro')];
+  responses.pick = items => {
+    if (items.some(i => i.act)) return items.find(i => i.act === 'aiQuick');
+    const f = qsteps.shift(); return f ? f(items) : undefined;
+  };
+  await cmd('termuxFileBridge.openSettings');
+  responses.pick = null;
+  sj = JSON.parse(read(sf));
+  ok('S74 设置菜单 quickSwitch 可用', sj.env.ANTHROPIC_BASE_URL === 'https://api.deepseek.com/anthropic' && sj.env.ANTHROPIC_MODEL === 'deepseek-v4-pro');
+  responses.pick = items => items.find(i => i.cmd === 'termuxFileBridge.quickSwitchAi');
+  await cmd('termuxFileBridge.menu');
+  responses.pick = null;
+  ok('S74 快捷菜单含 AI 一键切换', calls.exec.includes('termuxFileBridge.quickSwitchAi'));
+
+  // S75 首写备份 + 密钥不回显明文
+  const bdir = path.join(HOME, '.termux-file-bridge', 'backups', 'ai-first-write');
+  const bfiles = fs.existsSync(bdir) ? fs.readdirSync(bdir) : [];
+  const baks = bfiles.filter(f => f.endsWith('.bak'));
+  ok('S75 已存在配置首写前已备份', baks.length >= 3 && bfiles.some(f => f.endsWith('.source')));
+  const codexBak = baks.find(f => f.startsWith('config.toml.'));
+  ok('S75 备份为最早原件', !!codexBak && read(path.join(bdir, codexBak)) === origToml);
+  cs = lastPost('aiState');
+  ok('S75 密钥不回显明文', !JSON.stringify(calls.webviewPosts.filter(p => p.type === 'aiState')).includes('sk-test-deepseek-123456') && cs.providers.find(p => p.id === 'deepseek').keyMask.includes('…'));
+
+  // S76 连通测试（Codex 端点）与无密钥拒绝
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'test', app: 'codex', id: 'deepseek' });
+  const cc76 = lastPost('conn', p => p.app === 'codex');
+  ok('S76 Codex 假密钥连通判失败', !!cc76 && cc76.ok === false);
+  const errN76 = errPosts().length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'codex', id: 'glm', model: 'glm-5.3' });
+  ok('S76 Codex 无密钥 apply 被拒', errPosts().length === errN76 + 1 && String(lastPost('error').msg).includes('请先为'));
+
+  // S77 文件管理修复：别名存储根不可删 / 逃逸 symlink 下新建路径被拒
+  const errN77 = errPosts().length;
+  await sendTo('termuxFileBridgeManager', { type: 'del', path: path.join(HOME, 'alias-shared') });
+  ok('S77 别名存储根拒删', fs.existsSync(SHARED) && errPosts().length === errN77 + 1 && String(lastPost('error').msg).includes('存储根'));
+  let madeEsc = false;
+  try { fs.symlinkSync(HOME, path.join(SHARED, 'esc-home'), 'dir'); madeEsc = true; } catch (e) {}
+  if (madeEsc) {
+    const errN77b = errPosts().length;
+    await sendTo('termuxFileBridgeManager', { type: 'list', path: path.join(SHARED, 'esc-home', 'nonexistent') });
+    ok('S77 逃逸 symlink 下路径被拒', errPosts().length === errN77b + 1 && String(lastPost('error').msg).includes('越界'));
+    const errN77c = errPosts().length;
+    await sendTo('termuxFileBridgeManager', { type: 'mkdir', path: path.join(SHARED, 'esc-home', 'not-there') });
+    ok('S77 逃逸 symlink 下 mkdir 被拒', errPosts().length === errN77c + 1 && !fs.existsSync(path.join(HOME, 'not-there')));
+    fs.unlinkSync(path.join(SHARED, 'esc-home'));
+  }
+
+  // S78 镜像不能是工作区上级目录（防误删兄弟项目）
+  const sib = path.join(HOME, 'projects', 'sibling');
+  write(path.join(sib, 's.txt'), 'keep');
+  configStore['mirrorRoot'] = '~/projects';
+  configStore['appendProjectName'] = false;
+  const errN78 = calls.error.length;
+  await cmd('termuxFileBridge.syncNow');
+  ok('S78 镜像为上级目录被拒', calls.error.slice(errN78).some(m => m.includes('上级目录')) && read(path.join(sib, 's.txt')) === 'keep' && fs.existsSync(path.join(proj, 'a.txt')));
+  configStore['mirrorRoot'] = '~/storage/shared/CodeMirror';
+  configStore['appendProjectName'] = true;
+
+  // S79 空目录双向同步 + 源删后镜像空目录清除
+  fs.mkdirSync(path.join(proj, 'emptydir', 'subempty'), { recursive: true });
+  await cmd('termuxFileBridge.syncNow');
+  ok('S79 空目录镜像到位', fs.existsSync(path.join(mir, 'emptydir', 'subempty')) && fs.statSync(path.join(mir, 'emptydir', 'subempty')).isDirectory());
+  fs.rmSync(path.join(proj, 'emptydir'), { recursive: true, force: true });
+  await cmd('termuxFileBridge.syncNow');
+  ok('S79 源删后镜像空目录清除', !fs.existsSync(path.join(mir, 'emptydir')));
+
+  // S80 回拨 mtime 的同尺寸改动：内容比对兜底
+  const f80 = path.join(proj, 'roll.txt');
+  write(f80, 'aaaa');
+  await cmd('termuxFileBridge.syncNow');
+  write(f80, 'bbbb');
+  const old80 = new Date(Date.now() - 60000);
+  fs.utimesSync(f80, old80, old80);
+  const m80 = path.join(mir, 'roll.txt');
+  fs.utimesSync(m80, new Date(old80.getTime() + 500), new Date(old80.getTime() + 500));
+  await cmd('termuxFileBridge.syncNow');
+  ok('S80 回拨时间戳仍靠内容兜底', read(m80) === 'bbbb');
+
+  // S81 拷入工作区支持文件夹 + 同名类型冲突保护
+  write(path.join(SHARED, 'phonefolder', 'inner.txt'), 'in1');
+  await sendTo('termuxFileBridgeManager', { type: 'copyIn', path: path.join(SHARED, 'phonefolder') });
+  ok('S81 文件夹拷入工作区', read(path.join(proj, 'phonefolder', 'inner.txt')) === 'in1');
+  write(path.join(SHARED, 'phonefolder2', 'inner.txt'), 'in2');
+  write(path.join(proj, 'phonefolder2'), 'i-am-file');
+  const errN81 = errPosts().length;
+  await sendTo('termuxFileBridgeManager', { type: 'copyIn', path: path.join(SHARED, 'phonefolder2') });
+  ok('S81 同名类型冲突被拒', errPosts().length === errN81 + 1 && String(lastPost('error').msg).includes('同名文件') && read(path.join(proj, 'phonefolder2')) === 'i-am-file');
+
+  // S82 二进制/目录拒开、文件名校验、重命名
+  write(path.join(SHARED, 'bin.dat'), Buffer.from([0, 1, 2, 3, 0]));
+  const op82 = calls.opened.length;
+  await sendTo('termuxFileBridgeManager', { type: 'open', path: path.join(SHARED, 'bin.dat') });
+  ok('S82 二进制拒开', calls.opened.length === op82 && String(lastPost('error').msg).includes('二进制'));
+  await sendTo('termuxFileBridgeManager', { type: 'open', path: SHARED });
+  ok('S82 目录提示进入', String(lastPost('error').msg).includes('文件夹'));
+  await sendTo('termuxFileBridgeManager', { type: 'mkdir', path: SHARED, name: 'bad.' });
+  ok('S82 非法文件夹名被拒', String(lastPost('error').msg).includes('文件夹名') && !fs.existsSync(path.join(SHARED, 'bad.')));
+  await sendTo('termuxFileBridgeManager', { type: 'mkdir', path: SHARED, name: 'ok-dir' });
+  ok('S82 重名新建被拒', String(lastPost('error').msg).includes('同名项已存在'));
+  await sendTo('termuxFileBridgeManager', { type: 'rename', path: path.join(SHARED, 'ok-dir'), name: 'ok-dir-2' });
+  ok('S82 重命名生效（消息带 name）', fs.existsSync(path.join(SHARED, 'ok-dir-2')) && !fs.existsSync(path.join(SHARED, 'ok-dir')));
+
+  // S83 界面精简：› 分隔符 + 初始化短路径（少斜杠）
+  const mgrHtml83 = panelOf('termuxFileBridgeManager').webview.html;
+  const fldHtml83 = panelOf('termuxFileBridgeFolder').webview.html;
+  ok('S83 面包屑无斜杠分隔', !mgrHtml83.includes("' / '") && !fldHtml83.includes("' / '") && mgrHtml83.includes('›') && fldHtml83.includes('›'));
+  await sendTo('termuxFileBridgeManager', { type: 'ready' });
+  const init83 = lastPost('init');
+  ok('S83 初始化短路径', init83.mirror === '内部存储/CodeMirror/demo' && init83.ws === '~/projects/demo');
+
+  // S84 Git：copyUrl 入口补齐、未知操作有反馈、克隆落点已存在有前置提示
+  if (hasGit34) {
+    const pG = panelOf('termuxFileBridgeGit');
+    ok('S84 Git 复制URL 按钮存在', !!pG && pG.webview.html.includes('bGCopyUrl') && pG.webview.html.includes("op: 'copyUrl'"));
+    await sendTo('termuxFileBridgeGit', { type: 'op', op: 'copyUrl' });
+    ok('S84 copyUrl 可触发', String(calls.clipboard).endsWith('remote2.git'));
+    await sendTo('termuxFileBridgeGit', { type: 'op', op: 'nope' });
+    ok('S84 未知 git 操作有提示', String(lastPost('error').msg).includes('未知操作'));
+    const errN84 = errPosts().length;
+    await sendTo('termuxFileBridgeGit', { type: 'op', op: 'clone', url: path.join(HOME, 'remote.git'), dest: path.join(HOME, 'cloned') });
+    ok('S84 克隆目标已存在有前置提示', errPosts().length === errN84 + 1 && String(lastPost('error').msg).includes('已存在'));
+  }
+
+  // S85 直连迁移「覆盖合并」清理陈旧文件
+  const stale85 = path.join(dest, 'stale-old.txt');
+  write(stale85, 'old');
+  responses.warn = '覆盖合并';
+  responses.info = '打开新位置';
+  await cmd('termuxFileBridge.migrateToShared');
+  responses.warn = undefined;
+  responses.info = undefined;
+  ok('S85 覆盖合并清理陈旧文件', !fs.existsSync(stale85) && fs.existsSync(path.join(dest, 'a.txt')) && fs.existsSync(path.join(dest, 'roll.txt')));
+
+// ================================================================
+  // v0.9.0：工作区目录 workspaceRoot + 自动打开干净工作区 + 工作区管理面板（选/建/改名/删项目）
+  // ================================================================
+  const fldSend = m => sendTo('termuxFileBridgeFolder', m);
+  const lastPick = () => lastPost('pickState');
+
+  // S86 工作区根解析：默认 ~/projects、~ 展开、非法设置回退默认、自动建目录 + 引导 README
+  delete configStore['workspaceRoot'];
+  await fldSend({ type: 'ready' });
+  let ws86 = lastPick();
+  ok('S86 默认工作区根 ~/projects', ws86.view === 'workspace' && ws86.cwd === path.join(HOMER, 'projects') && ws86.rootShort === '~/projects' && ws86.crumbs[0].label === '工作区' && ws86.crumbs.length === 1 && ws86.roots[0].label === '工作区');
+  ok('S86 初次建库放引导 README', fs.existsSync(path.join(HOME, 'projects', 'README.md')) && read(path.join(HOME, 'projects', 'README.md')).includes('工作区'));
+  let e86 = errPosts().length;
+  configStore['workspaceRoot'] = '~/storage/shared/proj';
+  await fldSend({ type: 'ready' });
+  ok('S86 共享存储被拒并回退默认', lastPick().cwd === path.join(HOMER, 'projects') && lastPick().rootShort === '~/projects' && errPosts().length === e86 + 1 && String(lastPost('error').msg).includes('共享存储') && !fs.existsSync(path.join(SHARED, 'proj')));
+  e86 = errPosts().length;
+  configStore['workspaceRoot'] = '~';
+  await fldSend({ type: 'ready' });
+  ok('S86 家目录本身被拒并回退默认', lastPick().cwd === path.join(HOMER, 'projects') && errPosts().length === e86 + 1 && String(lastPost('error').msg).includes('家目录本身'));
+  e86 = errPosts().length;
+  configStore['workspaceRoot'] = '/tmp/outside-ws-v09';
+  await fldSend({ type: 'ready' });
+  ok('S86 家目录之外被拒并回退默认', lastPick().cwd === path.join(HOMER, 'projects') && errPosts().length === e86 + 1 && String(lastPost('error').msg).includes('家目录') && !fs.existsSync('/tmp/outside-ws-v09'));
+  configStore['workspaceRoot'] = '~/work-nested/deep';
+  await fldSend({ type: 'ready' });
+  ok('S86 ~ 展开并 mkdir -p', lastPick().cwd === path.join(HOMER, 'work-nested', 'deep') && lastPick().rootShort === '~/work-nested/deep' && fs.existsSync(path.join(HOME, 'work-nested', 'deep', 'README.md')));
+  configStore['workspaceRoot'] = '~/projects';
+  await fldSend({ type: 'ready' });
+  const P = path.join(HOME, 'projects'); const PR = path.join(HOMER, 'projects');
+
+  // S87 名称校验 / 越界 / 逃逸 symlink 拦截
+  let e87 = errPosts().length;
+  await fldSend({ type: 'list', view: 'workspace', path: SHARED });
+  ok('S87 工作区视图拒绝共享存储路径', errPosts().length === e87 + 1 && String(lastPost('error').msg).includes('越界'));
+  let made87 = false; try { fs.symlinkSync(SHARED, path.join(P, 'esc-link'), 'dir'); made87 = true; } catch (e) {}
+  if (made87) {
+    e87 = errPosts().length;
+    await fldSend({ type: 'create', isProject: false, name: 'escapee', view: 'workspace', path: path.join(P, 'esc-link') });
+    ok('S87 逃逸 symlink 下新建被拒', errPosts().length === e87 + 1 && String(lastPost('error').msg).includes('越界') && !fs.existsSync(path.join(SHARED, 'escapee')));
+    e87 = errPosts().length;
+    await fldSend({ type: 'create', isProject: true, name: 'nope', view: 'workspace', path: path.join(P, 'esc-link', 'nope') });
+    ok('S87 逃逸 symlink 下不存在子路径被拒', errPosts().length === e87 + 1 && !fs.existsSync(path.join(SHARED, 'nope')));
+    e87 = errPosts().length; responses.warn = '删除';
+    await fldSend({ type: 'del', path: path.join(P, 'esc-link') });
+    responses.warn = undefined;
+    ok('S87 指向工作区外的链接不可删', errPosts().length === e87 + 1 && fs.existsSync(path.join(SHARED, 'CodeMirror')));
+    fs.unlinkSync(path.join(P, 'esc-link'));
+  }
+  let badOk = true;
+  for (const nm of ['bad.', 'a/b', '..', '.', 'a*b', 'x\\y', 'q?z']) {
+    const before = errPosts().length;
+    await fldSend({ type: 'create', isProject: false, name: nm, view: 'workspace', path: P });
+    if (!(errPosts().length === before + 1 && String(lastPost('error').msg).includes('名称不合法'))) badOk = false;
+  }
+  ok('S87 非法名称被拒（点结尾/斜杠/.. /通配符/反斜杠）', badOk && !fs.existsSync(path.join(P, 'bad.')) && !fs.existsSync(path.join(HOME, 'out')));
+  e87 = errPosts().length;
+  await fldSend({ type: 'create', isProject: false, name: 'demo', view: 'workspace', path: P });
+  ok('S87 重名新建被拒', errPosts().length === e87 + 1 && String(lastPost('error').msg).includes('同名'));
+  const e87c = errPosts().length; const posts87 = calls.webviewPosts.length;
+  await fldSend({ type: 'create', isProject: false, name: '   ', view: 'workspace', path: P });
+  ok('S87 空名称被拒且不回 ovClose（弹层不关）', errPosts().length === e87c + 1 && calls.webviewPosts.length === posts87 + 1 && !calls.webviewPosts.slice(posts87).some(p => p.type === 'ovClose'));
+
+  // S88 面板 CRUD：新建文件夹 / 嵌套新建 / 重命名 / 新建项目自动打开 / 删除二次确认
+  await fldSend({ type: 'create', isProject: false, name: 'projA', view: 'workspace', path: P });
+  ok('S88 新建文件夹生效并回传新列表', fs.existsSync(path.join(P, 'projA')) && lastPick().cwd === PR && lastPick().view === 'workspace' && lastPick().dirs.includes('projA'));
+  await fldSend({ type: 'create', isProject: false, name: 'sub', view: 'workspace', path: path.join(PR, 'projA') });
+  ok('S88 进入子目录后新建', fs.existsSync(path.join(P, 'projA', 'sub')) && lastPick().cwd === path.join(PR, 'projA') && lastPick().crumbs.map(c => c.label).join('/') === '工作区/projA');
+  await fldSend({ type: 'rename', view: 'workspace', path: path.join(PR, 'projA'), name: 'projB' });
+  ok('S88 重命名生效', fs.existsSync(path.join(P, 'projB')) && !fs.existsSync(path.join(P, 'projA')) && lastPick().cwd === PR);
+  let e88 = errPosts().length;
+  await fldSend({ type: 'rename', view: 'workspace', path: path.join(PR, 'projB'), name: 'sibling' });
+  ok('S88 重命名撞名被拒', errPosts().length === e88 + 1 && String(lastPost('error').msg).includes('同名') && fs.existsSync(path.join(P, 'projB')));
+  e88 = errPosts().length;
+  await fldSend({ type: 'rename', path: PR });
+  ok('S88 工作区根不可重命名', errPosts().length === e88 + 1 && String(lastPost('error').msg).includes('根目录'));
+  e88 = errPosts().length;
+  await fldSend({ type: 'del', path: PR });
+  ok('S88 工作区根不可删除', errPosts().length === e88 + 1 && String(lastPost('error').msg).includes('根目录') && fs.existsSync(path.join(P, 'README.md')));
+  const before88 = calls.execArgs.length;
+  await fldSend({ type: 'create', isProject: true, name: 'projC', view: 'workspace', path: PR });
+  const oa88 = calls.execArgs.filter(x => x.id === 'vscode.openFolder').pop();
+  ok('S88 新建项目创建并自动打开', fs.existsSync(path.join(P, 'projC')) && calls.execArgs.length === before88 + 1 && oa88.args[0].fsPath === path.join(PR, 'projC'));
+  const n88c = calls.webviewPosts.length;
+  await fldSend({ type: 'del', path: path.join(PR, 'projC') });
+  ok('S88 删除未确认不删且先弹面板内确认弹层', fs.existsSync(path.join(PR, 'projC')) && lastPost('confirm') && lastPost('confirm').confirmType === 'del' && String(lastPost('confirm').msg).includes('projC') && !calls.webviewPosts.slice(n88c).some(p => p.type === 'ovClose'));
+  await fldSend({ type: 'del', path: path.join(PR, 'projC'), confirmed: true });
+  ok('S88 确认后删除生效', !fs.existsSync(path.join(PR, 'projC')) && lastPick().cwd === PR && !lastPick().dirs.includes('projC'));
+  await fldSend({ type: 'del', path: path.join(PR, 'projB'), confirmed: true });
+  ok('S88 非空项目目录递归删除', !fs.existsSync(path.join(P, 'projB')) && !fs.existsSync(path.join(P, 'projB', 'sub')));
+
+  // S89 浏览模式只读 + 修改工作区目录 + 设置/菜单入口 + 版本/命令/配置
+  await fldSend({ type: 'browse' });
+  ok('S89 进入浏览模式默认家目录', lastPick().view === 'browse' && lastPick().cwd === HOMER && lastPick().crumbs[0].label === '家目录' && lastPick().roots.map(r => r.label).join(',') === '家目录,内部存储');
+  let e89 = errPosts().length;
+  await fldSend({ type: 'create', isProject: false, name: 'x1', view: 'browse', path: PR });
+  ok('S89 浏览模式拒绝新建', errPosts().length === e89 + 1 && String(lastPost('error').msg).includes('只读') && !fs.existsSync(path.join(P, 'x1')));
+  e89 = errPosts().length;
+  await fldSend({ type: 'rename', view: 'browse', path: path.join(PR, 'sibling'), name: 'y1' });
+  ok('S89 浏览模式拒绝改名', errPosts().length === e89 + 1 && String(lastPost('error').msg).includes('只读') && fs.existsSync(path.join(P, 'sibling')));
+  e89 = errPosts().length;
+  await fldSend({ type: 'del', view: 'browse', path: path.join(PR, 'sibling') });
+  ok('S89 浏览模式拒绝删除', errPosts().length === e89 + 1 && String(lastPost('error').msg).includes('只读') && fs.existsSync(path.join(P, 'sibling')));
+  await fldSend({ type: 'setRoot', value: '~/work2-v09' });
+  ok('S89 面板修改工作区目录', configStore['workspaceRoot'] === '~/work2-v09' && lastPick().cwd === path.join(HOMER, 'work2-v09') && lastPick().rootShort === '~/work2-v09' && lastPick().view === 'workspace' && fs.existsSync(path.join(HOME, 'work2-v09', 'README.md')));
+  e89 = errPosts().length;
+  await fldSend({ type: 'setRoot', value: '~/storage/shared/badroot' });
+  ok('S89 修改为共享存储被拒且设置不变', errPosts().length === e89 + 1 && String(lastPost('error').msg).includes('工作区目录无效') && configStore['workspaceRoot'] === '~/work2-v09' && !fs.existsSync(path.join(SHARED, 'badroot')));
+  e89 = errPosts().length;
+  await fldSend({ type: 'setRoot', value: '~' });
+  ok('S89 修改为家目录被拒', errPosts().length === e89 + 1 && configStore['workspaceRoot'] === '~/work2-v09');
+  e89 = errPosts().length;
+  await fldSend({ type: 'setRoot', value: '/tmp/elsewhere-v09' });
+  ok('S89 修改到家目录外被拒', errPosts().length === e89 + 1 && configStore['workspaceRoot'] === '~/work2-v09' && !fs.existsSync('/tmp/elsewhere-v09'));
+  e89 = errPosts().length;
+  await fldSend({ type: 'list', view: 'workspace', path: PR });
+  ok('S89 切换根后旧目录不可再访问', errPosts().length === e89 + 1 && String(lastPost('error').msg).includes('越界'));
+  let captured89 = null;
+  responses.pick = items => { captured89 = items; return items.find(i => i.act === 'wsRoot'); };
+  const n89a = calls.webviewPosts.length;
+  await cmd('termuxFileBridge.openSettings');
+  ok('S89 设置菜单含工作区管理/修改工作区目录/自动打开开关入口', !!captured89 && captured89.some(i => i.act === 'folder' && i.label.includes('工作区管理')) && captured89.some(i => i.act === 'wsRoot' && i.label.includes('修改工作区目录')) && captured89.some(i => i.act === 'autoOpenWs' && i.label.includes('autoOpenWorkspace')));
+  ok('S89 设置菜单选「修改工作区目录」→ 工作区管理面板弹 root 弹层（不直接保存）', calls.webviewPosts.slice(n89a).some(p => p.type === 'openRoot') && configStore['workspaceRoot'] === '~/work2-v09');
+  await fldSend({ type: 'setRoot', value: '~/work3-v09' });
+  ok('S89 设置入口弹层提交后工作区目录生效', configStore['workspaceRoot'] === '~/work3-v09' && fs.existsSync(path.join(HOME, 'work3-v09', 'README.md')));
+  responses.pick = items => { captured89 = items; return items.find(i => i.cmd === 'termuxFileBridge.setWorkspaceRoot'); };
+  await cmd('termuxFileBridge.menu');
+  responses.pick = null;
+  ok('S89 菜单含工作区管理与修改工作区目录入口', Array.isArray(captured89) && captured89.some(i => i.cmd === 'termuxFileBridge.openFolderPicker' && i.label.includes('工作区管理')) && captured89.some(i => i.cmd === 'termuxFileBridge.setWorkspaceRoot' && i.label.includes('修改工作区目录')) && calls.exec.filter(x => x === 'termuxFileBridge.setWorkspaceRoot').length >= 1);
+  const n89b = calls.webviewPosts.length;
+  await cmd('termuxFileBridge.setWorkspaceRoot');
+  ok('S89 修改工作区目录命令 → 复用工作区管理面板并弹 root 弹层（不再用原生输入框）', calls.webviewPosts.slice(n89b).some(p => p.type === 'openRoot') && configStore['workspaceRoot'] === '~/work3-v09');
+  await fldSend({ type: 'setRoot', value: '~/work4-v09' });
+  ok('S89 修改工作区目录命令弹层提交后生效', configStore['workspaceRoot'] === '~/work4-v09' && fs.existsSync(path.join(HOME, 'work4-v09', 'README.md')));
+  ok('S89 openWorkspaceManager 别名与 openFolderPicker 同一实现', registered.get('termuxFileBridge.openWorkspaceManager') === registered.get('termuxFileBridge.openFolderPicker'));
+  const pkg89 = JSON.parse(read(path.join(__dirname, 'package.json')));
+  const cmds89 = pkg89.contributes.commands.map(c => c.command);
+  const props89 = pkg89.contributes.configuration.properties;
+  ok('S89 package.json 0.10.1 命令/配置齐全', pkg89.version === '0.10.1' && cmds89.includes('termuxFileBridge.openWorkspaceManager') && cmds89.includes('termuxFileBridge.setWorkspaceRoot') && cmds89.length === 19 && cmds89.includes('termuxFileBridge.setMirrorRoot') && props89['termuxFileBridge.workspaceRoot'].default === '~/projects' && props89['termuxFileBridge.autoOpenWorkspace'].default === true && pkg89.contributes.menus.commandPalette.some(x => x.command === 'termuxFileBridge.openWorkspaceManager' && x.when === 'false') && pkg89.contributes.commands.find(c => c.command === 'termuxFileBridge.openFolderPicker').title.includes('打开工作区管理'));
+  const fldHtml89 = panelOf('termuxFileBridgeFolder').webview.html;
+  ok('S89 面板标题与操作按钮', fldHtml89.includes('工作区管理') && fldHtml89.includes('bNewProject') && fldHtml89.includes('bNewFolder') && fldHtml89.includes('bSetRoot') && fldHtml89.includes('bBrowse') && fldHtml89.includes('bBackWs') && !fldHtml89.includes('选择文件夹'));
+
+  // S90 自动打开干净工作区：各分支（放在最后，会重新 activate）
+  configStore['workspaceRoot'] = '~/projects';
+  delete configStore['autoOpenWorkspace'];
+  const openCount = () => calls.execArgs.filter(x => x.id === 'vscode.openFolder').length;
+  const clearOpens = () => { calls.execArgs.length = 0; };
+  const boot = async ctx2 => { ext.activate(ctx2); await sleep(150); };
+  setWs(null); clearOpens(); const ctxA90 = newContext(); await boot(ctxA90);
+  let oa90 = calls.execArgs.filter(x => x.id === 'vscode.openFolder').pop();
+  ok('S90 无文件夹时自动打开 workspaceRoot', !!oa90 && oa90.args[0].fsPath === path.join(HOMER, 'projects') && ctxA90.workspaceState.get('autoOpenTried', false) === true);
+  setWs(HOME); clearOpens(); const ctxB90 = newContext(); await boot(ctxB90);
+  oa90 = calls.execArgs.filter(x => x.id === 'vscode.openFolder').pop();
+  ok('S90 打开家目录时自动切到 workspaceRoot', !!oa90 && oa90.args[0].fsPath === path.join(HOMER, 'projects'));
+  setWs(path.join(HOME, 'projects', 'demo')); clearOpens(); const ctxC90 = newContext(); await boot(ctxC90);
+  ok('S90 已打开工作区内项目不抢', openCount() === 0 && ctxC90.workspaceState.get('autoOpenTried', false) === false);
+  setWs(path.join(HOME, 'projects')); clearOpens(); const ctxD90 = newContext(); await boot(ctxD90);
+  ok('S90 已在 workspaceRoot 不重复打开', openCount() === 0);
+  const realProj90 = path.join(HOME, 'work4-v09', 'myapp'); fs.mkdirSync(realProj90, { recursive: true });
+  setWs(realProj90); clearOpens(); const ctxE90 = newContext(); await boot(ctxE90);
+  ok('S90 打开别处真实项目不抢', openCount() === 0);
+  setWs(null); clearOpens(); const ctxF90 = newContext(); await boot(ctxF90);
+  ok('S90 首次无文件夹会打开', openCount() === 1);
+  clearOpens(); await boot(ctxF90);
+  ok('S90 同一会话已尝试过不再重试（防循环）', openCount() === 0 && ctxF90.workspaceState.get('autoOpenTried', false) === true);
+  configStore['autoOpenWorkspace'] = false; setWs(null); clearOpens(); const ctxG90 = newContext(); await boot(ctxG90);
+  ok('S90 关闭自动打开后不打开但仍确保目录存在', openCount() === 0 && fs.existsSync(path.join(HOME, 'projects', 'README.md')));
+  delete configStore['autoOpenWorkspace'];
+  configStore['workspaceRoot'] = '~/storage/shared/badroot2'; setWs(null); clearOpens(); const ctxH90 = newContext(); await boot(ctxH90);
+  oa90 = calls.execArgs.filter(x => x.id === 'vscode.openFolder').pop();
+  ok('S90 无效根设置回退默认后自动打开', !!oa90 && oa90.args[0].fsPath === path.join(HOMER, 'projects') && !fs.existsSync(path.join(SHARED, 'badroot2')));
+  configStore['workspaceRoot'] = '~/projects';
+
+  // ================================================================
+  // v0.9.1：面板内自绘输入弹层（修安卓软键盘「确定」= IME 229 无法提交原生 showInputBox）
+  // ================================================================
+  const extSrc91 = read(path.join(__dirname, 'extension.js'));
+  const htmlMgr91 = panelOf('termuxFileBridgeManager').webview.html;
+  const htmlFld91 = panelOf('termuxFileBridgeFolder').webview.html;
+  const htmlAi91 = panelOf('termuxFileBridgeAi').webview.html;
+  const ovMarks = h => ['<form', 'id="ovForm"', 'enterkeyhint', 'autocomplete="off"', 'autocorrect="off"', 'autocapitalize="off"', 'spellcheck="false"', 'autofocus', 'id="ovOk"', 'id="ovCancel"', '确定', '取消', 'compositionend', 'isComposing', 'keyCode === 229', 'novalidate'].every(x => h.includes(x));
+  ok('S91 三面板 HTML 均含自绘输入弹层（form/enterkeyhint/确定/取消/IME229）', ovMarks(htmlMgr91) && ovMarks(htmlFld91) && ovMarks(htmlAi91));
+  ok('S91 弹层固定在顶部、输入框 16px 防缩放', ['#ov{', 'position:fixed', 'z-index:99', '#ov.show{display:flex}', 'font-size:16px'].every(x => htmlFld91.includes(x)) && htmlMgr91.includes('position:fixed') && htmlAi91.includes('position:fixed'));
+  ok('S91 三面板 JS 均绑定 form submit + 组合态回车顺延 + 错误回弹层', ["$('ovForm').addEventListener('submit'", "compositionend", "ovPendingEnter", "ovErr("].every(x => htmlMgr91.includes(x) && htmlFld91.includes(x) && htmlAi91.includes(x)) && htmlAi91.includes("$('ovForm').addEventListener('keydown'"));
+  ok('S91 弹层提示统一「输入后点确定或按回车」', htmlMgr91.includes('输入后点确定或按回车') && htmlFld91.includes('输入后点确定或按回车') && htmlAi91.includes('输入后点确定或按回车'));
+  const pickerBody91 = extSrc91.slice(extSrc91.indexOf('function openFolderPicker('), extSrc91.indexOf('async function openSettings('));
+  const mgrBody91 = extSrc91.slice(extSrc91.indexOf('function openManager('), extSrc91.indexOf('// ---------- Git 仓库可视化面板'));
+  const aiOpBody91 = extSrc91.slice(extSrc91.indexOf('async function aiOp('), extSrc91.indexOf('function aiHtml('));
+  const codeOnly91 = t => t.split('\n').filter(l => !/^\s*\/\//.test(l)).join('\n');
+  ok('S91 面板路径不再调用 showInputBox（工作区管理/手机文件/AI op）', !codeOnly91(pickerBody91).includes('showInputBox') && !codeOnly91(mgrBody91).includes('showInputBox') && !codeOnly91(aiOpBody91).includes('showInputBox') && !extSrc91.includes('aiAskFields'));
+  ok('S91 全扩展 showInputBox 0 处（命令面板改工作区目录也走面板弹层）', (extSrc91.match(/showInputBox/g) || []).length === 0 && pickerBody91.includes("type: 'ovClose'") && mgrBody91.includes("type: 'ovClose'") && aiOpBody91.includes("type: 'ovClose'"));
+
+  // S92 手机文件管理面板：mkdir / rename 走弹层消息带 name
+  let n92 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeManager', { type: 'mkdir', path: SHARED, name: 'v91dir' });
+  ok('S92 手机面板新建文件夹（带 name）回 ovClose+refresh', fs.existsSync(path.join(SHARED, 'v91dir')) && calls.webviewPosts.slice(n92).some(p => p.type === 'ovClose') && calls.webviewPosts.slice(n92).some(p => p.type === 'refresh'));
+  n92 = calls.webviewPosts.length; let e92 = errPosts().length;
+  await sendTo('termuxFileBridgeManager', { type: 'mkdir', path: SHARED, name: 'v91dir' });
+  ok('S92 手机面板重名新建被拒：报错且不关弹层', errPosts().length === e92 + 1 && String(lastPost('error').msg).includes('同名项已存在') && !calls.webviewPosts.slice(n92).some(p => p.type === 'ovClose'));
+  n92 = calls.webviewPosts.length; e92 = errPosts().length;
+  await sendTo('termuxFileBridgeManager', { type: 'mkdir', path: SHARED, name: '../v91evil' });
+  ok('S92 手机面板非法名被拒：报错且不关弹层', errPosts().length === e92 + 1 && String(lastPost('error').msg).includes('文件夹名') && !fs.existsSync(path.join(HOME, 'storage', 'v91evil')) && !calls.webviewPosts.slice(n92).some(p => p.type === 'ovClose'));
+  n92 = calls.webviewPosts.length; e92 = errPosts().length;
+  await sendTo('termuxFileBridgeManager', { type: 'mkdir', path: SHARED });
+  ok('S92 手机面板缺少 name 报错且不关弹层', errPosts().length === e92 + 1 && String(lastPost('error').msg).includes('缺少文件夹名') && !calls.webviewPosts.slice(n92).some(p => p.type === 'ovClose'));
+  n92 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeManager', { type: 'rename', path: path.join(SHARED, 'v91dir'), name: 'v91dir2' });
+  ok('S92 手机面板重命名（带 name）回 ovClose+refresh', fs.existsSync(path.join(SHARED, 'v91dir2')) && !fs.existsSync(path.join(SHARED, 'v91dir')) && calls.webviewPosts.slice(n92).some(p => p.type === 'ovClose') && calls.webviewPosts.slice(n92).some(p => p.type === 'refresh'));
+  const conflict91 = fs.readdirSync(SHARED).find(n => n !== 'v91dir2' && fs.statSync(path.join(SHARED, n)).isDirectory());
+  n92 = calls.webviewPosts.length; e92 = errPosts().length;
+  await sendTo('termuxFileBridgeManager', { type: 'rename', path: path.join(SHARED, 'v91dir2'), name: conflict91 });
+  ok('S92 手机面板重命名撞名被拒且不关弹层', errPosts().length === e92 + 1 && String(lastPost('error').msg).includes('同名项已存在') && fs.existsSync(path.join(SHARED, 'v91dir2')) && !calls.webviewPosts.slice(n92).some(p => p.type === 'ovClose'));
+  n92 = calls.webviewPosts.length; e92 = errPosts().length;
+  await sendTo('termuxFileBridgeManager', { type: 'rename', path: path.join(SHARED, 'v91dir2') });
+  ok('S92 手机面板重命名缺少 name 报错', errPosts().length === e92 + 1 && String(lastPost('error').msg).includes('缺少新名称'));
+  n92 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeManager', { type: 'rename', path: path.join(SHARED, 'v91dir2'), name: 'v91dir2' });
+  ok('S92 手机面板重命名为原名直接关弹层', calls.webviewPosts.slice(n92).some(p => p.type === 'ovClose') && fs.existsSync(path.join(SHARED, 'v91dir2')));
+  await sendTo('termuxFileBridgeManager', { type: 'del', path: path.join(SHARED, 'v91dir2') });
+  ok('S92 手机面板删除先弹面板内确认弹层', lastPost('confirm') && lastPost('confirm').confirmType === 'del' && fs.existsSync(path.join(SHARED, 'v91dir2')));
+  await sendTo('termuxFileBridgeManager', { type: 'del', path: path.join(SHARED, 'v91dir2'), confirmed: true });
+  ok('S92 清理测试目录', !fs.existsSync(path.join(SHARED, 'v91dir2')));
+
+  // S93 工作区管理面板：弹层消息带 name/value 直接执行；失败不关弹层
+  await fldSend({ type: 'ready' });
+  let n93 = calls.webviewPosts.length;
+  await fldSend({ type: 'create', isProject: false, name: 'v91a', view: 'workspace', path: PR });
+  ok('S93 新建文件夹（带 name）成功回 ovClose+新列表', fs.existsSync(path.join(P, 'v91a')) && calls.webviewPosts.slice(n93).some(p => p.type === 'ovClose') && lastPick().dirs.includes('v91a') && lastPick().cwd === PR);
+  n93 = calls.webviewPosts.length; let e93 = errPosts().length;
+  await fldSend({ type: 'create', isProject: false, name: 'v91a', view: 'workspace', path: PR });
+  ok('S93 工作区重名被拒：弹层不关（无 ovClose）', errPosts().length === e93 + 1 && String(lastPost('error').msg).includes('同名项已存在') && !calls.webviewPosts.slice(n93).some(p => p.type === 'ovClose'));
+  n93 = calls.webviewPosts.length; e93 = errPosts().length;
+  await fldSend({ type: 'create', isProject: false, name: '../v91evil2', view: 'workspace', path: PR });
+  ok('S93 工作区非法名/穿越被拒且不关弹层', errPosts().length === e93 + 1 && String(lastPost('error').msg).includes('名称不合法') && !fs.existsSync(path.join(HOME, 'v91evil2')) && !calls.webviewPosts.slice(n93).some(p => p.type === 'ovClose'));
+  n93 = calls.webviewPosts.length; e93 = errPosts().length;
+  await fldSend({ type: 'create', isProject: false, view: 'workspace', path: PR });
+  ok('S93 缺少 name 报「名称不合法」且不关弹层', errPosts().length === e93 + 1 && String(lastPost('error').msg).includes('名称不合法') && !calls.webviewPosts.slice(n93).some(p => p.type === 'ovClose'));
+  n93 = calls.webviewPosts.length;
+  await fldSend({ type: 'rename', view: 'workspace', path: path.join(PR, 'v91a'), name: 'v91b' });
+  ok('S93 重命名（带 name）成功回 ovClose', fs.existsSync(path.join(P, 'v91b')) && !fs.existsSync(path.join(P, 'v91a')) && calls.webviewPosts.slice(n93).some(p => p.type === 'ovClose') && lastPick().dirs.includes('v91b'));
+  n93 = calls.webviewPosts.length; e93 = errPosts().length;
+  await fldSend({ type: 'rename', view: 'workspace', path: path.join(PR, 'v91b'), name: 'demo' });
+  ok('S93 重命名撞名被拒：弹层不关', errPosts().length === e93 + 1 && String(lastPost('error').msg).includes('同名项已存在') && fs.existsSync(path.join(P, 'v91b')) && !calls.webviewPosts.slice(n93).some(p => p.type === 'ovClose'));
+  n93 = calls.webviewPosts.length; e93 = errPosts().length;
+  await fldSend({ type: 'rename', view: 'workspace', path: path.join(PR, 'v91b'), name: '../esc' });
+  ok('S93 重命名非法名被拒且不关弹层', errPosts().length === e93 + 1 && String(lastPost('error').msg).includes('名称不合法') && fs.existsSync(path.join(P, 'v91b')) && !calls.webviewPosts.slice(n93).some(p => p.type === 'ovClose'));
+  n93 = calls.webviewPosts.length;
+  await fldSend({ type: 'rename', view: 'workspace', path: path.join(PR, 'v91b'), name: 'v91b' });
+  ok('S93 重命名为原名直接关弹层且不报错', calls.webviewPosts.slice(n93).some(p => p.type === 'ovClose') && !calls.webviewPosts.slice(n93).some(p => p.type === 'error'));
+  n93 = calls.webviewPosts.length; const before93 = calls.execArgs.length;
+  await fldSend({ type: 'create', isProject: true, name: 'v91proj', view: 'workspace', path: PR });
+  const oa93 = calls.execArgs.filter(x => x.id === 'vscode.openFolder').pop();
+  ok('S93 新建项目（带 name）成功：ovClose + 自动打开', fs.existsSync(path.join(P, 'v91proj')) && calls.execArgs.length === before93 + 1 && oa93.args[0].fsPath === path.join(PR, 'v91proj') && calls.webviewPosts.slice(n93).some(p => p.type === 'ovClose'));
+  n93 = calls.webviewPosts.length; e93 = errPosts().length;
+  await fldSend({ type: 'setRoot', value: '~/storage/shared/v91root' });
+  ok('S93 修改工作区目录为共享存储被拒：弹层不关、设置不变', errPosts().length === e93 + 1 && String(lastPost('error').msg).includes('工作区目录无效') && configStore['workspaceRoot'] === '~/projects' && !calls.webviewPosts.slice(n93).some(p => p.type === 'ovClose') && !fs.existsSync(path.join(SHARED, 'v91root')));
+  n93 = calls.webviewPosts.length; e93 = errPosts().length;
+  await fldSend({ type: 'setRoot', value: '   ' });
+  ok('S93 修改工作区目录为空被拒且不关弹层', errPosts().length === e93 + 1 && String(lastPost('error').msg).includes('路径不能为空') && configStore['workspaceRoot'] === '~/projects' && !calls.webviewPosts.slice(n93).some(p => p.type === 'ovClose'));
+  n93 = calls.webviewPosts.length; e93 = errPosts().length;
+  await fldSend({ type: 'setRoot', value: '~' });
+  ok('S93 修改工作区目录为家目录被拒且不关弹层', errPosts().length === e93 + 1 && String(lastPost('error').msg).includes('家目录本身') && configStore['workspaceRoot'] === '~/projects' && !calls.webviewPosts.slice(n93).some(p => p.type === 'ovClose'));
+  n93 = calls.webviewPosts.length;
+  await fldSend({ type: 'setRoot', value: '~/v91work' });
+  ok('S93 修改工作区目录（带 value）生效并回 ovClose', configStore['workspaceRoot'] === '~/v91work' && lastPick().cwd === path.join(HOMER, 'v91work') && lastPick().rootRaw === '~/v91work' && lastPick().view === 'workspace' && calls.webviewPosts.slice(n93).some(p => p.type === 'ovClose') && fs.existsSync(path.join(HOME, 'v91work', 'README.md')));
+  n93 = calls.webviewPosts.length;
+  await fldSend({ type: 'setRoot', value: '~/projects' });
+  ok('S93 工作区目录恢复 ~/projects', configStore['workspaceRoot'] === '~/projects' && lastPick().cwd === PR && calls.webviewPosts.slice(n93).some(p => p.type === 'ovClose'));
+  await fldSend({ type: 'del', path: path.join(PR, 'v91proj') });
+  await fldSend({ type: 'del', path: path.join(PR, 'v91b') });
+  ok('S93 删除需 confirmed:true 才执行', fs.existsSync(path.join(P, 'v91b')) && lastPost('confirm').confirmType === 'del');
+  await fldSend({ type: 'del', path: path.join(PR, 'v91b'), confirmed: true });
+  ok('S93 清理测试目录', !fs.existsSync(path.join(P, 'v91b')) && fs.existsSync(path.join(P, 'demo')));
+
+  // S94 AI 面板：设密钥 / 编辑 / 添加自定义 走弹层，消息带 key / fields
+  ok('S94 AI 面板 HTML 含多字段弹层与密钥 password 输入', htmlAi91.includes('function aiFields(') && htmlAi91.includes('function ovOpen(') && htmlAi91.includes("ctl.type = f.type === 'password' ? 'password' : 'text'") && htmlAi91.includes('key: vals.key') && htmlAi91.includes('fields: vals') && htmlAi91.includes('ovClose') && htmlAi91.includes('ovErr'));
+  let n94 = calls.webviewPosts.length; let e94 = errPosts().length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'setKey', app: 'claude', id: 'deepseek', key: '   ' });
+  ok('S94 设密钥为空被拒且不关弹层', errPosts().length === e94 + 1 && String(lastPost('error').msg).includes('API 密钥不能为空') && !calls.webviewPosts.slice(n94).some(p => p.type === 'ovClose'));
+  n94 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'setKey', app: 'claude', id: 'deepseek', key: 'sk-v091-deepseek-key' });
+  ok('S94 设密钥（带 key）成功回 ovClose+toast', calls.webviewPosts.slice(n94).some(p => p.type === 'ovClose') && calls.webviewPosts.slice(n94).some(p => p.type === 'toast' && String(p.msg).includes('密钥已保存')));
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'claude', id: 'deepseek', model: 'deepseek-v4-pro' });
+  ok('S94 弹层提交的密钥被 apply 写入配置', JSON.parse(read(path.join(HOME, '.claude', 'settings.json'))).env.ANTHROPIC_AUTH_TOKEN === 'sk-v091-deepseek-key');
+  e94 = errPosts().length; n94 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'addCustom', app: 'claude', fields: { name: 'BadCo', base: 'https://bad.example.com/anthropic', models: 'm1:abc:low' } });
+  ok('S94 自定义供应商坏模型列表：报错且不关弹层、不新增', errPosts().length === e94 + 1 && String(lastPost('error').msg).includes('模型列表') && !calls.webviewPosts.slice(n94).some(p => p.type === 'ovClose') && !lastPost('aiState').providers.some(p => p.name === 'BadCo'));
+  e94 = errPosts().length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'addCustom', app: 'claude', fields: { name: '', base: 'https://bad.example.com/anthropic', models: 'm1:64:low:8000' } });
+  ok('S94 自定义供应商空名被拒', errPosts().length === e94 + 1 && String(lastPost('error').msg).includes('名称不能为空'));
+  e94 = errPosts().length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'addCustom', app: 'claude', fields: { name: 'NoBase', base: '', models: 'm1:64:low:8000' } });
+  ok('S94 Claude 自定义供应商 base 必填', errPosts().length === e94 + 1 && String(lastPost('error').msg).includes('base URL 不能为空'));
+  e94 = errPosts().length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'addCustom', app: 'claude', fields: { name: 'FtpCo', base: 'ftp://x.example.com', models: 'm1:64:low:8000' } });
+  ok('S94 自定义供应商 base 协议校验', errPosts().length === e94 + 1 && String(lastPost('error').msg).includes('http:// 或 https://'));
+  e94 = errPosts().length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'addCustom', app: 'codex', fields: { name: 'WCo', base: 'https://w.example.com/v1', wireApi: 'websocket', models: 'm1:64:low:8000' } });
+  ok('S94 Codex wire_api 非法值被拒', errPosts().length === e94 + 1 && String(lastPost('error').msg).includes('wire_api'));
+  n94 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'addCustom', app: 'claude', fields: { name: 'GoodCo', base: 'https://good.example.com/anthropic/', models: 'g1:128:high:16000, g2:64:off:8000', timeoutMs: '120000' } });
+  const gc94 = lastPost('aiState').providers.find(p => p.name === 'GoodCo');
+  ok('S94 添加自定义供应商（fields 提交）成功：ovClose+落库+去尾斜杠', calls.webviewPosts.slice(n94).some(p => p.type === 'ovClose') && !!gc94 && gc94.base === 'https://good.example.com/anthropic' && gc94.models.length === 2 && gc94.timeoutMs === 120000);
+  e94 = errPosts().length; n94 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'edit', app: 'claude', id: gc94.id, fields: { name: 'GoodCo', base: 'https://good.example.com/anthropic', models: 'g1:128:high:16000', timeoutMs: 'abc' } });
+  ok('S94 编辑供应商超时非数字被拒且不关弹层', errPosts().length === e94 + 1 && String(lastPost('error').msg).includes('超时') && !calls.webviewPosts.slice(n94).some(p => p.type === 'ovClose'));
+  e94 = errPosts().length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'edit', app: 'claude', id: gc94.id, fields: { name: 'GoodCo', base: 'https://good.example.com/anthropic', models: '', timeoutMs: '180000' } });
+  ok('S94 编辑供应商空模型列表被拒', errPosts().length === e94 + 1 && String(lastPost('error').msg).includes('模型列表'));
+  n94 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'edit', app: 'claude', id: gc94.id, fields: { name: 'GoodCo2', base: 'https://good.example.com/anthropic', models: 'g1:256:high:32000', timeoutMs: '180000' } });
+  const ed94 = lastPost('aiState').providers.find(p => p.id === gc94.id);
+  ok('S94 编辑供应商（fields 提交）成功回 ovClose 并更新', calls.webviewPosts.slice(n94).some(p => p.type === 'ovClose') && !!ed94 && ed94.name === 'GoodCo2' && ed94.models[0].contextK === 256 && ed94.timeoutMs === 180000);
+
+  // S95 版本 / 文档 / 打包脚本同步
+  const pkg95 = JSON.parse(read(path.join(__dirname, 'package.json')));
+  const rd95 = read(path.join(__dirname, 'README.md'));
+  const bv95 = read(path.join(__dirname, 'build_vsix.py'));
+  ok('S95 版本 0.10.1 与 README/build_vsix.py 同步', pkg95.version === '0.10.1' && rd95.includes('v0.10.1') && rd95.includes('termux-file-bridge-0.10.1.vsix') && bv95.includes('termux-file-bridge-0.10.1.vsix') && bv95.includes('Version="0.10.1"') && pkg95.description.includes('v0.10.1') && rd95.includes('Git 面板') && rd95.includes('镜像目录'));
+  ok('S95 README 写明面板不再用原生框、键盘确定可提交', rd95.includes('enterkeyhint="done"') && rd95.includes('手机软键盘「确定」') && rd95.includes('弹层不关、已输入内容保留'));
+
+  // ================================================================
+  // v0.9.2：Git 面板自绘弹层 + 连通测试健壮化 + 镜像目录可在工作区管理面板修改
+  // ================================================================
+  const extSrc92 = read(path.join(__dirname, 'extension.js'));
+  const gitHtml92 = panelOf('termuxFileBridgeGit').webview.html;
+  const T92 = ext._test || {};
+
+  // S96 Git 面板 HTML / 静态
+  ok('S96 Git 面板 HTML 含自绘弹层（form/enterkeyhint/确定/取消/IME229）', ovMarks(gitHtml92) && gitHtml92.includes('#ov.show{display:flex}') && gitHtml92.includes('font-size:16px'));
+  ok('S96 Git 面板弹层绑定 submit+组合态+ovErr+多字段 ovOpenF', ["$('ovForm').addEventListener('submit'", "compositionend", "ovPendingEnter", "ovErr(", 'function ovOpenF(', 'function ovOpen('].every(x => gitHtml92.includes(x)));
+  ok('S96 Git 原 6 个原生输入入口全改弹层消息带参', ["op:'commit',message:v", "op:'commitPush',message:v", "op:'branchNew',name:v", "op: 'remoteSet', url: vals.url, proto: vals.proto", "op: 'clone', url: vals.url, dest: vals.dest, proto: vals.proto"].every(x => gitHtml92.includes(x)) && gitHtml92.includes("ovOpen('提交'") && gitHtml92.includes("ovOpen('提交并 push'") && gitHtml92.includes("ovOpen('新建分支'") && gitHtml92.includes("ovOpenF('改远程（origin）'") && gitHtml92.includes("ovOpenF('克隆仓库'"));
+  ok('S96 Git 改远程预填当前 URL、克隆多字段且默认落点说明 ~/projects/<仓库名>', gitHtml92.includes("(gsCur && gsCur.remote) ? gsCur.remote.url : ''") && gitHtml92.includes("key: 'url'") && gitHtml92.includes("key: 'dest'") && gitHtml92.includes("key: 'proto'") && gitHtml92.includes('~/projects/<仓库名>'));
+  ok('S96 Git 测连通按钮：点击置灰并显示「测试中…」、回包恢复、成功显示耗时', gitHtml92.includes("tb.disabled = true; tb.textContent = '测试中…'") && gitHtml92.includes("tb.disabled = false; tb.textContent = '测连通'") && gitHtml92.includes("m.ok ? ('✔ 连通正常 ' + m.ms + 'ms')") && gitHtml92.includes("if (tb.disabled) return;"));
+  const gitOpBody92 = extSrc92.slice(extSrc92.indexOf('async function gitOp('), extSrc92.indexOf('function gitHtml('));
+  const gitTestBody92 = extSrc92.slice(extSrc92.indexOf('async function gitTest('), extSrc92.indexOf('async function gitOp('));
+  ok('S96 gitOp/gitTest 不再调用 showInputBox；全文件 0 处', !codeOnly91(gitOpBody92).includes('showInputBox') && !codeOnly91(gitTestBody92).includes('showInputBox') && (extSrc92.match(/showInputBox/g) || []).length === 0);
+  ok('S96 gitTest 超时 28s、忙锁防重入、ssh 非交互 env', gitTestBody92.includes('28000') && gitTestBody92.includes('gitTesting') && extSrc92.includes("ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new") && extSrc92.includes("GIT_TERMINAL_PROMPT: '0'") && extSrc92.includes('if (!env.HOME) env.HOME = os.homedir()'));
+
+  // S97 git 纯函数：env / 参数校验 / 失败提示映射
+  ok('S97 gitEnv 注入 GIT_SSH_COMMAND 非交互三参数并保证 HOME', /BatchMode=yes/.test(T92.gitEnv().GIT_SSH_COMMAND) && /ConnectTimeout=10/.test(T92.gitEnv().GIT_SSH_COMMAND) && /StrictHostKeyChecking=accept-new/.test(T92.gitEnv().GIT_SSH_COMMAND) && !!T92.gitEnv().HOME && T92.gitEnv().GIT_TERMINAL_PROMPT === '0');
+  ok('S97 分支名校验', T92.gitValidBranchName('dev') && T92.gitValidBranchName('feature/x-1') && !T92.gitValidBranchName('') && !T92.gitValidBranchName('-x') && !T92.gitValidBranchName('a b') && !T92.gitValidBranchName('a..b') && !T92.gitValidBranchName('x~y') && !T92.gitValidBranchName('/lead'));
+  ok('S97 远程 URL 校验', T92.gitValidRemoteUrl('git@github.com:u/r.git') && T92.gitValidRemoteUrl('https://github.com/u/r.git') && T92.gitValidRemoteUrl('ssh://git@host/u/r.git') && T92.gitValidRemoteUrl('/tmp/remote.git') && !T92.gitValidRemoteUrl('not a url') && !T92.gitValidRemoteUrl('ftp://x'));
+  ok('S97 提示映射：HTTPS → 换 SSH 地址', T92.gitTestHint('https://github.com/u/r.git', { err: { message: 'Command failed' }, errText: 'fatal: Authentication failed for https://github.com/u/r.git' }).includes('HTTPS 需要账号令牌，建议点「改远程」换成 SSH 地址 git@github.com:用户名/仓库.git'));
+  ok('S97 提示映射：timeout → 校园 Wi-Fi 可能拦 22 / 切 5G', T92.gitTestHint('git@github.com:u/r.git', { err: { killed: true, message: 'Command failed' }, errText: '' }).includes('连接超时：检查网络，校园 Wi-Fi 可能拦截 22 端口，可切 5G 再试'));
+  ok('S97 提示映射：SSH key / host key / DNS / 仓库不存在', T92.gitTestHint('git@github.com:u/r.git', { err: { message: 'x' }, errText: 'git@github.com: Permission denied (publickey).' }).includes('ssh-keygen -t ed25519') && T92.gitTestHint('git@github.com:u/r.git', { err: { message: 'x' }, errText: 'Host key verification failed.' }).includes('ssh-keygen -R') && T92.gitTestHint('git@github.com:u/r.git', { err: { message: 'x' }, errText: 'ssh: Could not resolve hostname github.com' }).includes('网络/DNS 解析失败') && T92.gitTestHint('git@github.com:u/r.git', { err: { message: 'x' }, errText: 'ERROR: Repository not found.' }).includes('仓库不存在或无权限'));
+  ok('S97 stderr 关键行提取（最多 2 行、240 字）', T92.gitStderrKeyLine('warning: x\nfatal: Could not read from remote repository.\nmore').includes('fatal:') && T92.gitStderrKeyLine('fatal: a\nfatal: b\nfatal: c').split(' / ').length === 2 && T92.gitStderrKeyLine('x'.repeat(500)).length <= 240);
+
+  // S98 Git 行为：带参 op、错误不关弹层、失败提示、默认落点克隆
+  setWs(proj);
+  let n98 = calls.webviewPosts.length; let e98 = errPosts().length;
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'commit', message: '   ' });
+  ok('S98 空提交信息被拒且不关弹层', errPosts().length === e98 + 1 && String(lastPost('error').msg).includes('提交信息不能为空') && !calls.webviewPosts.slice(n98).some(p => p.type === 'ovClose'));
+  e98 = errPosts().length; n98 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'commitPush', message: '' });
+  ok('S98 提交并 push 空信息被拒且不关弹层', errPosts().length === e98 + 1 && String(lastPost('error').msg).includes('提交信息不能为空') && !calls.webviewPosts.slice(n98).some(p => p.type === 'ovClose'));
+  e98 = errPosts().length;
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'branchNew', name: 'bad name' });
+  ok('S98 非法分支名被拒', errPosts().length === e98 + 1 && String(lastPost('error').msg).includes('分支名不合法'));
+  e98 = errPosts().length;
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: 'ftp://x' });
+  ok('S98 非法远程 URL 被拒', errPosts().length === e98 + 1 && String(lastPost('error').msg).includes('URL 格式不对'));
+  e98 = errPosts().length; n98 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'clone', url: '', dest: '' });
+  ok('S98 克隆缺 URL 被拒且不关弹层', errPosts().length === e98 + 1 && String(lastPost('error').msg).includes('仓库 URL 不能为空') && !calls.webviewPosts.slice(n98).some(p => p.type === 'ovClose'));
+  write(path.join(proj, 'v092.txt'), 'v92');
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'add' });
+  n98 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'commit', message: 'v092 commit' });
+  await sendTo('termuxFileBridgeGit', { type: 'refresh' });
+  let gs98 = lastPost('gitState');
+  ok('S98 提交（带 message）成功并回 ovClose', gs98.head && gs98.head.subject === 'v092 commit' && calls.webviewPosts.slice(n98).some(p => p.type === 'ovClose'));
+  n98 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'branchNew', name: 'v092branch' });
+  await sendTo('termuxFileBridgeGit', { type: 'refresh' });
+  gs98 = lastPost('gitState');
+  ok('S98 新分支（带 name）成功并回 ovClose', gs98.branch === 'v092branch' && calls.webviewPosts.slice(n98).some(p => p.type === 'ovClose'));
+  e98 = errPosts().length; n98 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: '/nonexistent-v092/repo.git' });
+  gs98 = lastPost('gitState');
+  ok('S98 改远程（带 url）成功并回 ovClose', gs98.remote && gs98.remote.url === '/nonexistent-v092/repo.git' && calls.webviewPosts.slice(n98).some(p => p.type === 'ovClose') && errPosts().length === e98);
+  n98 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeGit', { type: 'test' });
+  await sleep(400);
+  const conn98 = lastPost('conn');
+  ok('S98 连通失败：中文可操作提示 + stderr 关键行', !!conn98 && conn98.ok === false && String(conn98.msg).includes('仓库不存在或无权限') && /fatal:|does not appear|Could not read from remote repository/i.test(String(conn98.msg)) && calls.webviewPosts.slice(n98).some(p => p.type === 'conn'));
+  if (hasGit34) {
+    const bare92 = path.join(HOME, 'v092-bare.git');
+    execSync(`git init --bare -q "${bare92}"`);
+    const defTarget = path.join(HOME, 'projects', 'v092-bare');
+    n98 = calls.webviewPosts.length; responses.info = undefined;
+    await sendTo('termuxFileBridgeGit', { type: 'op', op: 'clone', url: bare92, dest: '' });
+    ok('S98 克隆（dest 留空）落默认工作区目录/<仓库名> 并回 ovClose', fs.existsSync(path.join(defTarget, '.git')) && calls.webviewPosts.slice(n98).some(p => p.type === 'ovClose'));
+    // 恢复远程为存在的本地 bare，避免影响后续
+    await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: path.join(HOME, 'remote2.git') });
+  }
+
+  // S99 镜像目录：mirrorDir 健壮化 + 校验 + 面板弹层保存生效 + 显示当前镜像路径 + 菜单/命令文案
+  delete configStore['mirrorRoot']; setWs(null);
+  ok('S99 mirrorRoot 缺失/空/空白回退默认 ~/storage/shared/CodeMirror', path.resolve(T92.mirrorRootAbs()) === path.join(HOME, 'storage', 'shared', 'CodeMirror') && path.resolve(T92.mirrorDir()) === path.join(HOME, 'storage', 'shared', 'CodeMirror') && (() => { configStore['mirrorRoot'] = ''; return path.resolve(T92.mirrorRootAbs()) === path.join(HOME, 'storage', 'shared', 'CodeMirror'); })() && (() => { configStore['mirrorRoot'] = '   '; return path.resolve(T92.mirrorRootAbs()) === path.join(HOME, 'storage', 'shared', 'CodeMirror'); })());
+  configStore['mirrorRoot'] = 'relative-mirror';
+  ok('S99 mirrorRoot 相对路径按家目录展开（不落到进程 cwd）', path.resolve(T92.mirrorRootAbs()) === path.join(HOME, 'relative-mirror'));
+  configStore['mirrorRoot'] = '~/storage/shared/CodeMirror'; setWs(proj);
+  ok('S99 默认镜像实际路径带项目名子目录', path.resolve(T92.mirrorDir()) === path.join(HOME, 'storage', 'shared', 'CodeMirror', 'demo'));
+  ok('S99 校验：空 → 恢复默认', (() => { const v = T92.validateMirrorRoot('   '); return v.ok && v.txt === '~/storage/shared/CodeMirror' && path.resolve(v.abs) === path.join(HOME, 'storage', 'shared', 'CodeMirror'); })());
+  ok('S99 校验：非共享存储被拒', (() => { const v = T92.validateMirrorRoot('~/outside-mirror'); return !v.ok && v.msg.includes('必须位于手机共享存储下'); })());
+  ok('S99 校验：相对路径被拒并提示按家目录展开', (() => { const v = T92.validateMirrorRoot('MyMirror'); return !v.ok && v.msg.includes('相对路径') && v.msg.includes('手机共享存储'); })());
+  ok('S99 校验：工作区内部 / 相同 / 上级均被拒', T92.validateMirrorRoot('~/projects/demo/Inside').msg.includes('工作区内部') && T92.validateMirrorRoot('~/projects/demo').msg.includes('不能与工作区相同') && T92.validateMirrorRoot('~/projects').msg.includes('工作区的上级'));
+  const htmlFld92 = panelOf('termuxFileBridgeFolder').webview.html;
+  ok('S99 工作区管理面板顶部有「镜像目录」按钮并显示当前镜像目录', htmlFld92.includes('id="bMirror"') && htmlFld92.includes('>镜像目录</button>') && htmlFld92.includes("$('bMirror').onclick = openMirrorModal") && htmlFld92.includes('当前镜像目录：') && htmlFld92.includes('手机文件管理器') && htmlFld92.includes('openMirror') && htmlFld92.includes('openDirect') && htmlFld92.includes('shortMirrorInput') && htmlFld92.includes('inp.oninput'));
+  await fldSend({ type: 'ready' });
+  let ps99 = lastPick();
+  ok('S99 面板状态带 mirrorRaw / mirrorNow 短路径', ps99.mirrorRaw === '~/storage/shared/CodeMirror' && ps99.mirrorNow === '内部存储/CodeMirror/demo' && ps99.appendProjectName === true && ps99.projName === 'demo' && ps99.directRaw === '~/storage/shared/Code');
+  let n99 = calls.webviewPosts.length; let e99 = errPosts().length;
+  await fldSend({ type: 'setMirror', value: '~/outside-mirror', path: PR });
+  ok('S99 面板保存：非共享存储被拒且不关弹层、设置不变', errPosts().length === e99 + 1 && String(lastPost('error').msg).includes('必须位于手机共享存储下') && !calls.webviewPosts.slice(n99).some(p => p.type === 'ovClose') && configStore['mirrorRoot'] === '~/storage/shared/CodeMirror');
+  e99 = errPosts().length; n99 = calls.webviewPosts.length;
+  await fldSend({ type: 'setMirror', value: 'MyMirror', path: PR });
+  ok('S99 面板保存：相对路径被拒且不关弹层', errPosts().length === e99 + 1 && String(lastPost('error').msg).includes('相对路径') && !calls.webviewPosts.slice(n99).some(p => p.type === 'ovClose'));
+  e99 = errPosts().length;
+  await fldSend({ type: 'setMirror', value: '~/projects/demo/MirrorIn', path: PR });
+  ok('S99 面板保存：工作区内部被拒', errPosts().length === e99 + 1 && String(lastPost('error').msg).includes('工作区内部') && configStore['mirrorRoot'] === '~/storage/shared/CodeMirror');
+  n99 = calls.webviewPosts.length;
+  await fldSend({ type: 'setMirror', value: '~/storage/shared/MyMirror', path: PR });
+  ok('S99 面板保存：改到 ~/storage/shared/MyMirror 生效 + ovClose + toast + 新状态', configStore['mirrorRoot'] === '~/storage/shared/MyMirror' && calls.webviewPosts.slice(n99).some(p => p.type === 'ovClose') && calls.webviewPosts.slice(n99).some(p => p.type === 'toast' && String(p.msg).includes('内部存储/MyMirror')) && lastPick().mirrorRaw === '~/storage/shared/MyMirror' && lastPick().mirrorNow === '内部存储/MyMirror/demo');
+  write(path.join(proj, 'mirror-v92.txt'), 'm92');
+  await cmd('termuxFileBridge.syncNow');
+  ok('S99 改镜像目录后实际 push 落到新位置', read(path.join(SHARED, 'MyMirror', 'demo', 'mirror-v92.txt')) === 'm92' && !fs.existsSync(path.join(SHARED, 'CodeMirror', 'demo', 'mirror-v92.txt')));
+  n99 = calls.webviewPosts.length;
+  await fldSend({ type: 'setMirror', value: '   ', path: PR });
+  ok('S99 面板保存：清空输入 → 恢复默认 ~/storage/shared/CodeMirror', configStore['mirrorRoot'] === '~/storage/shared/CodeMirror' && calls.webviewPosts.slice(n99).some(p => p.type === 'ovClose') && lastPick().mirrorNow === '内部存储/CodeMirror/demo');
+  await cmd('termuxFileBridge.syncNow');
+  ok('S99 恢复默认后 push 回默认位置', read(path.join(SHARED, 'CodeMirror', 'demo', 'mirror-v92.txt')) === 'm92');
+  n99 = calls.webviewPosts.length; e99 = errPosts().length;
+  await fldSend({ type: 'setDirect', value: '~/outside-direct', path: PR });
+  ok('S99 面板直连落点非共享存储被拒且不关弹层', errPosts().length === e99 + 1 && String(lastPost('error').msg).includes('必须位于手机共享存储') && !calls.webviewPosts.slice(n99).some(p => p.type === 'ovClose'));
+  n99 = calls.webviewPosts.length;
+  await fldSend({ type: 'setDirect', value: '~/storage/shared/Code9', path: PR });
+  ok('S99 面板直连落点可改并回 ovClose', configStore['directRoot'] === '~/storage/shared/Code9' && calls.webviewPosts.slice(n99).some(p => p.type === 'ovClose'));
+  configStore['directRoot'] = '~/storage/shared/Code';
+  let nCmd99 = calls.webviewPosts.length;
+  await cmd('termuxFileBridge.setMirrorRoot');
+  ok('S99 setMirrorRoot 命令 → 打开/复用工作区管理面板并弹镜像目录弹层', calls.webviewPosts.slice(nCmd99).some(p => p.type === 'openMirror'));
+  let cap99 = null;
+  responses.pick = items => { cap99 = items; return undefined; };
+  await cmd('termuxFileBridge.openSettings');
+  ok('S99 设置菜单文案指向工作区管理面板弹层', Array.isArray(cap99) && cap99.some(i => i.act === 'mirrorRoot' && i.label.includes('工作区管理')) && cap99.some(i => i.act === 'directRoot' && i.label.includes('工作区管理')));
+  let cap99m = null;
+  responses.pick = items => { cap99m = items; return undefined; };
+  await cmd('termuxFileBridge.menu');
+  responses.pick = null;
+  ok('S99 快捷菜单含「修改镜像目录」→ setMirrorRoot', Array.isArray(cap99m) && cap99m.some(i => i.cmd === 'termuxFileBridge.setMirrorRoot' && i.label.includes('镜像目录')));
+  const pkg99 = JSON.parse(read(path.join(__dirname, 'package.json')));
+  ok('S99 package.json 声明 setMirrorRoot 命令（19 条）', pkg99.contributes.commands.some(c => c.command === 'termuxFileBridge.setMirrorRoot' && c.title.includes('镜像目录')) && pkg99.contributes.commands.length === 19);
+
+
+  // ================================================================
+  // v0.10.1：全图形化（0 处原生输入框）+ 版本可见 + 远程 / SSH / GitHub 图形化管理
+  // ================================================================
+  const extSrc03 = read(path.join(__dirname, 'extension.js'));
+  const T03 = ext._test || {};
+  const pkg03 = JSON.parse(read(path.join(__dirname, 'package.json')));
+  const rd03 = read(path.join(__dirname, 'README.md'));
+  const bv03 = read(path.join(__dirname, 'build_vsix.py'));
+
+  // S100 原生输入框清零 + 版本号可见
+  ok('S100 extension.js 全文 showInputBox 0 处（注释也清零）', (extSrc03.match(/showInputBox/g) || []).length === 0 && !extSrc03.includes('askWorkspaceRoot'));
+  ok('S100 修改工作区目录命令走 openFolderModalInPanel(root) 面板弹层', extSrc03.includes("async function setWorkspaceRootCommand() {\n  return openFolderModalInPanel('root');") && extSrc03.includes("msgType = kind === 'root' ? 'openRoot'"));
+  ok('S100 EXT_VERSION / package.json 版本 0.10.1', T03.EXT_VERSION === '0.10.1' && pkg03.version === '0.10.1');
+  const lastPanel03 = id => calls.panels.filter(p => p.id === id).pop();
+  const htmlMgr03 = lastPanel03('termuxFileBridgeManager').webview.html;
+  const htmlFld03 = lastPanel03('termuxFileBridgeFolder').webview.html;
+  const htmlGit03 = lastPanel03('termuxFileBridgeGit').webview.html;
+  const htmlAi03 = lastPanel03('termuxFileBridgeAi').webview.html;
+  ok('S100 四个面板页头均显示当前版本 v0.10.1', htmlMgr03.includes('📱 手机文件管理 · v0.10.1') && htmlFld03.includes('📂 工作区管理 · v0.10.1') && htmlGit03.includes('🌿 Git 仓库 · v0.10.1') && htmlAi03.includes('⚡ AI 模型切换 · v0.10.1'));
+  ok('S100 四个面板标签标题含 v0.10.1', ['termuxFileBridgeManager','termuxFileBridgeFolder','termuxFileBridgeGit','termuxFileBridgeAi'].every(id => lastPanel03(id).title.includes('v0.10.1')) && extSrc03.includes("文件桥·Git 仓库可视化 · v' + EXT_VERSION") && extSrc03.includes("文件桥·手机文件管理 · v' + EXT_VERSION") && extSrc03.includes("文件桥·工作区管理 · v' + EXT_VERSION") && extSrc03.includes("文件桥·AI 模型切换 · v' + EXT_VERSION"));
+  ok('S100 Git 面板 render 保留版本号（EXT_VER 追加）', htmlGit03.includes("const EXT_VER = '0.10.1'") && htmlGit03.includes("' · v' + EXT_VER") && htmlGit03.includes("'🌿 ' + (s.repoName || '（未打开工作区）') + ' · v' + EXT_VER"));
+
+  // S101 统一弹层交互：Esc 取消 + 确认弹层（删除/覆盖/删除远程/克隆完成）
+  ok('S101 四个面板自绘弹层均支持 Esc 取消', [htmlMgr03, htmlFld03, htmlGit03, htmlAi03].every(h => h.includes("e.key === 'Escape'") && h.includes("$('ov').classList.contains('show')") && h.includes('ovClose()')));
+  ok('S101 管理/工作区/Git 面板含自绘确认弹层函数与确定/取消按钮', htmlMgr03.includes('function ovConfirm(') && htmlFld03.includes('function ovConfirm(') && htmlGit03.includes('function ovConfirm(') && htmlGit03.includes('function ovOpenF(') && htmlGit03.includes("$('ovOk')") === false && htmlGit03.includes('ovOk') === false ? false : true);
+  ok('S101 原 OV_HTML 确定/取消按钮贯穿所有面板', [htmlMgr03, htmlFld03, htmlGit03, htmlAi03].every(h => h.includes('id="ovOk">确定</button>') && h.includes('id="ovCancel">取消</button>') && h.includes('type="submit"')));
+  ok('S101 手机文件面板删除/覆盖确认走 confirm 消息（扩展不再弹原生模态框）', htmlMgr03.includes("m.type === 'confirm'") && htmlMgr03.includes("confirmType === 'copyIn' ? 'copyIn' : 'del'") && htmlMgr03.includes('confirmed: true') && extSrc03.includes("post({ type: 'confirm', confirmType: 'copyIn'") && extSrc03.includes("post({ type: 'confirm', confirmType: 'del'") && !extSrc03.includes("showWarningMessage(`删除 "));
+  ok('S101 工作区管理删除确认走面板 confirm 弹层', htmlFld03.includes("m.type === 'confirm'") && htmlFld03.includes("confirmed: true") && extSrc03.includes("postFolder({ type: 'confirm', confirmType: 'del'"));
+  ok('S101 Git 删除远程/克隆完成走面板确认弹层', htmlGit03.includes("ovConfirm('删除远程'") && htmlGit03.includes("op: 'remoteRemove'") && htmlGit03.includes("ovConfirm('克隆完成'") && htmlGit03.includes("type: 'openFolder'") && extSrc03.includes("postGit({ type: 'cloneDone'") && !extSrc03.includes("showInformationMessage('文件桥：克隆完成，打开新仓库？'"));
+  // 无 folderPanel 时命令会新开面板并在 ready 后补发 openRoot
+  if (lastPanel03('termuxFileBridgeFolder')) lastPanel03('termuxFileBridgeFolder').dispose();
+  const n101p = calls.panels.length;
+  await cmd('termuxFileBridge.setWorkspaceRoot');
+  const nf101 = lastPanel03('termuxFileBridgeFolder');
+  ok('S101 folderPanel 不存在时 setWorkspaceRoot 命令新建面板', calls.panels.length === n101p + 1 && !!nf101);
+  const n101post = calls.webviewPosts.length;
+  await fldSend({ type: 'ready' });
+  ok('S101 新面板 ready 后补发 openRoot（pending=root）', calls.webviewPosts.slice(n101post).some(p => p.type === 'openRoot') && extSrc03.includes("folderPendingModal = kind === 'root' ? 'root'"));
+  ok('S101 工作区管理面板含 openRoot 弹层与按钮绑定', nf101.webview.html.includes('function openRootModal(') && nf101.webview.html.includes("m.type === 'openRoot'") && nf101.webview.html.includes("$('bSetRoot').onclick = openRootModal"));
+
+  // S102 纯函数：协议判定 / GitHub 地址互转 / 归一化
+  ok('S102 remoteProtocol / label 判定', T03.remoteProtocol('git@github.com:u/r.git') === 'ssh' && T03.remoteProtocol('ssh://git@host/u/r.git') === 'ssh' && T03.remoteProtocol('https://github.com/u/r.git') === 'https' && T03.remoteProtocol('http://x/y.git') === 'https' && T03.remoteProtocol('/tmp/remote.git') === 'local' && T03.remoteProtocol('file:///tmp/x.git') === 'local' && T03.remoteProtocol('') === '' && T03.remoteProtocol('ftp://x') === 'other' && T03.remoteProtocolLabel('ssh') === 'SSH' && T03.remoteProtocolLabel('https') === 'HTTPS' && T03.remoteProtocolLabel('local') === '本地路径' && T03.remoteProtocolLabel('other') === '其他');
+  ok('S102 githubHttpsToSsh 识别 GitHub HTTPS 并转 SSH', T03.githubHttpsToSsh('https://github.com/Guzifeng0613/EditHere.git') === 'git@github.com:Guzifeng0613/EditHere.git' && T03.githubHttpsToSsh('https://github.com/Guzifeng0613/EditHere') === 'git@github.com:Guzifeng0613/EditHere.git' && T03.githubHttpsToSsh('http://www.github.com/a/b.git/') === 'git@github.com:a/b.git' && T03.githubHttpsToSsh('https://gitlab.com/a/b.git') === '' && T03.githubHttpsToSsh('git@github.com:a/b.git') === '' && T03.githubHttpsToSsh('') === '');
+  ok('S102 GitHub 地址识别 / SSH→HTTPS', T03.isGithubHttpsUrl('https://github.com/a/b.git') && !T03.isGithubHttpsUrl('git@github.com:a/b.git') && T03.isGithubSshUrl('git@github.com:a/b.git') && T03.isGithubSshUrl('ssh://git@github.com/a/b.git') && !T03.isGithubSshUrl('https://github.com/a/b.git') && T03.githubSshToHttps('git@github.com:Guzifeng0613/EditHere.git') === 'https://github.com/Guzifeng0613/EditHere.git' && T03.githubSshToHttps('https://github.com/a/b.git') === '');
+  ok('S102 extractGithubRepo 支持简写/HTTPS/SSH/ssh://，拒绝普通路径', JSON.stringify(T03.extractGithubRepo('Guzifeng0613/EditHere')) === JSON.stringify({owner:'Guzifeng0613',repo:'EditHere'}) && T03.extractGithubRepo('Guzifeng0613/EditHere.git').repo === 'EditHere' && T03.extractGithubRepo('https://github.com/a/b.git').owner === 'a' && T03.extractGithubRepo('git@github.com:a/b.git').repo === 'b' && T03.extractGithubRepo('ssh://git@github.com/a/b.git').repo === 'b' && T03.extractGithubRepo('/tmp/x.git') === null && T03.extractGithubRepo('https://gitlab.com/a/b.git') === null);
+  ok('S102 normalizeGitUrl：简写按协议拼地址、HTTPS↔SSH 互转、本地/非 GitHub 原样', T03.normalizeGitUrl('Guzifeng0613/EditHere', 'ssh') === 'git@github.com:Guzifeng0613/EditHere.git' && T03.normalizeGitUrl('Guzifeng0613/EditHere', 'https') === 'https://github.com/Guzifeng0613/EditHere.git' && T03.normalizeGitUrl('https://github.com/a/b.git', 'ssh') === 'git@github.com:a/b.git' && T03.normalizeGitUrl('git@github.com:a/b.git', 'https') === 'https://github.com/a/b.git' && T03.normalizeGitUrl('/tmp/remote.git', 'ssh') === '/tmp/remote.git' && T03.normalizeGitUrl('https://gitlab.com/a/b.git', 'ssh') === 'https://gitlab.com/a/b.git' && T03.normalizeGitUrl('Guzifeng0613/EditHere', '') === 'Guzifeng0613/EditHere');
+
+  // S104 SSH 输出解析 / 密钥检测（只 existsSync，不读私钥）/ 公钥摘要 / 443 配置 / 身份配置
+  ok('S104 parseSshAuth / sshAuthUser / sshTestText', JSON.stringify(T03.parseSshAuth("Hi Guzifeng0613! You've successfully authenticated, but GitHub does not provide shell access.\n")) === JSON.stringify({ok:true,greeting:'Hi Guzifeng0613!'}) && T03.parseSshAuth('successfully authenticated').ok === true && T03.parseSshAuth('git@github.com: Permission denied (publickey).').ok === false && T03.sshAuthUser('Hi Guzifeng0613!') === 'Guzifeng0613' && T03.sshTestText({ok:true,greeting:'Hi Guzifeng0613!'}) === '✔ 已认证为 Guzifeng0613（GitHub SSH 连接正常）' && T03.sshTestText({ok:false,msg:'连接超时',detail:'timed out'}).includes('443 端口'));
+  const oldHome103 = process.env.HOME;
+  try {
+    const tmpH = fs.mkdtempSync(path.join(ROOT, 'h103-'));
+    process.env.HOME = tmpH;
+    const k0 = T03.sshKeyStatus();
+    ok('S104 无密钥：hasKey=false，状态含生成引导', !k0.hasKey && !k0.ed25519 && !k0.ed25519Pub && k0.summary.includes('未找到 ~/.ssh/id_ed25519') && k0.pub.exists === false && k0.ssh443.enabled === false);
+    fs.mkdirSync(path.join(tmpH, '.ssh'), { recursive: true });
+    write(path.join(tmpH, '.ssh', 'id_ed25519'), 'SECRET-PRIVATE-KEY-DO-NOT-LEAK\n');
+    write(path.join(tmpH, '.ssh', 'id_ed25519.pub'), 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTKEY test@phone\n');
+    const k1 = T03.sshKeyStatus();
+    ok('S104 检测 ed25519/.pub 存在 + 公钥摘要；状态绝不泄露私钥内容', k1.hasKey && k1.ed25519 && k1.ed25519Pub && k1.summary.includes('id_ed25519 已存在') && !JSON.stringify(k1).includes('SECRET-PRIVATE') && k1.pub.exists && k1.pub.fingerprint.startsWith('ssh-ed25519 ') && k1.pub.pubText.includes('AAAAC3Nza') && !JSON.stringify(k1.pub).includes('SECRET-PRIVATE'));
+    const g0 = await T03.sshGenerateKey();
+    ok('S104 已有密钥时「生成 SSH 密钥」拒覆盖', !g0.ok && g0.msg.includes('已存在，不覆盖') && read(path.join(tmpH, '.ssh', 'id_ed25519')) === 'SECRET-PRIVATE-KEY-DO-NOT-LEAK\n');
+    write(path.join(tmpH, '.ssh', 'config'), 'Host other\n    HostName example.com\n');
+    const e443 = T03.sshSet443(true);
+    const cfg1 = read(path.join(tmpH, '.ssh', 'config'));
+    ok('S104 GitHub 443 开关：写标记块且保留原配置', e443.ok && e443.enabled && T03.sshConfig443State().enabled && cfg1.includes('termux-file-bridge github-443') && /Host github\.com/.test(cfg1) && /HostName ssh\.github\.com/.test(cfg1) && /Port 443/.test(cfg1) && cfg1.includes('Host other'));
+    const d443 = T03.sshSet443(false);
+    const cfg2 = read(path.join(tmpH, '.ssh', 'config'));
+    ok('S104 GitHub 443 开关：撤销只删标记块', d443.ok && !d443.enabled && !T03.sshConfig443State().enabled && !cfg2.includes('termux-file-bridge github-443') && !cfg2.includes('ssh.github.com') && cfg2.includes('Host other'));
+    const gi1 = await T03.gitSetIdentity('Alice', 'alice@example.com');
+    const gi2 = await T03.gitSetIdentity('   ', 'x@y.z');
+    const gi3 = await T03.gitSetIdentity('Bob', 'not-an-email');
+    const gc = read(path.join(tmpH, '.gitconfig'));
+    ok('S104 gitSetIdentity 写 git config --global + 空名/坏邮箱被拒', gi1.ok && gc.includes('Alice') && gc.includes('alice@example.com') && !gi2.ok && gi2.msg.includes('user.name 不能为空') && !gi3.ok && gi3.msg.includes('user.email'));
+
+    const tmpH2 = fs.mkdtempSync(path.join(ROOT, 'h103-rsa-'));
+    process.env.HOME = tmpH2;
+    fs.mkdirSync(path.join(tmpH2, '.ssh'), { recursive: true });
+    write(path.join(tmpH2, '.ssh', 'id_rsa'), 'RSA-SECRET-NO-LEAK\n');
+    const k2 = T03.sshKeyStatus();
+    ok('S104 仅有 id_rsa：hasKey=true 且提示改用 ed25519，不泄露私钥', k2.hasKey && !k2.ed25519 && k2.rsa && k2.summary.includes('id_rsa') && k2.summary.includes('ed25519') && !JSON.stringify(k2).includes('RSA-SECRET'));
+
+    const tmpH3 = fs.mkdtempSync(path.join(ROOT, 'h103-gen-'));
+    process.env.HOME = tmpH3;
+    const gen1 = await T03.sshGenerateKey();
+    const k3 = T03.sshKeyStatus();
+    ok('S104 无密钥时「生成 SSH 密钥」实际生成 ed25519 + .pub 并展示摘要', gen1.ok && k3.ed25519 && k3.ed25519Pub && k3.pub.exists && k3.pub.fingerprint.startsWith('ssh-ed25519 ') && k3.summary.includes('id_ed25519 已存在'));
+    const gen2 = await T03.sshGenerateKey();
+    ok('S104 生成后再次点生成不覆盖', !gen2.ok && gen2.msg.includes('已存在，不覆盖'));
+  } finally { process.env.HOME = oldHome103; }
+
+  // S103 Git 面板 HTML 与 gitState 扩展 / 远程块 / 协议切换 / 删除远程 / 身份图形化设置
+  ok('S103 Git 面板含远程块与协议徽章标记', ['id="gconn"','id="gRemoteRow"','id="gNoRemote"','id="gRemoteBtns"','id="gHostRow"','badge','SSH','HTTPS','本地路径','id="bGrEdit"','id="bGrClone"','id="bGrCopy"','id="bGrDel"','复制 URL','删除远程'].every(x => htmlGit03.includes(x)));
+  ok('S103 Git 面板含 SSH 与 GitHub 图形化管理块', ['<h3>SSH 与 GitHub</h3>','id="gSshBox"','id="gSshKey"','id="gSshPub"','id="bSshGen"','id="bSshCopy"','id="bSshTest"','id="bSsh443"','id="gSshConn"','id="gIdentRow"','id="bIdSet"','生成 SSH 密钥','复制公钥','测试 GitHub SSH','GitHub 走 443 端口','设置 Git 身份','已认证为','正在测试 ssh -T git@github.com','GitHub → Settings → SSH and GPG keys'].every(x => htmlGit03.includes(x)));
+  ok('S103 Git 面板含 GitHub HTTPS 提示与协议选择/一键换 SSH 逻辑', ['GitHub HTTPS 需用户名+个人令牌 PAT','换成 SSH 地址','bGToSsh','id="ovTip"','ghExtract','ghAutoConvert','type: \'proto\'','SSH（推荐）','HTTPS（需令牌 PAT）','owner/repo 简写','默认走 SSH','默认 HTTPS','openRemoteOv','openCloneOv','updateGhTip'].every(x => htmlGit03.includes(x)));
+  ok('S103 Git 面板消息：sshText/SSH 身份/cloneDone/ssh 操作', ['m.sshText','SSH 身份：','cloneDone','openFolder','sshGenerate','sshCopyPub','sshTest','sshToggle443','gitIdentitySet','sshInfo'].every(x => htmlGit03.includes(x)) || ['m.sshText','SSH 身份：','cloneDone','openFolder','sshGenerate','sshCopyPub','sshTest','sshToggle443','gitIdentitySet'].every(x => htmlGit03.includes(x)));
+  const gitOpBody03 = extSrc03.slice(extSrc03.indexOf('async function gitOp('), extSrc03.indexOf('function gitHtml('));
+  const gitTestBody03 = extSrc03.slice(extSrc03.indexOf('async function gitTest('), extSrc03.indexOf('async function gitOp('));
+  ok('S103 gitOp 归一化远程/克隆并按 GitHub HTTPS 提醒；含 remoteRemove', gitOpBody03.includes('normalizeGitUrl') && gitOpBody03.includes('m.proto') && gitOpBody03.includes("case 'remoteRemove'") && gitOpBody03.includes('isGithubHttpsUrl(url)') && gitOpBody03.includes("postGit({ type: 'cloneDone'"));
+  ok('S103 gitTest 仅 GitHub SSH 附带 sshProbeGithub 并回 sshText', gitTestBody03.includes('isGithubSshUrl(s.remote.url)') && gitTestBody03.includes('sshProbeGithub()') && gitTestBody03.includes('Promise.all') && gitTestBody03.includes('sshText') && gitTestBody03.includes('SSH 身份：'));
+  // gitState 行为：本地协议 → SSH 协议（简写）→ HTTPS 协议提醒 → 删除远程 → 恢复 + 身份图形化设置
+  setWs(proj);
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: path.join(HOME, 'remote2.git') });
+  let gs103 = lastPost('gitState');
+  ok('S103 gitState 返回协议/身份/SSH 密钥/版本（本地路径）', gs103.remote && gs103.remoteProto === 'local' && gs103.remoteProtoLabel === '本地路径' && gs103.remoteIsGithub === false && gs103.version === '0.10.1' && gs103.sshKeys && typeof gs103.sshKeys.hasKey === 'boolean' && gs103.sshKeys.pub && gs103.identity);
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: 'Guzifeng0613/EditHere', proto: 'ssh' });
+  gs103 = lastPost('gitState');
+  ok('S103 改远程：owner/repo 简写 + SSH 协议 → git@github.com 地址', gs103.remote && gs103.remote.url === 'git@github.com:Guzifeng0613/EditHere.git' && gs103.remoteProto === 'ssh' && gs103.remoteProtoLabel === 'SSH' && gs103.remoteIsGithub === true && gs103.githubSshSuggested === '');
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: 'https://github.com/Guzifeng0613/EditHere.git', proto: 'https' });
+  gs103 = lastPost('gitState');
+  ok('S103 改远程：GitHub HTTPS → 徽章 HTTPS + 给 SSH 建议 + toast 提醒令牌', gs103.remoteProto === 'https' && gs103.remoteProtoLabel === 'HTTPS' && gs103.remoteIsGithub === true && gs103.githubSshSuggested === 'git@github.com:Guzifeng0613/EditHere.git' && String(lastPost('toast').msg).includes('个人令牌'));
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: 'https://github.com/Guzifeng0613/EditHere.git', proto: 'ssh' });
+  gs103 = lastPost('gitState');
+  ok('S103 改远程：粘贴 GitHub HTTPS + 选 SSH 协议 → 转成 SSH 地址', gs103.remote && gs103.remote.url === 'git@github.com:Guzifeng0613/EditHere.git' && gs103.remoteProto === 'ssh');
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteRemove' });
+  gs103 = lastPost('gitState');
+  ok('S103 删除远程（确认后 remoteRemove）→ 无 remote 且回 ovClose', !gs103.remote && gs103.isRepo === true && calls.webviewPosts.some(p => p.type === 'ovClose'));
+  await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: path.join(HOME, 'remote2.git') });
+  let e103 = errPosts().length; let n103 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeGit', { type: 'gitIdentitySet', name: 'Tester', email: 'tester@example.com' });
+  gs103 = lastPost('gitState');
+  ok('S103 图形化设置 Git 身份（name+email）写入并回 ovClose/toast', gs103.identity && gs103.identity.ok && gs103.identity.name === 'Tester' && gs103.identity.email === 'tester@example.com' && calls.webviewPosts.slice(n103).some(p => p.type === 'ovClose') && errPosts().length === e103);
+  e103 = errPosts().length; n103 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeGit', { type: 'gitIdentitySet', name: 'Tester', email: 'bad-email' });
+  ok('S103 身份邮箱非法被拒且不关弹层', errPosts().length === e103 + 1 && String(lastPost('error').msg).includes('user.email') && !calls.webviewPosts.slice(n103).some(p => p.type === 'ovClose'));
+
+  // S105 Git 测连通（本地 bare 仓库）+ 克隆协议字段 + 升级/文档同步
+  n103 = calls.webviewPosts.length;
+  await sendTo('termuxFileBridgeGit', { type: 'test' });
+  let conn105 = null;
+  for (let i = 0; i < 60; i++) { await sleep(100); conn105 = calls.webviewPosts.slice(n103).filter(p => p.type === 'conn').pop(); if (conn105) break; }
+  ok('S105 测连通本地 bare 仓库成功并显示耗时、无 sshText（非 GitHub SSH 不跑 ssh）', !!conn105 && conn105.ok === true && typeof conn105.ms === 'number' && conn105.msg === '远程可达' && !conn105.sshText && extSrc03.includes("if (!r.err) { postGit({ type: 'conn', ok: true, ms, msg: '远程可达', ssh: sshInfo, sshText }); return; }"));
+  ok('S105 Git 面板探测 SSH 身份提示（超时建议 443 / ssh 密钥生成建议）', T03.gitTestHint('git@github.com:u/r.git', { err: { killed: true, message: 'x' }, errText: '' }).includes('ssh.github.com:443') && T03.gitTestHint('git@github.com:u/r.git', { err: { message: 'x' }, errText: 'Permission denied (publickey)' }).includes('ssh-keygen'));
+  ok('S105 版本/文档/打包脚本同步 v0.10.1', pkg03.version === '0.10.1' && rd03.includes('v0.10.1') && rd03.includes('termux-file-bridge-0.10.1.vsix') && bv03.includes('termux-file-bridge-0.10.1.vsix') && bv03.includes('Version="0.10.1"'));
+  ok('S105 README 写明 SSH/GitHub 图形化管理、443 开关、身份设置与已知局限', ['SSH 与 GitHub','生成 SSH 密钥','复制公钥','GitHub 走 443 端口','设置 Git 身份','owner/repo','默认走 SSH','已知局限（v0.10.1）','覆盖'].every(x => rd03.includes(x)) && rd03.includes('GitHub HTTPS 需用户名+个人令牌 PAT'));
+  ok('S105 showQuickPick 仅纯点选列表（无输入框；全文件 0 处 showInputBox）', (extSrc03.match(/showQuickPick/g) || []).length >= 6 && !extSrc03.includes('showInputBox'));
+
+
+  // ============ v0.10.1 双向同步（twoway 默认 true）+ 启动自动校验进度条 ============
+  const TX = ext._test;
+  const tenth = path.join(HOME, 'projects', 'tenth');
+  const tenthMir = path.join(SHARED, 'CodeMirror', 'tenth');
+  const pkg10 = JSON.parse(read(path.join(__dirname, 'package.json')));
+  const rd10 = read(path.join(__dirname, 'README.md'));
+  const bv10 = read(path.join(__dirname, 'build_vsix.py'));
+  const extSrc10 = read(path.join(__dirname, 'extension.js'));
+
+  // S106 默认设置 + 基线读写 + 首次内容握手（不把单边文件当删除）
+  delete configStore['twoWay']; delete configStore['pollMs']; delete configStore['conflictPolicy']; delete configStore['mirrorRoot']; delete configStore['appendProjectName'];
+  ok('S106 twoWay 默认 true + pollMs 默认 2500 + conflictPolicy 默认 newer', TX.twoWayOn() === true && TX.pollMs() === 2500 && TX.conflictPolicy() === 'newer');
+  ok('S106 package.json 声明 twoWay 默认 true / pollMs / conflictPolicy / showSyncProgress 命令', pkg10.version === '0.10.1' && pkg10.contributes.configuration.properties['termuxFileBridge.twoWay'].default === true && pkg10.contributes.configuration.properties['termuxFileBridge.pollMs'].default === 2500 && pkg10.contributes.configuration.properties['termuxFileBridge.conflictPolicy'].enum.join(',') === 'newer,workspace,mirror' && pkg10.contributes.commands.some(c => c.command === 'termuxFileBridge.showSyncProgress' && c.title.includes('同步记录')) && pkg10.contributes.commands.find(c => c.command === 'termuxFileBridge.syncNow').title.includes('双向'));
+  fs.rmSync(tenth, { recursive: true, force: true }); fs.rmSync(tenthMir, { recursive: true, force: true });
+  fs.rmSync(path.join(HOME, '.termux-file-bridge', 'sync-state'), { recursive: true, force: true });
+  write(path.join(tenth, 'keep.txt'), 'same');
+  write(path.join(tenth, 'ws_only.txt'), 'w1');
+  write(path.join(tenthMir, 'keep.txt'), 'same');
+  write(path.join(tenthMir, 'mir_only.txt'), 'm1');
+  setWs(tenth); configStore['twoWay'] = true;
+  const stPath10 = TX.syncStatePath(tenth);
+  TX.saveBaseline(tenth, { mirror: tenthMir, files: { 'keep.txt': { size: 4, mtimeMs: 111, sha256: 'abc', wsMtimeMs: 111, mirMtimeMs: 111 } }, dirs: [] });
+  const lb10 = TX.loadBaseline(tenth, tenthMir);
+  ok('S106 基线读写：路径在 ~/.termux-file-bridge/sync-state/<hash>.json 且可读回', stPath10.includes(path.join('.termux-file-bridge', 'sync-state')) && stPath10.endsWith('.json') && lb10 && lb10.files['keep.txt'].sha256 === 'abc' && TX.loadBaseline(tenth, tenthMir + '-other') === null);
+  fs.unlinkSync(stPath10);
+  // 旧基线缺失 → 首次握手；顺带让 mock 有 withProgress 可用但不走 withProgress（手动）
+  await cmd('termuxFileBridge.syncNow');
+  let r106 = TX.getLastResult(); let pr106 = TX.getSyncProgress();
+  ok('S106 首次握手：仅工作区文件复制到镜像、仅镜像文件回传到工作区、相同内容记基线（不当删除）', r106 && r106.firstHandshake === true && read(path.join(tenthMir, 'ws_only.txt')) === 'w1' && read(path.join(tenth, 'mir_only.txt')) === 'm1' && read(path.join(tenthMir, 'keep.txt')) === 'same' && read(path.join(tenth, 'keep.txt')) === 'same' && r106.deleted === 0 && r106.conflicts === 0 && r106.pulled === 1 && r106.updated === 1);
+  const state106 = JSON.parse(read(stPath10));
+  ok('S106 握手后写下基线：含每个文件的 size/mtimeMs/sha256', ['keep.txt', 'ws_only.txt', 'mir_only.txt'].every(k => state106.files[k] && typeof state106.files[k].size === 'number' && typeof state106.files[k].mtimeMs === 'number' && /^[0-9a-f]{64}$/.test(state106.files[k].sha256)) && state106.mirror === path.resolve(tenthMir));
+  ok('S106 同步进度面板自动打开：标题 v0.10.1 + 大进度条 + 完成汇总 + 历史', calls.panels.some(p => p.id === 'termuxFileBridgeSync' && p.title.includes('文件桥·同步进度') && p.title.includes('v0.10.1') && p.webview.html.includes('id="fill"') && p.webview.html.includes('阶段') === false && p.webview.html.includes('最近同步记录') && p.webview.html.includes('扫描') && p.webview.html.includes('已是最新')) && pr106.phase === 'done' && pr106.summary && pr106.summary.scanned === 3 && pr106.summary.updated === 1 && pr106.summary.pulled === 1 && TX.getHistory().length >= 1);
+  const sp10 = calls.panels.filter(p => p.id === 'termuxFileBridgeSync').pop();
+  await sp10._msgCb({ type: 'ready' });
+  const readyPost10 = calls.webviewPosts.filter(p => p.type === 'syncProgress').pop();
+  ok('S106 进度面板 ready 后回传当前状态（含 summary 与历史）', readyPost10 && readyPost10.state && readyPost10.state.phase === 'done' && readyPost10.state.summary && calls.webviewPosts.some(p => p.type === 'syncHistory' && Array.isArray(p.history) && p.history.length >= 1));
+
+  // S107 三方对比：仅工作区改 / 仅镜像改 / 两边同改 / 删除传播 / 新增
+  write(path.join(tenth, 'keep.txt'), 'ws-edit-1');
+  await cmd('termuxFileBridge.syncNow');
+  let r107 = TX.getLastResult();
+  ok('S107 仅工作区改：同步到镜像（更新计数）', read(path.join(tenthMir, 'keep.txt')) === 'ws-edit-1' && r107.updated >= 1 && r107.pulled === 0 && r107.conflicts === 0);
+  write(path.join(tenthMir, 'keep.txt'), 'mirror-edit-2');
+  await cmd('termuxFileBridge.syncNow');
+  r107 = TX.getLastResult();
+  ok('S107 仅镜像改（手机侧保存）：写回工作区（回传计数）', read(path.join(tenth, 'keep.txt')) === 'mirror-edit-2' && r107.pulled >= 1 && r107.updated === 0 && r107.conflicts === 0);
+  write(path.join(tenth, 'keep.txt'), 'both-same'); write(path.join(tenthMir, 'keep.txt'), 'both-same');
+  await cmd('termuxFileBridge.syncNow');
+  r107 = TX.getLastResult();
+  const st107 = JSON.parse(read(stPath10));
+  ok('S107 两边改成相同内容：不写任何一边，只更新基线', r107.updated === 0 && r107.pulled === 0 && r107.conflicts === 0 && st107.files['keep.txt'].sha256 === require('crypto').createHash('sha256').update('both-same').digest('hex'));
+  write(path.join(tenth, 'add-ws.txt'), 'a1');
+  await cmd('termuxFileBridge.syncNow');
+  ok('S107 工作区新增文件同步到镜像', read(path.join(tenthMir, 'add-ws.txt')) === 'a1');
+  write(path.join(tenthMir, 'add-mir.txt'), 'b1');
+  await cmd('termuxFileBridge.syncNow');
+  ok('S107 镜像新增文件（手机侧新建）回传工作区', read(path.join(tenth, 'add-mir.txt')) === 'b1');
+  fs.unlinkSync(path.join(tenth, 'add-ws.txt'));
+  await cmd('termuxFileBridge.syncNow');
+  r107 = TX.getLastResult();
+  ok('S107 工作区删除 → 镜像也删除（删除计数）', !fs.existsSync(path.join(tenthMir, 'add-ws.txt')) && r107.deleted >= 1);
+  fs.unlinkSync(path.join(tenthMir, 'add-mir.txt'));
+  await cmd('termuxFileBridge.syncNow');
+  r107 = TX.getLastResult();
+  ok('S107 镜像删除（手机侧删文件）→ 工作区也删除', !fs.existsSync(path.join(tenth, 'add-mir.txt')) && r107.deleted >= 1);
+
+  // S108 冲突：newer 胜出 + 备份败方；workspace/mirror 策略；一边删一边改
+  const c1 = path.join(tenth, 'conflict.txt'), c1m = path.join(tenthMir, 'conflict.txt');
+  write(c1, 'base'); await cmd('termuxFileBridge.syncNow');
+  const tOld = new Date(Date.now() - 8000), tNew = new Date(Date.now() - 1000);
+  write(c1, 'ws-older'); fs.utimesSync(c1, tOld, tOld);
+  write(c1m, 'mirror-newer'); fs.utimesSync(c1m, tNew, tNew);
+  await cmd('termuxFileBridge.syncNow');
+  let r108 = TX.getLastResult();
+  const confBase108 = path.join(HOME, '.termux-file-bridge', 'conflicts');
+  const listConf = () => { const out = []; const rec = d => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const fp = path.join(d, e.name); if (e.isDirectory()) rec(fp); else out.push(fp); } }; if (fs.existsSync(confBase108)) rec(confBase108); return out; };
+  const backups108 = listConf();
+  ok('S108 冲突默认 newer：镜像修改时间较新胜出，工作区更新为镜像内容', read(c1) === 'mirror-newer' && read(c1m) === 'mirror-newer' && r108.conflicts === 1 && r108.pulled >= 1);
+  ok('S108 冲突败方原文件备份到 ~/.termux-file-bridge/conflicts/<时间戳>/<相对路径>', backups108.length >= 1 && backups108.some(p => p.endsWith(path.join('conflict.txt')) && read(p) === 'ws-older') && r108.backedUp.length >= 1 && r108.backedUp[0].includes(path.join('.termux-file-bridge', 'conflicts')));
+  // workspace 策略：工作区较旧也胜出
+  configStore['conflictPolicy'] = 'workspace';
+  write(c1, 'ws-policy-win'); fs.utimesSync(c1, tOld, tOld);
+  write(c1m, 'mirror-policy-lose'); fs.utimesSync(c1m, tNew, tNew);
+  await cmd('termuxFileBridge.syncNow');
+  r108 = TX.getLastResult();
+  ok('S108 conflictPolicy=workspace：工作区胜出并备份镜像旧内容', read(c1) === 'ws-policy-win' && read(c1m) === 'ws-policy-win' && r108.conflicts === 1 && listConf().some(p => p.endsWith('conflict.txt') && read(p) === 'mirror-policy-lose'));
+  // mirror 策略：镜像较旧也胜出
+  configStore['conflictPolicy'] = 'mirror';
+  write(c1, 'ws-lose-2'); fs.utimesSync(c1, tNew, tNew);
+  write(c1m, 'mirror-win-2'); fs.utimesSync(c1m, tOld, tOld);
+  await cmd('termuxFileBridge.syncNow');
+  r108 = TX.getLastResult();
+  ok('S108 conflictPolicy=mirror：镜像胜出并备份工作区旧内容', read(c1) === 'mirror-win-2' && read(c1m) === 'mirror-win-2' && r108.conflicts === 1 && listConf().some(p => p.endsWith('conflict.txt') && read(p) === 'ws-lose-2'));
+  delete configStore['conflictPolicy']; // 回到 newer
+  // 一边删一边改：默认 newer 保留仍存在（被修改）的一方
+  fs.unlinkSync(c1); write(c1m, 'mirror-modified');
+  await cmd('termuxFileBridge.syncNow');
+  r108 = TX.getLastResult();
+  ok('S108 冲突：工作区删 / 镜像改 → 默认保留仍存在的镜像修改并写回工作区', read(c1) === 'mirror-modified' && read(c1m) === 'mirror-modified' && r108.conflicts === 1 && r108.pulled >= 1);
+  fs.unlinkSync(c1m); write(c1, 'ws-modified');
+  await cmd('termuxFileBridge.syncNow');
+  r108 = TX.getLastResult();
+  ok('S108 冲突：镜像删 / 工作区改 → 默认保留仍存在的工作区修改并写回镜像', read(c1) === 'ws-modified' && read(c1m) === 'ws-modified' && r108.conflicts === 1 && r108.updated >= 1);
+  // 显式 workspace 策略下 工作区删 / 镜像改 → 删除胜出，镜像文件先备份
+  configStore['conflictPolicy'] = 'workspace';
+  fs.unlinkSync(c1); write(c1m, 'mirror-to-be-backed');
+  await cmd('termuxFileBridge.syncNow');
+  r108 = TX.getLastResult();
+  ok('S108 冲突：workspace 策略下工作区删除胜出，先备份镜像修改再删除两侧', !fs.existsSync(c1) && !fs.existsSync(c1m) && r108.conflicts === 1 && listConf().some(p => p.endsWith('conflict.txt') && read(p) === 'mirror-to-be-backed'));
+  delete configStore['conflictPolicy'];
+
+  // S109 排除 / 空目录 / 重命名 / 防循环（无改动二次同步不写文件）
+  write(path.join(tenth, 'node_modules', 'ws-only.js'), 'nm');
+  write(path.join(tenth, '.git', 'config'), 'git');
+  write(path.join(tenthMir, 'node_modules', 'mir-only.js'), 'nm2');
+  write(path.join(tenthMir, '.git', 'evil'), 'git2');
+  await cmd('termuxFileBridge.syncNow');
+  ok('S109 exclude 两侧都排除（.git / node_modules 不传播、原有保留）', !fs.existsSync(path.join(tenthMir, 'node_modules', 'ws-only.js')) && !fs.existsSync(path.join(tenthMir, '.git', 'config')) && !fs.existsSync(path.join(tenth, 'node_modules', 'mir-only.js')) && !fs.existsSync(path.join(tenth, '.git', 'evil')) && read(path.join(tenth, 'node_modules', 'ws-only.js')) === 'nm' && read(path.join(tenth, '.git', 'config')) === 'git' && read(path.join(tenthMir, 'node_modules', 'mir-only.js')) === 'nm2' && read(path.join(tenthMir, '.git', 'evil')) === 'git2');
+  fs.mkdirSync(path.join(tenth, 'emptyA', 'sub'), { recursive: true });
+  await cmd('termuxFileBridge.syncNow');
+  ok('S109 工作区空目录同步到镜像', fs.existsSync(path.join(tenthMir, 'emptyA', 'sub')) && fs.statSync(path.join(tenthMir, 'emptyA', 'sub')).isDirectory());
+  fs.rmSync(path.join(tenth, 'emptyA'), { recursive: true, force: true });
+  await cmd('termuxFileBridge.syncNow');
+  ok('S109 工作区删空目录 → 镜像空目录清理', !fs.existsSync(path.join(tenthMir, 'emptyA')));
+  fs.mkdirSync(path.join(tenthMir, 'mirrorEmpty', 'inner'), { recursive: true });
+  await cmd('termuxFileBridge.syncNow');
+  ok('S109 镜像空目录同步到工作区', fs.existsSync(path.join(tenth, 'mirrorEmpty', 'inner')) && fs.statSync(path.join(tenth, 'mirrorEmpty', 'inner')).isDirectory());
+  fs.rmSync(path.join(tenthMir, 'mirrorEmpty'), { recursive: true, force: true });
+  await cmd('termuxFileBridge.syncNow');
+  ok('S109 镜像删空目录 → 工作区空目录清理', !fs.existsSync(path.join(tenth, 'mirrorEmpty')));
+  write(path.join(tenth, 'rename-me.txt'), 'r1'); await cmd('termuxFileBridge.syncNow');
+  fs.renameSync(path.join(tenth, 'rename-me.txt'), path.join(tenth, 'renamed.txt'));
+  await cmd('termuxFileBridge.syncNow');
+  ok('S109 重命名=删+增：旧名镜像删除、新名镜像出现', !fs.existsSync(path.join(tenthMir, 'rename-me.txt')) && read(path.join(tenthMir, 'renamed.txt')) === 'r1');
+  const rA = await cmd('termuxFileBridge.syncNow');
+  const rB = await cmd('termuxFileBridge.syncNow');
+  const r109 = TX.getLastResult();
+  ok('S109 防循环：同步写入后再同步无任何改动（更新/回传/删除/冲突=0）且基线稳定', r109.updated === 0 && r109.pulled === 0 && r109.deleted === 0 && r109.conflicts === 0 && r109.ok === true);
+  // 镜像路径的内建 watcher 回调不触发（由 schedule 忽略镜像内路径）
+  const beforeW = TX.getHistory().length;
+  watcherCbs.change.forEach(cb => cb({ fsPath: path.join(tenthMir, 'renamed.txt') }));
+  await sleep(1200);
+  ok('S109 镜像内路径被工作区 watcher 忽略（防自触发）', TX.getHistory().length === beforeW);
+
+  // S110 启动自动校验：withProgress 通知进度条 + 状态栏进度 + 进度事件序列 + 进度面板 + 设置开关
+  write(path.join(tenth, 'startup-new.txt'), 'startup');
+  write(path.join(tenthMir, 'startup-mir.txt'), 'startup-m');
+  calls.progressCalls.length = 0; calls.progressReports.length = 0;
+  configStore['twoWay'] = true; configStore['pollMs'] = 2500;
+  ext.deactivate();
+  ext.activate(newContext());
+  let waited110 = 0;
+  while (waited110 < 6000 && !(TX.getSyncProgress().phase === 'done' && TX.getLastResult() && TX.getLastResult().trigger === 'startup')) { await sleep(150); waited110 += 150; }
+  const r110 = TX.getLastResult();
+  const pr110 = TX.getSyncProgress();
+  const ev110 = TX.getSyncEvents();
+  ok('S110 激活后自动跑全量校验（trigger=startup，双向内容到位）', !!r110 && r110.trigger === 'startup' && read(path.join(tenthMir, 'startup-new.txt')) === 'startup' && read(path.join(tenth, 'startup-mir.txt')) === 'startup-m');
+  ok('S110 启动校验调用 vscode.window.withProgress（Notification，messages 带 increment）', calls.progressCalls.length >= 1 && calls.progressCalls.some(o => o.location === 15 && String(o.title).includes('启动校验')) && calls.progressReports.length >= 2 && calls.progressReports.some(r => typeof r.message === 'string' && r.message.includes('校验')) && calls.progressReports.some(r => typeof r.message === 'string' && r.message.includes('同步') && typeof r.increment === 'number'));
+  const phases110 = ev110.map(e => e.phase);
+  ok('S110 进度事件序列：scan → sync → done', phases110.indexOf('scan') >= 0 && phases110.indexOf('sync') > phases110.indexOf('scan') && phases110.lastIndexOf('done') > phases110.indexOf('sync') && ev110.some(e => e.phase === 'scan' && e.message.includes('校验')) && ev110.some(e => e.phase === 'sync' && /\d+\/\d+/.test(e.message)) && pr110.phase === 'done' && pr110.running === false && pr110.summary && typeof pr110.summary.durationMs === 'number');
+  ok('S110 状态栏同步中显示旋转 + 校验/同步进度，空闲回云图标', calls.statusTexts.some(t => String(t).startsWith('$(sync~spin) 校验')) && calls.statusTexts.some(t => String(t).startsWith('$(sync~spin) 同步')) && calls.statusTexts.includes('$(cloud)'));
+  const bar110 = calls.statusItems.filter(s => s.command === 'termuxFileBridge.syncNow').pop();
+  ok('S110 状态栏 tooltip 显示双向同步上次时间与结果', !!bar110 && String(bar110.tooltip).includes('双向同步') && String(bar110.tooltip).includes('上次结果') && String(bar110.tooltip).includes('更新') && String(bar110.tooltip).includes('冲突'));
+  const sp110 = calls.panels.filter(p => p.id === 'termuxFileBridgeSync').pop();
+  await sp110._msgCb({ type: 'ready' });
+  ok('S110 启动自动打开同步进度面板并显示完成汇总（扫描/更新/回传/删除/冲突/耗时）', !!sp110 && sp110.title.includes('v0.10.1') && calls.webviewPosts.filter(p => p.type === 'syncProgress').some(p => p.state && p.state.phase === 'done' && p.state.summary && p.state.summary.scanned >= 3 && typeof p.state.summary.updated === 'number' && typeof p.state.summary.pulled === 'number'));
+  await cmd('termuxFileBridge.showSyncProgress');
+  ok('S110 命令「查看同步记录/进度」可复用/打开同步进度面板（reveal）', calls.reveals >= 1);
+  // 设置菜单开关 twoWay（纯点选列表，无输入框）
+  responses.pick = items => items.find(i => i.act === 'twoWay');
+  await cmd('termuxFileBridge.openSettings');
+  ok('S110 设置菜单可切换 twoWay=false（退回单向）', configStore['twoWay'] === false && calls.info.some(m => m.includes('退回单向')));
+  responses.pick = items => items.find(i => i.act === 'twoWay');
+  await cmd('termuxFileBridge.openSettings');
+  ok('S110 设置菜单再切回 twoWay=true', configStore['twoWay'] === true);
+  responses.pick = items => items.find(i => i.act === 'conflict');
+  await cmd('termuxFileBridge.openSettings'); // 无 pick 返回 → 不改
+  responses.pick = null;
+
+  // S111 镜像侧轮询触发：模拟手机侧新建/改/删，≤~3s 同步回工作区
+  configStore['pollMs'] = 500; configStore['twoWay'] = true; configStore['autoSync'] = true;
+  ext.deactivate();
+  const h111Before = TX.getHistory().length;
+  ext.activate(newContext());
+  let w111 = 0; while (w111 < 7000 && !(TX.getHistory().length > h111Before && TX.getLastResult() && TX.getLastResult().trigger === 'startup' && TX.getSyncProgress().phase === 'done')) { await sleep(100); w111 += 100; }
+  await sleep(1200); // 等启动校验完成、忽略窗口过去与首轮轮询快照
+  const pollAdd = path.join(tenthMir, 'poll-phone-new.txt');
+  write(pollAdd, 'from-phone-poll');
+  let pollOk = false;
+  for (let i = 0; i < 30; i++) { await sleep(200); if (fs.existsSync(path.join(tenth, 'poll-phone-new.txt')) && read(path.join(tenth, 'poll-phone-new.txt')) === 'from-phone-poll') { pollOk = true; break; } }
+  ok('S111 镜像侧轮询感知手机新建文件并回传工作区（≤~4s，pollMs=500）', pollOk && TX.getLastResult() && TX.getLastResult().trigger === 'auto');
+  const pollEdit = path.join(tenthMir, 'poll-phone-new.txt'); write(pollEdit, 'phone-edited');
+  let pollEditOk = false;
+  for (let i = 0; i < 30; i++) { await sleep(200); if (read(path.join(tenth, 'poll-phone-new.txt')) === 'phone-edited') { pollEditOk = true; break; } }
+  ok('S111 镜像侧轮询感知手机改内容并写回工作区', pollEditOk);
+  fs.unlinkSync(pollEdit);
+  let pollDelOk = false;
+  for (let i = 0; i < 30; i++) { await sleep(200); if (!fs.existsSync(path.join(tenth, 'poll-phone-new.txt'))) { pollDelOk = true; break; } }
+  ok('S111 镜像侧轮询感知手机删除并删除工作区文件', pollDelOk);
+  // 工作区改 → 镜像：watcher 自动防抖（twoWay 900ms）或手动同步
+  write(path.join(tenth, 'ws-auto.txt'), 'auto-w');
+  saveCb(); // 触发 onDidSaveTextDocument → schedule（2s 内）
+  let autoOk = false;
+  for (let i = 0; i < 25; i++) { await sleep(150); if (fs.existsSync(path.join(tenthMir, 'ws-auto.txt')) && read(path.join(tenthMir, 'ws-auto.txt')) === 'auto-w') { autoOk = true; break; } }
+  ok('S111 工作区保存触发短防抖自动双向同步（≤~3s 写到镜像）', autoOk);
+  // 快照 helper
+  const sn1 = await TX.mirrorSnapshot(tenthMir, ['node_modules', '.git']);
+  ok('S111 轮询快照对比：无变化相等，新增/修改/删除可感知', TX.snapDiff(sn1, sn1) === false && (() => { const sn2 = new Map(sn1); sn2.set('f:extra.txt', '1:1'); return TX.snapDiff(sn1, sn2); })() && TX.snapDiff(new Map(), sn1) === true);
+
+  // ============ v0.10.1：默认手动同步（仅启动自动一次；之后点状态栏/面板按钮/命令才同步） ============
+  // S113 autoSync 默认 false：启动仍自动校验+双向同步一次；之后镜像/工作区改动静置都不自动同步；手动入口才同步
+  delete configStore['autoSync']; configStore['twoWay'] = true; configStore['pollMs'] = 500;
+  const manual = path.join(HOME, 'projects', 'manual');
+  const manualMir = path.join(SHARED, 'CodeMirror', 'manual');
+  write(path.join(manual, 'a.txt'), 'base');
+  write(path.join(manual, 'm.txt'), 'm-base');
+  write(path.join(manual, 'w.txt'), 'w-base');
+  write(path.join(manual, 'pdel.txt'), 'pdel');
+  write(path.join(manualMir, 'mir-b.txt'), 'mirror-base');
+  setWs(manual);
+  ext.deactivate();
+  const prevLast113 = TX.getLastResult();
+  ext.activate(newContext());
+  ok('S113 package.json autoSync 默认 false + 描述为变更后自动（默认关）', pkg10.contributes.configuration.properties['termuxFileBridge.autoSync'].default === false && /默认关/.test(pkg10.contributes.configuration.properties['termuxFileBridge.autoSync'].description));
+  ok('S113 默认 autoSync()=false 且不启动镜像轮询定时器', TX.autoSync() === false && TX.isMirrorPolling() === false);
+  let w113 = 0;
+  while (w113 < 7000 && !(TX.getLastResult() && TX.getLastResult() !== prevLast113 && TX.getLastResult().trigger === 'startup' && TX.getSyncProgress().phase === 'done')) { await sleep(100); w113 += 100; }
+  const r113start = TX.getLastResult();
+  ok('S113 启动自动校验+双向同步一次保留（自动握手：ws→mirror、mirror→ws）', !!r113start && r113start.trigger === 'startup' && r113start.firstHandshake === true && read(path.join(manualMir, 'a.txt')) === 'base' && read(path.join(manualMir, 'mir-b.txt')) === 'mirror-base' && read(path.join(manual, 'mir-b.txt')) === 'mirror-base' && read(path.join(manual, 'pdel.txt')) === 'pdel');
+  ok('S113 启动校验进度条/面板照旧，面板页头 v0.10.1 且有明显「立即同步」按钮（#bSyncNow）', calls.progressCalls.some(o => o.location === 15 && String(o.title).includes('启动校验')) && TX.getSyncProgress().phase === 'done' && (() => { const sp = calls.panels.filter(p => p.id === 'termuxFileBridgeSync').pop(); return !!sp && sp.title.includes('v0.10.1') && sp.webview.html.includes('id="bSyncNow"') && sp.webview.html.includes('立即同步') && sp.webview.html.includes("type: 'syncNow'") && sp.webview.html.includes('同步中…'); })());
+  const bar113 = calls.statusItems.filter(s => s.command === 'termuxFileBridge.syncNow').pop();
+  ok('S113 状态栏 tooltip 明示「保存自动更新：关（手动点此同步）」', !!bar113 && String(bar113.tooltip).includes('双向同步') && String(bar113.tooltip).includes('保存自动更新：关（手动点此同步）') && String(bar113.tooltip).includes('点击 = 立即双向同步一次'));
+  // 镜像侧改动（改/增/删）在 autoSync=false 下静置不自动同步（即使 pollMs=500 也没有轮询定时器）
+  write(path.join(manualMir, 'm.txt'), 'm-phone');
+  write(path.join(manualMir, 'pnew.txt'), 'from-phone');
+  fs.unlinkSync(path.join(manualMir, 'pdel.txt'));
+  await sleep(1700);
+  ok('S113 镜像侧改/增/删静置 >1.5s（pollMs=500）不自动同步到工作区', read(path.join(manual, 'm.txt')) === 'm-base' && !fs.existsSync(path.join(manual, 'pnew.txt')) && fs.existsSync(path.join(manual, 'pdel.txt')) && TX.getLastResult() === r113start && TX.isMirrorPolling() === false);
+  // 工作区侧改/增 + saveCb 触发防抖路径也不自动同步
+  write(path.join(manual, 'w.txt'), 'w-ws');
+  write(path.join(manual, 'wnew.txt'), 'from-ws');
+  if (saveCb) saveCb({ fileName: path.join(manual, 'w.txt') });
+  watcherCbs.change.forEach(cb => cb({ fsPath: path.join(manual, 'w.txt') }));
+  await sleep(1600);
+  ok('S113 工作区侧改/增 + 保存/监视器事件静置 >1.5s 不自动同步到镜像', read(path.join(manualMir, 'w.txt')) === 'w-base' && !fs.existsSync(path.join(manualMir, 'wnew.txt')) && TX.getLastResult() === r113start);
+  // 手动入口 1：状态栏主按钮对应的命令 termuxFileBridge.syncNow（命令面板/设置菜单同效）
+  await cmd('termuxFileBridge.syncNow');
+  const r113manual = TX.getLastResult();
+  ok('S113 点状态栏=执行 syncNow 命令后双向同步一次（镜像改/增/删回工作区 + 工作区改/增写镜像）', r113manual && r113manual.trigger === 'manual' && r113manual.conflicts === 0 && read(path.join(manual, 'm.txt')) === 'm-phone' && read(path.join(manual, 'pnew.txt')) === 'from-phone' && !fs.existsSync(path.join(manual, 'pdel.txt')) && read(path.join(manualMir, 'w.txt')) === 'w-ws' && read(path.join(manualMir, 'wnew.txt')) === 'from-ws');
+  ok('S113 手动同步后仍不启动轮询/没有再自动触发（结果仍是本次 manual）', TX.isMirrorPolling() === false && TX.getLastResult() === r113manual && r113manual.trigger === 'manual');
+  // 手动入口 2：同步进度面板里的「立即同步」按钮（webview postMessage {type:'syncNow'}）
+  write(path.join(manualMir, 'm.txt'), 'm-phone-2');
+  await sleep(1200);
+  const r113beforeBtn = TX.getLastResult();
+  ok('S113 手动同步完成后镜像再次修改不会自动回传', read(path.join(manual, 'm.txt')) === 'm-phone' && r113beforeBtn === r113manual);
+  const sp113 = calls.panels.filter(p => p.id === 'termuxFileBridgeSync').pop();
+  sp113._msgCb({ type: 'syncNow' });
+  let w113btn = 0; while (w113btn < 3500 && read(path.join(manual, 'm.txt')) !== 'm-phone-2') { await sleep(100); w113btn += 100; }
+  ok('S113 点同步面板「立即同步」按钮（syncNow 消息）触发一次手动双向同步', read(path.join(manual, 'm.txt')) === 'm-phone-2' && TX.getLastResult() !== r113beforeBtn && TX.getLastResult().trigger === 'manual' && TX.isMirrorPolling() === false);
+  // 手动入口 3：「文件桥·同步进度」命令仍可打开面板
+  const rev113Before = calls.reveals;
+  await cmd('termuxFileBridge.showSyncProgress');
+  ok('S113 命令面板「查看同步记录/进度」仍打开/复用面板', calls.reveals > rev113Before);
+  // S113b 设置页直接改 autoSync=true/false（不重载）：监听 onDidChangeConfiguration 即时启停轮询并刷新 tooltip
+  configStore['autoSync'] = true;
+  cfgCbs.slice(-1).forEach(cb => cb({ affectsConfiguration: k => k === 'termuxFileBridge.autoSync' }));
+  await sleep(50);
+  const bar113b = calls.statusItems.filter(s => s.command === 'termuxFileBridge.syncNow').pop();
+  ok('S113b 设置项直接改为 autoSync=true 即时启动轮询并刷新 tooltip（无需重载）', TX.autoSync() === true && TX.isMirrorPolling() === true && String(bar113b.tooltip).includes('保存自动更新：开（保存/镜像变动自动同步）'));
+  configStore['autoSync'] = false;
+  cfgCbs.slice(-1).forEach(cb => cb({ affectsConfiguration: k => k === 'termuxFileBridge.autoSync' }));
+  await sleep(50);
+  const bar113b2 = calls.statusItems.filter(s => s.command === 'termuxFileBridge.syncNow').pop();
+  ok('S113b 设置项改回 autoSync=false 即时停止轮询并刷新 tooltip', TX.autoSync() === false && TX.isMirrorPolling() === false && String(bar113b2.tooltip).includes('保存自动更新：关（手动点此同步）'));
+
+  // S114 重新开启 autoSync=true：恢复旧的自动同步（轮询 + 保存防抖）；再关掉立即停止轮询、回到手动
+  await cmd('termuxFileBridge.toggleAutoSync');
+  const bar114 = calls.statusItems.filter(s => s.command === 'termuxFileBridge.syncNow').pop();
+  ok('S114 开关 autoSync=true 后启动镜像轮询定时器，tooltip 变为「保存自动更新：开」', TX.autoSync() === true && TX.isMirrorPolling() === true && String(bar114.tooltip).includes('保存自动更新：开（保存/镜像变动自动同步）'));
+  write(path.join(manualMir, 'auto-m.txt'), 'auto-from-phone');
+  let w114m = 0; while (w114m < 4000 && !(fs.existsSync(path.join(manual, 'auto-m.txt')) && read(path.join(manual, 'auto-m.txt')) === 'auto-from-phone')) { await sleep(150); w114m += 150; }
+  ok('S114 开启 autoSync 后镜像侧轮询自动回传（≤~4s，pollMs=500，trigger=auto）', read(path.join(manual, 'auto-m.txt')) === 'auto-from-phone' && TX.getLastResult().trigger === 'auto');
+  let w114idle = 0; while (w114idle < 3000 && TX.getSyncProgress().running) { await sleep(100); w114idle += 100; }
+  write(path.join(manual, 'auto-w.txt'), 'auto-from-ws');
+  if (saveCb) saveCb({ fileName: path.join(manual, 'auto-w.txt') });
+  let w114w = 0; while (w114w < 4000 && !(fs.existsSync(path.join(manualMir, 'auto-w.txt')) && read(path.join(manualMir, 'auto-w.txt')) === 'auto-from-ws')) { await sleep(150); w114w += 150; }
+  ok('S114 开启 autoSync 后工作区保存防抖自动同步到镜像（≤~4s）', read(path.join(manualMir, 'auto-w.txt')) === 'auto-from-ws');
+  let w114idle2 = 0; while (w114idle2 < 3000 && TX.getSyncProgress().running) { await sleep(100); w114idle2 += 100; }
+  await sleep(1300); // 等轮询把自触发写入吸收进快照（ignoringUntil 1000ms + pollMs 500），避免关闭瞬间恰有补跑
+  await cmd('termuxFileBridge.toggleAutoSync');
+  const bar114b = calls.statusItems.filter(s => s.command === 'termuxFileBridge.syncNow').pop();
+  ok('S114 再关闭 autoSync=false：轮询定时器停止，tooltip 回到「保存自动更新：关（手动点此同步）」', TX.autoSync() === false && TX.isMirrorPolling() === false && String(bar114b.tooltip).includes('保存自动更新：关（手动点此同步）'));
+  const r114off = TX.getLastResult();
+  write(path.join(manualMir, 'auto-m.txt'), 'after-off');
+  await sleep(1600);
+  ok('S114 关闭后镜像再改不自动回传（静置 >1.5s）', read(path.join(manual, 'auto-m.txt')) === 'auto-from-phone' && TX.getLastResult() === r114off && TX.isMirrorPolling() === false);
+
+  // S112 文档/打包/状态版本与升级说明
+  ok('S112 版本 0.10.1：README/build_vsix.py/package.json 同步', pkg10.version === '0.10.1' && rd10.startsWith('# Termux 文件桥（termux-file-bridge）v0.10.1') && rd10.includes('termux-file-bridge-0.10.1.vsix') && bv10.includes('termux-file-bridge-0.10.1.vsix') && bv10.includes('Version="0.10.1"') && pkg10.description.includes('v0.10.1'));
+  ok('S112 README 写明双向同步契约、启动校验进度条/面板、twoWay=false 退回与已知局限', ['双向同步','twoWay','sync-state','conflicts','启动自动校验','withProgress','文件桥·同步进度','查看同步记录/进度','twoWay=false','已知局限（v0.10.1）','首次升级握手','pollMs','conflictPolicy'].every(k => rd10.includes(k)) && !rd10.includes('只出不进。**') );
+  ok('S112 代码含进度面板/轮询/基线纯函数与 twoWay 判定（静态）', extSrc10.includes('function runTwoWaySync') && extSrc10.includes('syncPanelHtml') && extSrc10.includes('mirrorPollTick') && extSrc10.includes('startupAutoValidate') && extSrc10.includes('withProgress') && extSrc10.includes("trigger: 'startup'") && extSrc10.includes('saveBaseline') && extSrc10.includes('backupConflict') && extSrc10.includes("cfg().get('twoWay', true)") && !extSrc10.includes('showInputBox'));
+  // S115 v0.10.1 文档/静态：默认手动同步说明、面板按钮、轮询只在 autoSync 开启时运行
+  ok('S115 README 写明 v0.10.1 默认手动同步：仅启动一次、按钮/命令手动、tooltip 文案与 autoSync=false', ['零点零零一、v0.10.1','默认手动同步优先','仅启动时自动一次','立即同步','保存自动更新：关（手动点此同步）','#bSyncNow','`termuxFileBridge.autoSync` 默认改为 `false`','不启动轮询定时器','想恢复自动同步'].every(k => rd10.includes(k)));
+  ok('S115 代码静态：autoSync 默认 false / 轮询门控 / 面板立即同步按钮与消息 / tooltip / 开关启停轮询', extSrc10.includes("cfg().get('autoSync', false)") && extSrc10.includes("if (!autoSync() || !twoWayOn()) { stopMirrorPolling(); return; }") && extSrc10.includes('id="bSyncNow"') && extSrc10.includes("m.type === 'syncNow'") && extSrc10.includes('保存自动更新：${autoSync() ?') && extSrc10.includes('if (autoSync()) startMirrorPolling(); else stopMirrorPolling();') && !extSrc10.includes('showInputBox'));
+  ok('S115 build_vsix.py 0.10.1 描述写明默认手动同步 + 测试文档断言计数同步', bv10.includes('v0.10.1 起默认手动同步') && bv10.includes('Version="0.10.1"') && rd10.includes('当前 439 项断言'));
+
+  console.log(`\n全部通过：${passed} 项断言`);
+  process.exit(0);
+})().catch(e => { console.error('FAIL', e.message); process.exit(1); });
