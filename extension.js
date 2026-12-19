@@ -1,5 +1,5 @@
 'use strict';
-// Termux 文件桥 v0.12.2（AI 模型切换面板审计修复：测连通按当前激活模型/官方态统一/兼容 payload 与错误信息/重渲染保留结果；思考强度改自绘单选弹层并修自定义覆盖；模型名允许冒号、新增 base 留空+placeholder、maxOutput 0 归一化；保留 v0.12.1 设置页 UI 精简、v0.12.0 移除内置代理与旧版残留清理及全部既有行为）
+// Termux 文件桥 v0.12.3（快捷键：默认仅复制手机侧目录路径 Ctrl+Shift+C，其余命令默认无快捷键、可在设置页自绘弹层自定义；安全 JSONC 读写用户 keybindings.json 仅改 termuxFileBridge.* 条目并保留其它条目/注释，支持清除/全部恢复默认/负命令移除默认；保留 v0.12.2 AI 面板审计修复、v0.12.1 设置页 UI 精简、v0.12.0 移除内置代理与旧版残留清理及全部既有行为）
 // 兼容 v0.9.3 全部图形化：所有输入/确认走面板内自绘弹层，Esc=取消/Enter=确定；Git 面板含 SSH/GitHub/远程仓库管理。
 // twoWay=true（默认）双向同步：工作区与镜像互相传播增/改/删，冲突按策略（默认修改时间较新者胜出）并备份败方；
 // twoWay=false 退回旧单向（工作区 -> 手机共享存储，只出不进）。点状态栏主图标 = 手动同步一次；保存自动同步可开关。
@@ -12,7 +12,7 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 
 // 当前扩展版本：优先读同目录 package.json，读不到时用常量兜底（各面板页头/标签页显示，一眼确认装的是新版）
-const EXT_VERSION = (() => { try { const p = require('./package.json'); return (p && p.version) || '0.12.2'; } catch (e) { return '0.12.2'; } })();
+const EXT_VERSION = (() => { try { const p = require('./package.json'); return (p && p.version) || '0.12.3'; } catch (e) { return '0.12.3'; } })();
 const DEFAULT_MIRROR_ROOT = '~/storage/shared/CodeMirror';
 const TOL = 2500; // mtime 比较容差(ms)，吸收 FUSE 时间戳精度误差；容差内的疑似改动靠内容比对兜底
 let out, statusBar, context, debounceTimer, syncing = false, pendingSync = false;
@@ -3846,6 +3846,398 @@ const SETTING_BOOL_LABELS = {
 const SETTING_CONFLICT_LABELS = { newer: '修改时间较新者胜出', workspace: '工作区胜出', mirror: '镜像胜出' };
 const SETTING_MODE_LABELS = { auto: '自动判断', mirror: '镜像到手机', direct: '直连（共享存储）' };
 
+// ============================================================
+// v0.12.3：快捷键（默认仅复制手机侧目录路径 Ctrl+Shift+C；其余命令默认无快捷键，可在设置页自定义）
+// 只改 VS Code 用户 keybindings.json 里 command 为 termuxFileBridge.* 的条目，保留其它条目与注释原样。
+// ============================================================
+const KB_COMMANDS = [
+  { command: 'termuxFileBridge.copyPhonePath', label: '复制手机侧目录路径', defaultKey: 'ctrl+shift+c' },
+  { command: 'termuxFileBridge.syncNow', label: '立即同步' },
+  { command: 'termuxFileBridge.openSettings', label: '打开设置' },
+  { command: 'termuxFileBridge.openFolderPicker', label: '打开工作区管理' },
+  { command: 'termuxFileBridge.openManager', label: '打开手机文件管理' },
+  { command: 'termuxFileBridge.openGitPanel', label: '打开 Git 仓库面板' },
+  { command: 'termuxFileBridge.openAiPanel', label: '打开 AI 模型切换' },
+  { command: 'termuxFileBridge.openAiClaude', label: 'AI 模型切换 · Claude Code' },
+  { command: 'termuxFileBridge.openAiCodex', label: 'AI 模型切换 · Codex' },
+  { command: 'termuxFileBridge.openAiGemini', label: 'AI 模型切换 · Gemini CLI' },
+  { command: 'termuxFileBridge.quickSwitchAi', label: 'AI 一键切换' },
+  { command: 'termuxFileBridge.switchMode', label: '切换存储模式' },
+  { command: 'termuxFileBridge.migrateToShared', label: '迁移到共享存储' },
+  { command: 'termuxFileBridge.showSyncProgress', label: '查看同步记录/进度' },
+  { command: 'termuxFileBridge.toggleAutoSync', label: '开关变更自动同步' },
+  { command: 'termuxFileBridge.setWorkspaceRoot', label: '修改工作区目录' },
+  { command: 'termuxFileBridge.setMirrorRoot', label: '修改镜像目录' }
+];
+const KB_DEFAULT_COMMAND = 'termuxFileBridge.copyPhonePath';
+const KB_DEFAULT_KEY = 'ctrl+shift+c';
+const KB_MOD_ALIASES = { ctrl: 'ctrl', control: 'ctrl', alt: 'alt', option: 'alt', shift: 'shift', meta: 'meta', cmd: 'meta', command: 'meta', super: 'meta', win: 'meta' };
+const KB_KEY_ALIASES = { esc: 'escape', escape: 'escape', return: 'enter', enter: 'enter', spacebar: 'space', space: 'space', tab: 'tab', backspace: 'backspace', delete: 'delete', del: 'delete', insert: 'insert', ins: 'insert', home: 'home', end: 'end', pageup: 'pageup', pgup: 'pageup', pagedown: 'pagedown', pgdn: 'pagedown', up: 'up', arrowup: 'up', down: 'down', arrowdown: 'down', left: 'left', arrowleft: 'left', right: 'right', arrowright: 'right', plus: 'plus', minus: 'minus', equal: 'equal', comma: 'comma', period: 'period', slash: 'slash', backslash: 'backslash', semicolon: 'semicolon', quote: 'quote', backquote: 'backquote' };
+function kbNormalizeKeyName(k) {
+  const s = String(k === undefined || k === null ? '' : k).trim().toLowerCase();
+  if (!s) return '';
+  if (KB_KEY_ALIASES[s]) return KB_KEY_ALIASES[s];
+  if (/^f([1-9]|1[0-9]|2[0-4])$/.test(s)) return s;
+  if (s.length === 1) {
+    if (/[a-z0-9]/.test(s)) return s;
+    if (/[`\-=[\]\\;',./]/.test(s)) return s;
+    return '';
+  }
+  return '';
+}
+function normalizeKeybindingKey(raw) {
+  const s = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (!s) return '';
+  const parts = s.split('+').map(x => x.trim().toLowerCase()).filter(Boolean);
+  if (parts.length < 2) return '';
+  const mods = [];
+  for (let i = 0; i < parts.length - 1; i++) {
+    const m = KB_MOD_ALIASES[parts[i]];
+    if (!m) return '';
+    if (!mods.includes(m)) mods.push(m);
+  }
+  const key = kbNormalizeKeyName(parts[parts.length - 1]);
+  if (!key || !mods.length) return '';
+  const order = ['ctrl', 'alt', 'shift', 'meta'];
+  return order.filter(m => mods.includes(m)).concat(key).join('+');
+}
+function validateKeybindingKey(raw) {
+  const txt = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (!txt) return { ok: false, msg: '需要包含 Ctrl/Alt/Shift 等修饰键，请按下组合键' };
+  const norm = normalizeKeybindingKey(txt);
+  if (!norm) return { ok: false, msg: '需要包含 Ctrl/Alt/Shift 等修饰键（如 Ctrl+Alt+K），不支持单独普通键或纯修饰键' };
+  const parts = norm.split('+');
+  const key = parts[parts.length - 1];
+  // 单独 F 键没有修饰键已被上面拒绝；允许组合修饰键 + F 键
+  return { ok: true, key: norm };
+}
+function displayKeybindingKey(raw) {
+  const norm = normalizeKeybindingKey(raw);
+  const src = norm || String(raw === undefined || raw === null ? '' : raw);
+  if (!src) return '';
+  return src.split('+').filter(Boolean).map(p => {
+    if (p === 'ctrl') return 'Ctrl';
+    if (p === 'alt') return 'Alt';
+    if (p === 'shift') return 'Shift';
+    if (p === 'meta') return 'Meta';
+    if (p === 'up') return 'Up';
+    if (p === 'down') return 'Down';
+    if (p === 'left') return 'Left';
+    if (p === 'right') return 'Right';
+    return p.length === 1 ? p.toUpperCase() : p.charAt(0).toUpperCase() + p.slice(1);
+  }).join('+');
+}
+function stripJsoncCommentsAndBom(raw) {
+  let s = String(raw === undefined || raw === null ? '' : raw);
+  if (s.charCodeAt(0) === 0xFEFF) s = s.slice(1);
+  let out = '', i = 0, inStr = false, esc = false;
+  while (i < s.length) {
+    const c = s[i], n = s[i + 1];
+    if (inStr) {
+      out += c;
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      i++; continue;
+    }
+    if (c === '"') { inStr = true; out += c; i++; continue; }
+    if (c === '/' && n === '/') {
+      out += '  '; i += 2;
+      while (i < s.length && s[i] !== '\n' && s[i] !== '\r') { out += ' '; i++; }
+      continue;
+    }
+    if (c === '/' && n === '*') {
+      out += '  '; i += 2;
+      while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) { out += (s[i] === '\n' || s[i] === '\r') ? s[i] : ' '; i++; }
+      if (i < s.length) { out += '  '; i += 2; }
+      continue;
+    }
+    out += c; i++;
+  }
+  return out;
+}
+function stripJsoncTrailingCommas(clean) {
+  let out = '', inStr = false, esc = false;
+  for (let i = 0; i < clean.length; i++) {
+    const c = clean[i];
+    if (inStr) {
+      out += c;
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') { inStr = true; out += c; continue; }
+    if (c === ',') {
+      let j = i + 1; while (j < clean.length && /\s/.test(clean[j])) j++;
+      if (clean[j] === '}' || clean[j] === ']') { out += ' '; continue; }
+    }
+    out += c;
+  }
+  return out;
+}
+function parseJsonc(text) {
+  const cleaned = stripJsoncTrailingCommas(stripJsoncCommentsAndBom(text));
+  if (!cleaned.trim()) return [];
+  try { return JSON.parse(cleaned); }
+  catch (e) { throw new Error('keybindings.json 解析失败：' + ((e && e.message) || e) + '。未修改原文件'); }
+}
+function skipJsoncValue(s, i) {
+  const c = s[i];
+  if (c === '"') {
+    i++;
+    while (i < s.length) {
+      if (s[i] === '\\') { i += 2; continue; }
+      if (s[i] === '"') return i + 1;
+      i++;
+    }
+    return i;
+  }
+  if (c === '{' || c === '[') {
+    let depth = 0, inStr = false, esc = false;
+    for (; i < s.length; i++) {
+      const ch = s[i];
+      if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === '{' || ch === '[') depth++;
+      else if (ch === '}' || ch === ']') { depth--; if (depth === 0) return i + 1; }
+    }
+    return i;
+  }
+  while (i < s.length && !/[\s,\]]/.test(s[i])) i++;
+  return i;
+}
+function jsoncArrayInfo(textNoBom) {
+  // scan 把注释替换为等长空格但保留尾逗号（用于准确定位条目及其后逗号范围）；
+  // clean 再把尾逗号替换为空格用于 JSON 合法性校验。
+  const scan = stripJsoncCommentsAndBom(textNoBom);
+  const clean = stripJsoncTrailingCommas(scan);
+  let parsed;
+  try { parsed = JSON.parse(clean); }
+  catch (e) { throw new Error('keybindings.json 解析失败：' + ((e && e.message) || e) + '。未修改原文件'); }
+  if (!Array.isArray(parsed)) throw new Error('keybindings.json 格式无效：顶层必须是数组。未修改原文件');
+  let i = 0;
+  while (i < scan.length && /\s/.test(scan[i])) i++;
+  if (scan[i] !== '[') throw new Error('keybindings.json 格式无效：顶层必须是数组。未修改原文件');
+  const open = i; i++;
+  const elements = []; let close = -1;
+  while (i < scan.length) {
+    while (i < scan.length && /\s/.test(scan[i])) i++;
+    if (scan[i] === ']') { close = i; break; }
+    const start = i;
+    const end = skipJsoncValue(scan, i);
+    if (end <= start) throw new Error('keybindings.json 解析失败：数组条目格式异常。未修改原文件');
+    let value;
+    try { value = JSON.parse(stripJsoncTrailingCommas(scan.slice(start, end))); } catch (e) { throw new Error('keybindings.json 解析失败：' + ((e && e.message) || e) + '。未修改原文件'); }
+    i = end;
+    while (i < scan.length && /\s/.test(scan[i])) i++;
+    let comma = -1;
+    if (scan[i] === ',') { comma = i; i++; }
+    elements.push({ start, end, comma, value });
+    if (comma < 0) {
+      while (i < scan.length && /\s/.test(scan[i])) i++;
+      if (scan[i] === ']') { close = i; break; }
+      throw new Error('keybindings.json 解析失败：缺少逗号或右方括号。未修改原文件');
+    }
+  }
+  if (close < 0) throw new Error('keybindings.json 解析失败：缺少右方括号。未修改原文件');
+  return { clean, open, close, elements };
+}
+function kbEntryInfo(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v) || typeof v.command !== 'string') return null;
+  const neg = v.command.startsWith('-');
+  const cmd = neg ? v.command.slice(1) : v.command;
+  return { cmd, neg, isBridge: cmd.startsWith('termuxFileBridge.'), isTermux: cmd.startsWith('termuxFileBridge.') };
+}
+function kbFormatEntry(o) {
+  return '{ ' + Object.keys(o).map(k => JSON.stringify(k) + ': ' + JSON.stringify(o[k])).join(', ') + ' }';
+}
+function updateKeybindingsText(raw, action) {
+  const orig = String(raw === undefined || raw === null ? '' : raw);
+  const hasBom = orig.charCodeAt(0) === 0xFEFF;
+  let text = hasBom ? orig.slice(1) : orig;
+  if (!stripJsoncCommentsAndBom(text).trim()) {
+    text = (text.trim() ? text.replace(/\s*$/, '\n') : '') + '[]\n';
+  }
+  const info = jsoncArrayInfo(text);
+  const act = action || {};
+  let additions = [];
+  const removeFlags = info.elements.map(el => {
+    const ei = kbEntryInfo(el.value);
+    if (!ei || !ei.isBridge) return false;
+    if (act.type === 'resetAll') return true;
+    if (act.type === 'clear' || act.type === 'set') return ei.cmd === act.command;
+    return false;
+  });
+  if (act.type === 'set') {
+    const v = validateKeybindingKey(act.key);
+    if (!v.ok) return { ok: false, msg: v.msg };
+    const cmd = String(act.command || '');
+    const def = KB_COMMANDS.find(c => c.command === cmd);
+    if (!def) return { ok: false, msg: '未知的文件桥命令：' + cmd };
+    const key = v.key;
+    if (cmd === KB_DEFAULT_COMMAND && key === KB_DEFAULT_KEY) {
+      // 设回默认组合：清除所有用户条目（包括负命令），恢复默认键
+    } else {
+      additions.push({ key: key, command: cmd });
+      if (cmd === KB_DEFAULT_COMMAND) additions.push({ key: KB_DEFAULT_KEY, command: '-' + KB_DEFAULT_COMMAND });
+    }
+  }
+  // 删除目标条目（以及其后随逗号，保持 JSONC 合法；最后一条无逗号时保留前一条的尾逗号，JSONC 允许尾逗号）
+  const ranges = [];
+  for (let idx = 0; idx < info.elements.length; idx++) {
+    if (!removeFlags[idx]) continue;
+    const el = info.elements[idx];
+    if (el.comma >= 0) ranges.push([el.start, el.comma + 1]);
+    else ranges.push([el.start, el.end]);
+  }
+  let out = text;
+  ranges.sort((a, b) => b[0] - a[0]).forEach(r => { out = out.slice(0, r[0]) + out.slice(r[1]); });
+  const changedByRemoval = ranges.length > 0;
+  let changed = changedByRemoval;
+  if (additions.length) {
+    const info2 = jsoncArrayInfo(out);
+    const close = info2.close;
+    const before = out.slice(0, close).replace(/\s+$/, '');
+    const after = out.slice(close);
+    const hasEls = info2.elements.length > 0;
+    const lastCh = before[before.length - 1];
+    const needComma = hasEls && lastCh !== ',';
+    const lines = additions.map(a => '  ' + kbFormatEntry(a)).join(',\n');
+    out = before + (needComma ? '\n,' : '') + '\n' + lines + '\n' + after;
+    changed = true;
+  }
+  if (!changed) return { ok: true, changed: false, text: orig, entries: [] };
+  // 写入前自检：新内容必须能解析为数组
+  let check;
+  try { check = JSON.parse(stripJsoncTrailingCommas(stripJsoncCommentsAndBom(out))); } catch (e) { throw new Error('keybindings.json 更新后校验失败：' + ((e && e.message) || e) + '。未修改原文件'); }
+  if (!Array.isArray(check)) throw new Error('keybindings.json 更新后校验失败：顶层不是数组。未修改原文件');
+  return { ok: true, changed: true, text: (hasBom ? '\uFEFF' : '') + out, entries: check };
+}
+function resolveKeybindingsPath(globalStorageFsPath, home) {
+  if (globalStorageFsPath) {
+    // globalStorageUri = <User>/globalStorage/<extId> → 上两级即 User 目录
+    return path.join(path.dirname(path.dirname(String(globalStorageFsPath))), 'keybindings.json');
+  }
+  return path.join(home || os.homedir(), '.local', 'share', 'code-server', 'User', 'keybindings.json');
+}
+function userKeybindingsFile() {
+  let g = '';
+  try {
+    if (context && context.globalStorageUri) g = context.globalStorageUri.fsPath || context.globalStorageUri.path || '';
+  } catch (e) {}
+  return resolveKeybindingsPath(g, os.homedir());
+}
+function readUserKeybindings() {
+  const file = userKeybindingsFile();
+  let raw = '', exists = false;
+  try {
+    if (fs.existsSync(file)) { exists = true; raw = fs.readFileSync(file, 'utf8'); }
+  } catch (e) { return { ok: false, file, raw: '', entries: [], error: '读取 keybindings.json 失败：' + ((e && e.message) || e) }; }
+  if (!exists || !raw.trim()) return { ok: true, file, raw, entries: [], exists };
+  try {
+    const parsed = parseJsonc(raw);
+    if (!Array.isArray(parsed)) return { ok: false, file, raw, entries: [], error: 'keybindings.json 格式无效：顶层必须是数组。未修改原文件' };
+    return { ok: true, file, raw, entries: parsed, exists };
+  } catch (e) {
+    return { ok: false, file, raw, entries: [], error: (e && e.message) || String(e) };
+  }
+}
+function kbEffectiveMap(entries) {
+  const positives = {}, negatives = {};
+  (entries || []).forEach(v => {
+    const ei = kbEntryInfo(v);
+    if (!ei || !ei.isBridge || typeof v.key !== 'string') return;
+    const key = String(v.key).trim();
+    if (!key) return;
+    const norm = normalizeKeybindingKey(key) || key.toLowerCase();
+    if (ei.neg) { if (!negatives[ei.cmd]) negatives[ei.cmd] = []; negatives[ei.cmd].push(norm); }
+    else { positives[ei.cmd] = norm; } // 后出现的用户自定义条目生效
+  });
+  const map = {};
+  KB_COMMANDS.forEach(def => {
+    const pos = positives[def.command] || '';
+    const negs = negatives[def.command] || [];
+    const defNorm = def.defaultKey || '';
+    const customKey = (pos && (!defNorm || pos !== defNorm)) ? pos : '';
+    if (customKey) {
+      map[def.command] = { key: customKey, display: displayKeybindingKey(customKey), isDefault: false, state: 'custom', hasPositive: true, hasNegative: negs.length > 0 };
+    } else if (defNorm && !negs.includes(defNorm)) {
+      map[def.command] = { key: defNorm, display: displayKeybindingKey(defNorm) + '（默认）', isDefault: true, state: 'default', hasPositive: false, hasNegative: false };
+    } else {
+      map[def.command] = { key: '', display: '未设置', isDefault: false, state: 'unset', hasPositive: false, hasNegative: negs.length > 0 };
+    }
+  });
+  return map;
+}
+function kbGetState() {
+  const r = readUserKeybindings();
+  if (!r.ok) {
+    return { file: r.file, error: r.error, items: KB_COMMANDS.map(def => ({ command: def.command, label: def.label, key: def.defaultKey || '', display: def.defaultKey ? displayKeybindingKey(def.defaultKey) + '（默认）' : '未设置', isDefault: !!def.defaultKey, state: def.defaultKey ? 'default' : 'unset' })) };
+  }
+  const map = kbEffectiveMap(r.entries);
+  return {
+    file: r.file,
+    error: '',
+    items: KB_COMMANDS.map(def => Object.assign({ command: def.command, label: def.label }, map[def.command] || { key: '', display: '未设置', isDefault: false, state: 'unset' }))
+  };
+}
+function kbFindBridgeConflict(command, normKey) {
+  const r = readUserKeybindings();
+  if (!r.ok) return '';
+  const map = kbEffectiveMap(r.entries);
+  for (const def of KB_COMMANDS) {
+    if (def.command === command) continue;
+    const m = map[def.command];
+    if (m && m.key && normalizeKeybindingKey(m.key) === normKey) return def.label || def.command;
+  }
+  return '';
+}
+function writeFileAtomicSync(file, content) {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = file + '.tmp-' + process.pid + '-' + Date.now();
+  try {
+    fs.writeFileSync(tmp, content, 'utf8');
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (e2) {}
+    throw e;
+  }
+}
+function applyKeybindingAction(action) {
+  const act = action || {};
+  const r = readUserKeybindings();
+  if (!r.ok) return { ok: false, msg: r.error };
+  if (act.type === 'set') {
+    const v = validateKeybindingKey(act.key);
+    if (!v.ok) return { ok: false, msg: v.msg };
+    const cmd = String(act.command || '');
+    const def = KB_COMMANDS.find(c => c.command === cmd);
+    if (!def) return { ok: false, msg: '未知的文件桥命令：' + cmd };
+    const conflict = kbFindBridgeConflict(cmd, v.key);
+    if (conflict) return { ok: false, msg: '快捷键 ' + displayKeybindingKey(v.key) + ' 已被「' + conflict + '」占用，请换一个组合键' };
+  }
+  let res;
+  try { res = updateKeybindingsText(r.raw, act); }
+  catch (e) { return { ok: false, msg: (e && e.message) || String(e) }; }
+  if (!res.ok) return res;
+  if (!res.changed) {
+    const msg = act.type === 'resetAll' ? '已恢复默认快捷键' : act.type === 'clear' ? '已清除快捷键' : '快捷键已保存';
+    return { ok: true, changed: false, msg };
+  }
+  try { writeFileAtomicSync(r.file, res.text); }
+  catch (e) { return { ok: false, msg: '写入 keybindings.json 失败：' + ((e && e.message) || e) }; }
+  if (act.type === 'resetAll') return { ok: true, changed: true, msg: '已恢复默认快捷键' };
+  if (act.type === 'clear') {
+    const def = KB_COMMANDS.find(c => c.command === act.command);
+    const back = def && def.defaultKey ? ('恢复默认 ' + displayKeybindingKey(def.defaultKey)) : '已清除快捷键';
+    return { ok: true, changed: true, msg: back };
+  }
+  const def = KB_COMMANDS.find(c => c.command === act.command);
+  return { ok: true, changed: true, msg: '已保存快捷键：' + (def ? def.label : act.command) + ' → ' + displayKeybindingKey(act.key) };
+}
+
 async function settingsState() {
   const c = cfg();
   const wsRaw = wsRootSetting();
@@ -3884,6 +4276,7 @@ async function settingsState() {
     syncing: !!syncing,
     lastSync: ls ? new Date(ls).toLocaleString() : '从未',
     syncMessage: syncProgress && syncProgress.message ? syncProgress.message : '',
+    keybindings: kbGetState(),
     ai: await aiSettingsSummaries()
   };
 }
@@ -3987,7 +4380,28 @@ function settingsPanelHtml(cspSource) {
  .aiEntryInfo b{font-size:14px;font-weight:600;line-height:1.3}
  .aiSummary{font-size:12px;opacity:.68;line-height:1.4;word-break:break-all}
  .aiGo{flex:0 0 auto;font-size:12px;font-weight:600;color:var(--vscode-textLink-foreground);white-space:nowrap}
- @media (max-width:420px){body{padding:8px 8px 24px}.setSection{padding:10px}.setItem{padding:9px 10px;gap:10px}.setRadios{grid-template-columns:1fr}.setBtns .setBtn{flex:1 1 calc(50% - 4px)}.setPath{gap:8px}}
+ .kbList{display:flex;flex-direction:column;gap:8px}
+ .kbItem{display:flex;align-items:center;gap:10px;padding:9px 11px;border:1px solid var(--vscode-panel-border);border-radius:10px;background:var(--vscode-editor-background);flex-wrap:wrap}
+ .kbInfo{flex:1 1 160px;min-width:0;display:flex;flex-direction:column;gap:2px}
+ .kbInfo b{font-size:13px;font-weight:600;line-height:1.35;overflow-wrap:anywhere}
+ .kbVal{font-size:12px;line-height:1.4;word-break:break-all;font-family:var(--vscode-editor-font-family,monospace);opacity:.72}
+ .kbVal.kbCustom{color:var(--vscode-textLink-foreground);opacity:1}
+ .kbVal.kbNone{opacity:.55}
+ .kbItem .kbSetBtn{flex:0 0 auto;min-height:40px;padding:0 14px;font-weight:500}
+ .kbFileErr{color:var(--vscode-errorForeground,#f48771);font-size:12px;margin:2px 0 8px;line-height:1.5;word-break:break-all}
+ #kbOv{position:fixed;left:0;right:0;top:0;bottom:0;background:rgba(0,0,0,.35);display:none;align-items:flex-start;justify-content:center;z-index:110;padding:8px;overflow:auto}
+ #kbOv.show{display:flex}
+ #kbBox{box-sizing:border-box;background:var(--vscode-editorWidget-background,#252526);color:var(--vscode-editor-foreground);border:1px solid var(--vscode-widget-border,var(--vscode-panel-border));border-radius:10px;padding:12px;width:min(100%,460px);max-height:calc(100vh - 16px);max-height:calc(100dvh - 16px);box-shadow:0 2px 12px rgba(0,0,0,.45);margin-top:4px;display:flex;flex-direction:column;overflow:hidden}
+ #kbTitle{font-weight:700;font-size:14px;margin-bottom:6px;word-break:break-all}
+ #kbCur{font-size:12px;opacity:.75;margin-bottom:8px;line-height:1.45;word-break:break-all}
+ #kbRecord{border:1px dashed var(--vscode-focusBorder,#0e639c);border-radius:10px;padding:16px 10px;text-align:center;cursor:pointer;outline:none;user-select:none;-webkit-user-select:none;background:var(--vscode-input-background,rgba(127,127,127,.12));font-size:16px;font-weight:600;min-height:56px;display:flex;align-items:center;justify-content:center;word-break:break-all}
+ #kbRecord:focus{border-style:solid;box-shadow:0 0 0 2px var(--vscode-focusBorder,#0e639c)}
+ #kbHint{font-size:12px;opacity:.7;margin:8px 0 0;line-height:1.5;word-break:break-all}
+ #kbHint.warn{color:var(--vscode-editorWarning-foreground,#cca700);opacity:1}
+ #kbErr{color:var(--vscode-errorForeground,#f48771);font-size:12px;min-height:16px;margin-top:6px;line-height:1.45;white-space:pre-wrap;word-break:break-all}
+ #kbBtns{display:flex;gap:8px;justify-content:flex-end;margin-top:10px;flex-wrap:wrap}
+ #kbBtns button{min-height:42px}
+ @media (max-width:420px){body{padding:8px 8px 24px}.setSection{padding:10px}.setItem{padding:9px 10px;gap:10px}.setRadios{grid-template-columns:1fr}.setBtns .setBtn{flex:1 1 calc(50% - 4px)}.setPath{gap:8px}.kbItem{padding:9px 10px}.kbItem .kbSetBtn{flex:1 1 100%}}{body{padding:8px 8px 24px}.setSection{padding:10px}.setItem{padding:9px 10px;gap:10px}.setRadios{grid-template-columns:1fr}.setBtns .setBtn{flex:1 1 calc(50% - 4px)}.setPath{gap:8px}}
  #toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:var(--vscode-notifications-background);color:var(--vscode-notifications-foreground);border:1px solid var(--vscode-notifications-border);padding:8px 14px;border-radius:6px;display:none;max-width:86%;z-index:120}
 ${OV_CSS}
 </style></head><body>
@@ -4040,6 +4454,22 @@ ${OV_CSS}
  </div>
 </div>
 
+<div class="setSection" id="secKeys">
+ <h3>快捷键</h3>
+ <div id="kbFileErr" class="kbFileErr"></div>
+ <div class="kbList">${KB_COMMANDS.map(c => `<div class="kbItem" data-cmd="${c.command}"><div class="kbInfo"><b>${c.label}</b><span class="kbVal" id="kbVal-${c.command}">${c.defaultKey ? displayKeybindingKey(c.defaultKey) + '（默认）' : '未设置'}</span></div><button type="button" class="setBtn kbSetBtn" id="kbSet-${c.command}" data-cmd="${c.command}">设置</button></div>`).join('')}</div>
+ <div class="setBtns"><button id="bKbResetAll" class="setBtn" type="button">全部恢复默认</button><button id="bKbOpenUi" class="setBtn" type="button">打开 VS Code 快捷键页</button></div>
+</div>
+
+<div id="kbOv"><div id="kbBox">
+ <div id="kbTitle">设置快捷键</div>
+ <div id="kbCur">当前：未设置</div>
+ <div id="kbRecord" tabindex="0" role="button" aria-label="按下组合键录制"><span id="kbRecordTxt">按下组合键…</span></div>
+ <div id="kbHint"></div>
+ <div id="kbErr" role="alert"></div>
+ <div id="kbBtns"><button type="button" id="kbSave" class="primary">保存</button><button type="button" id="kbClear">清除</button><button type="button" id="kbCancel">取消</button></div>
+</div></div>
+
 <div id="toast"></div>${OV_HTML}
 <script nonce="${nonce}">
 const api = acquireVsCodeApi();
@@ -4082,6 +4512,120 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('ov').cl
 function paintChoices(){
   document.querySelectorAll('.setRadio').forEach(l => { const r = l.querySelector('input[type=radio]'); if (r) l.classList.toggle('on', !!r.checked); });
 }
+// v0.12.3 快捷键弹层（自绘录制区；仅改用户 keybindings.json 的 termuxFileBridge.* 条目）
+const KB_REQUIRE_MSG = '需要包含 Ctrl/Alt/Shift 等修饰键';
+const KB_BUILTIN_HINTS = {
+ 'ctrl+shift+p': 'VS Code 命令面板', 'ctrl+p': 'VS Code 快速打开', 'ctrl+shift+e': 'VS Code 资源管理器',
+ 'ctrl+shift+f': 'VS Code 全局搜索', 'ctrl+shift+g': 'VS Code 源代码管理', 'ctrl+shift+x': 'VS Code 扩展',
+ 'ctrl+shift+d': 'VS Code 运行和调试', 'ctrl+shift+c': 'VS Code 终端复制（终端聚焦时）', 'ctrl+c': 'VS Code 复制',
+ 'ctrl+v': 'VS Code 粘贴', 'ctrl+x': 'VS Code 剪切', 'ctrl+s': 'VS Code 保存', 'ctrl+z': 'VS Code 撤销',
+ 'ctrl+y': 'VS Code 重做', 'ctrl+f': 'VS Code 查找', 'ctrl+h': 'VS Code 替换', 'ctrl+b': 'VS Code 切换侧边栏',
+ 'ctrl+j': 'VS Code 切换面板', 'ctrl+alt+f': 'VS Code 格式化文档'
+};
+let kbCmd = '', kbDraft = '', kbBusy = false;
+function kbKeyName(k){
+  let s = String(k || '').toLowerCase();
+  const map = { escape:'escape', enter:'enter', tab:'tab', backspace:'backspace', delete:'delete', insert:'insert', home:'home', end:'end', pageup:'pageup', pagedown:'pagedown', arrowup:'up', arrowdown:'down', arrowleft:'left', arrowright:'right', ' ':'space', space:'space', '+':'plus' };
+  const shifted = { '!':'1', '@':'2', '#':'3', '$':'4', '%':'5', '^':'6', '&':'7', '*':'8', '(':'9', ')':'0', '_':'-', '+':'=', '{':'[', '}':']', ':':';', '"':"'", '<':',', '>':'.', '?':'/' };
+  if (shifted[s]) s = shifted[s];
+  if (map[s]) return map[s];
+  if (/^f([1-9]|1[0-9]|2[0-4])$/.test(s)) return s;
+  const punct = String.fromCharCode(45,61,91,93,92,59,39,44,46,47,96);
+  if (s.length === 1 && (/[a-z0-9]/.test(s) || punct.indexOf(s) >= 0)) return s;
+  return '';
+}
+function kbNormalize(raw){
+  const parts = String(raw || '').trim().toLowerCase().split('+').map(x => x.trim()).filter(Boolean);
+  if (parts.length < 2) return '';
+  const mods = [];
+  const amap = { ctrl:'ctrl', control:'ctrl', alt:'alt', option:'alt', shift:'shift', meta:'meta', cmd:'meta', command:'meta' };
+  for (let i = 0; i < parts.length - 1; i++) { const m = amap[parts[i]]; if (!m) return ''; if (!mods.includes(m)) mods.push(m); }
+  const key = kbKeyName(parts[parts.length - 1]);
+  if (!key || !mods.length) return '';
+  return ['ctrl','alt','shift','meta'].filter(m => mods.includes(m)).concat(key).join('+');
+}
+function kbDisplay(raw){
+  const norm = kbNormalize(raw) || String(raw || '');
+  if (!norm) return '';
+  return norm.split('+').filter(Boolean).map(p => {
+    if (p === 'ctrl') return 'Ctrl'; if (p === 'alt') return 'Alt'; if (p === 'shift') return 'Shift'; if (p === 'meta') return 'Meta';
+    if (p === 'up' || p === 'down' || p === 'left' || p === 'right') return p.charAt(0).toUpperCase() + p.slice(1);
+    return p.length === 1 ? p.toUpperCase() : p.charAt(0).toUpperCase() + p.slice(1);
+  }).join('+');
+}
+function kbFindConflict(cmd, key){
+  const kb = (st && st.keybindings) || { items: [] };
+  const norm = kbNormalize(key) || key;
+  for (const it of (kb.items || [])) {
+    if (it.command === cmd) continue;
+    if (it.key && (kbNormalize(it.key) || it.key) === norm) return it.label || it.command;
+  }
+  return '';
+}
+function kbClose(){ $('kbOv').classList.remove('show'); kbCmd = ''; kbDraft = ''; kbBusy = false; }
+function kbOpen(cmd){
+  const kb = (st && st.keybindings) || { items: [] };
+  const it = (kb.items || []).find(x => x.command === cmd) || { label: cmd, key: '', display: '未设置', isDefault: false, state: 'unset' };
+  kbCmd = cmd; kbDraft = it.state === 'custom' ? (kbNormalize(it.key) || it.key) : ''; kbBusy = false;
+  const row = document.querySelector('.kbItem[data-cmd="' + cmd + '"] b');
+  $('kbTitle').textContent = '设置快捷键 · ' + (row ? row.textContent : (it.label || cmd));
+  $('kbCur').textContent = '当前：' + (it.display || '未设置');
+  $('kbRecordTxt').textContent = kbDraft ? kbDisplay(kbDraft) : '按下组合键…';
+  $('kbErr').textContent = '';
+  const hint = $('kbHint'); hint.textContent = '按下包含 Ctrl / Alt / Shift / Meta 的组合键；按 Esc 取消。'; hint.className = '';
+  $('kbOv').classList.add('show');
+  setTimeout(() => { try { $('kbRecord').focus(); } catch (e) {} }, 30);
+}
+function kbTakeKey(e){
+  if (e.repeat) return '';
+  const k = e.key;
+  if (['Control','Shift','Alt','Meta','CapsLock','Dead','Unidentified','OS'].includes(k)) return null;
+  const mods = [];
+  if (e.ctrlKey) mods.push('ctrl'); if (e.altKey) mods.push('alt'); if (e.shiftKey) mods.push('shift'); if (e.metaKey) mods.push('meta');
+  const name = kbKeyName(k);
+  if (!name) return '';
+  if (!mods.length) return '';
+  return ['ctrl','alt','shift','meta'].filter(m => mods.includes(m)).concat(name).join('+');
+}
+$('kbRecord').addEventListener('keydown', e => {
+  e.preventDefault(); e.stopPropagation();
+  if (e.key === 'Escape') { kbClose(); return; }
+  const norm = kbTakeKey(e);
+  if (norm === null) { $('kbRecordTxt').textContent = '继续按主键…'; return; }
+  if (!norm) { kbDraft = ''; $('kbRecordTxt').textContent = '按下组合键…'; $('kbErr').textContent = KB_REQUIRE_MSG; const h = $('kbHint'); h.textContent = '需要 Ctrl / Alt / Shift / Meta 组合键，例如 Ctrl+Alt+K'; h.className = 'warn'; return; }
+  kbDraft = norm;
+  $('kbRecordTxt').textContent = kbDisplay(norm);
+  const conflict = kbFindConflict(kbCmd, norm);
+  const h = $('kbHint');
+  if (conflict) {
+    $('kbErr').textContent = '快捷键 ' + kbDisplay(norm) + ' 已被「' + conflict + '」占用，请换一个组合键';
+    h.textContent = '与其它文件桥命令冲突时无法保存。'; h.className = 'warn';
+  } else {
+    $('kbErr').textContent = '';
+    if (KB_BUILTIN_HINTS[norm]) { h.textContent = '提示：' + kbDisplay(norm) + ' 在 VS Code 中通常用于「' + KB_BUILTIN_HINTS[norm] + '」，仍可保存，但可能覆盖或受上下文影响。'; h.className = 'warn'; }
+    else { h.textContent = '提示：若该组合已被 VS Code 内置快捷键占用，保存后以你的设置为准（可按上下文覆盖）。'; h.className = ''; }
+  }
+});
+$('kbRecord').addEventListener('click', () => { try { $('kbRecord').focus(); } catch (e) {} });
+$('kbSave').onclick = () => {
+  if (kbBusy) return;
+  if (!kbDraft) { $('kbErr').textContent = '请先按下新的组合键'; return; }
+  const conflict = kbFindConflict(kbCmd, kbDraft);
+  if (conflict) { $('kbErr').textContent = '快捷键 ' + kbDisplay(kbDraft) + ' 已被「' + conflict + '」占用，请换一个组合键'; return; }
+  kbBusy = true; $('kbErr').textContent = '';
+  api.postMessage({ type: 'kbSet', command: kbCmd, key: kbDraft });
+};
+$('kbClear').onclick = () => {
+  if (kbBusy) return;
+  kbBusy = true; $('kbErr').textContent = '';
+  api.postMessage({ type: 'kbClear', command: kbCmd });
+};
+$('kbCancel').onclick = kbClose;
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('kbOv').classList.contains('show')) { e.preventDefault(); kbClose(); } });
+document.querySelectorAll('.kbSetBtn').forEach(b => { b.onclick = () => kbOpen(b.dataset.cmd); });
+$('bKbResetAll').onclick = () => ovOpenF('全部恢复默认快捷键？', '将清除所有文件桥命令的用户快捷键设置（包括移除默认的负命令条目）：复制手机侧目录路径恢复默认 Ctrl+Shift+C，其余命令恢复未设置。', [], () => { api.postMessage({ type: 'kbResetAll' }); });
+$('bKbOpenUi').onclick = () => api.postMessage({ type: 'openKeybindingsUi' });
+
 function render(s){
   st = s;
   const setChk = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
@@ -4103,6 +4647,13 @@ function render(s){
   $('vAiGemini').textContent = aiTxt(ai.gemini);
   const q = ai.quick || {};
   $('vAiQuick').textContent = '当前标签 ' + (q.label || ai.currentLabel || '') + '：' + (q.configured ? (q.provider + ' · ' + q.model) : '未配置');
+  const kb = s.keybindings || { items: [], error: '' };
+  (kb.items || []).forEach(it => {
+    const val = $('kbVal-' + it.command); if (!val) return;
+    val.textContent = it.display || '未设置';
+    val.className = 'kbVal' + (it.state === 'custom' || it.state === 'default' ? '' : ' kbNone') + (it.state === 'custom' ? ' kbCustom' : '');
+  });
+  const kfe = $('kbFileErr'); if (kfe) kfe.textContent = kb.error || '';
 }
 function bindToggle(id, key, label, onTxt, offTxt){
   const input = $(id);
@@ -4160,8 +4711,9 @@ window.addEventListener('message', e => {
   else if (m.type === 'syncProgress') { const s = m.state || {}; const b = $('bSetSyncNow'); if (b) { b.disabled = !!s.running; b.textContent = s.running ? '同步中…' : '立即同步'; } if (s.running) $('setSyncInfo').textContent = '同步中：' + (s.message || '正在同步…'); }
   else if (m.type === 'syncBusy') { const b = $('bSetSyncNow'); if (b) { b.disabled = !!m.busy; b.textContent = m.busy ? '同步中…' : '立即同步'; } }
   else if (m.type === 'ovClose') ovClose();
+  else if (m.type === 'kbClose') kbClose();
   else if (m.type === 'toast') toast(m.msg);
-  else if (m.type === 'error') { if ($('ov').classList.contains('show')) ovErr(m.msg); else toast('⚠ ' + m.msg); }
+  else if (m.type === 'error') { if ($('kbOv').classList.contains('show')) { $('kbErr').textContent = m.msg; kbBusy = false; } else if ($('ov').classList.contains('show')) ovErr(m.msg); else toast('⚠ ' + m.msg); }
 });
 api.postMessage({ type: 'ready' });
 </script></body></html>`;
@@ -4214,6 +4766,26 @@ async function openSettingsPanel() {
         const tab = String(m.tab || '');
         if (tab === 'claude' || tab === 'codex' || tab === 'gemini') await openAiPanel(tab);
         else await openAiPanel(); // 一键切换：直接打开 AI 面板当前标签，不弹 QuickPick
+        return;
+      }
+      if (m.type === 'kbSet' || m.type === 'kbClear') {
+        const r = applyKeybindingAction({ type: m.type === 'kbSet' ? 'set' : 'clear', command: String(m.command || ''), key: String(m.key || '') });
+        if (!r.ok) return postSettings({ type: 'error', msg: r.msg });
+        postSettings({ type: 'kbClose' });
+        postSettings({ type: 'toast', msg: r.msg });
+        await refreshSettings();
+        return;
+      }
+      if (m.type === 'kbResetAll') {
+        const r = applyKeybindingAction({ type: 'resetAll' });
+        if (!r.ok) return postSettings({ type: 'error', msg: r.msg });
+        postSettings({ type: 'ovClose' });
+        postSettings({ type: 'toast', msg: r.msg });
+        await refreshSettings();
+        return;
+      }
+      if (m.type === 'openKeybindingsUi') {
+        await vscode.commands.executeCommand('workbench.action.openGlobalKeybindings', '文件桥');
         return;
       }
     } catch (e) { postSettings({ type: 'error', msg: (e && e.message) || String(e) }); }
@@ -4367,6 +4939,9 @@ module.exports = {
     // v0.12.0：AI 摘要 / 设置页与 AI 面板跳转 / 旧版代理残留清理
     openAiPanel, settingsPanelHtml, aiHtml, aiSettingsSummaries, aiTest, aiFieldsToProvider, aiHttpErrText, aiHttpBodyMsg,
     stripLegacyProxyBlock, readLegacyProxyPid, isLegacyBridgeMihomoProcess, cleanupLegacyProxyResidue,
-    LEGACY_PROXY_BLOCK_START, LEGACY_PROXY_BLOCK_END, LEGACY_PROXY_CLEANUP_NOTIFIED_KEY
+    LEGACY_PROXY_BLOCK_START, LEGACY_PROXY_BLOCK_END, LEGACY_PROXY_CLEANUP_NOTIFIED_KEY,
+    // v0.12.3：快捷键（JSONC 安全读写 / 规范化 / 冲突检测）
+    KB_COMMANDS, KB_DEFAULT_COMMAND, KB_DEFAULT_KEY, normalizeKeybindingKey, displayKeybindingKey, validateKeybindingKey,
+    parseJsonc, updateKeybindingsText, resolveKeybindingsPath, kbEffectiveMap, kbGetState, kbFindBridgeConflict, applyKeybindingAction
   }
 };

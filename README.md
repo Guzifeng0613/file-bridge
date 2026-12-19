@@ -1,9 +1,20 @@
-# Termux 文件桥（termux-file-bridge）v0.12.2
+# Termux 文件桥（termux-file-bridge）v0.12.3
 
 为 Termux + code-server（骁龙安卓平板免 root 场景）设计的一体化文件 / 工作区 / Git / AI 供应商管理扩展。
 
 沙箱事实：Termux 家目录对外面（系统文件管理器 / 其他 App）不可见；外面也进不了沙箱。
 因此需要一份手机文件管理器可见的镜像。**v0.10.0 起镜像默认双向同步**：工作区 ↔ 手机镜像同步增 / 改 / 删（`termuxFileBridge.twoWay` 默认 `true`）；把 `twoWay` 设为 `false` 可退回旧版单向（工作区 → 手机目录，只出不进）。**v0.10.1 起默认「手动同步优先」**：只在刚进入 VS Code（插件激活）时自动校验并双向同步一次，并显示通知进度条 + 「文件桥·同步进度」面板；之后改动默认**不会**自动同步（`termuxFileBridge.autoSync` 默认 `false`，且不启动镜像轮询定时器），需要点状态栏云图标 / 进度面板里的「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若希望手机侧改完约 2–3 秒自动回传、VS Code 保存后自动同步，把 `autoSync` 打开即可（设置项或设置菜单开关）。
+
+---
+
+## 零点零零九、v0.12.3：快捷键（默认仅复制手机侧目录路径 Ctrl+Shift+C，其余命令可自定义）
+
+- **默认快捷键只有一条**：`package.json` `contributes.keybindings` 仅给 `termuxFileBridge.copyPhonePath`（复制手机侧目录路径）配置 `ctrl+shift+c`，并带 `when: "!terminalFocus"`（终端聚焦时保留 VS Code 终端自己的 Ctrl+Shift+C 复制）；其余所有文件桥命令默认都不带快捷键。
+- **「文件桥·设置」新增「快捷键」区块**（位于 AI 模型切换之后，样式与其他卡片一致）：列出 17 条文件桥实质命令（复制手机侧目录路径、立即同步、打开设置、打开工作区管理、打开手机文件管理、打开 Git 仓库面板、打开 AI 模型切换、AI 模型切换 Claude/Codex/Gemini、AI 一键切换、切换存储模式、迁移到共享存储、查看同步记录/进度、开关变更自动同步、修改工作区目录、修改镜像目录），`menu` / `openWorkspaceManager` 重复别名不重复列。每行显示命令名 + 当前快捷键（「Ctrl+Shift+C（默认）」/自定义组合 /「未设置」）+「设置」按钮。
+- **自绘快捷键弹层**（无原生 QuickPick / QuickInput）：录制区监听 `keydown` 并 `preventDefault`，实时显示规范化组合（如 `Ctrl+Alt+K`）；只按修饰键不完成；无修饰键的普通单键 / 单独 F 键拒绝并提示「需要包含 Ctrl/Alt/Shift 等修饰键」；Esc 取消弹层；显示当前值；与其它文件桥命令冲突时内联报错不关弹层并指出冲突命令名（前端 + 后端双校验）；若组合常见于 VS Code 内置快捷键会给出提示但仍允许保存；按钮「保存」「清除」「取消」；保存成功写盘、关闭弹层、toast 并刷新列表。
+- **安全读写用户 `keybindings.json`**：通过 `context.globalStorageUri` 上两级推 User 目录（缺省回退 `~/.local/share/code-server/User/keybindings.json`），目录/文件不存在自动创建；JSONC 解析支持 BOM、`//` 与 `/* */` 注释、尾逗号，字符串内 `//` / `/* */` 不误处理；解析失败给出中文错误且绝不覆盖原文件；只增删改 `command` 为 `termuxFileBridge.*`（含负命令）的条目，保留其它条目与注释原文；临时文件 + rename 原子写。
+- **自定义 / 清除 / 恢复默认**：自定义时先删除该命令旧用户条目再加 `{ "key": "...", "command": "termuxFileBridge.xxx" }`；改 `copyPhonePath` 时额外写入 `{ "key": "ctrl+shift+c", "command": "-termuxFileBridge.copyPhonePath" }` 移除默认，避免新旧键同时生效；清除会删除该命令的用户条目与负命令条目（`copyPhonePath` 回到 `Ctrl+Shift+C（默认）`，其余回到「未设置」）；区块底部「全部恢复默认」经自绘确认弹层后清空所有 `termuxFileBridge.*` 用户/负条目；另有「打开 VS Code 快捷键页」按钮（命令面板 `workbench.action.openGlobalKeybindings` 搜「文件桥」）。点击设置页「刷新」或重开面板即可读到外部修改后的 keybindings.json。
+- 测试：全量 `node test_extension.js` **629 项断言全绿**；code-server + 无头 Chromium E2E 覆盖默认显示、自定义录制 Ctrl+Alt+K 写盘回显、冲突不关弹层、清除、copyPhonePath 负命令、全部恢复默认与 v0.12.2 功能回归（详见 `docs/19-v0.12.3-验收记录.md`）。
 
 ---
 
@@ -233,7 +244,7 @@
 - 安全护栏：镜像 == 工作区、镜像位于工作区内部（不自我复制）、**镜像被设成工作区的上级目录**（防误删兄弟项目）都会被拒绝。
 - 同步状态基线文件：`~/.termux-file-bridge/sync-state/<工作区路径hash>.json`；冲突备份：`~/.termux-file-bridge/conflicts/<时间戳>/<相对路径>`。
 
-### 已知局限（v0.12.2）
+### 已知局限（v0.12.3）
 1. **镜像侧轮询延迟**：Android FUSE/shared 上 `fs.watch` 不可靠，靠轮询（默认 2.5s）感知，手机侧改完保存到写回工作区通常 2–4 秒（大项目/大量变更更久）；想更快可调小 `pollMs`（不建议低于 1000ms）。
 2. **冲突策略**：默认 `newer` 按文件 mtime 判断，FUSE 时间戳精度/回拨或同毫秒修改可能判断偏差，可改 `workspace`/`mirror` 明确指定；一边删一边改默认保留仍存在（被修改）的一方；败方备份在 `~/.termux-file-bridge/conflicts/<时间戳>/<相对路径>`，不会自动合并文本，需手动处理。
 3. **首次全量较慢**：首次升级 / 换镜像目录需要全量握手（每个文件读一遍算 sha256），文件多或体积大时需要等待；后续走 stat 快路径，只对 mtime/size 变了的文件算 hash。
@@ -273,6 +284,13 @@
 31. **思考强度覆盖是供应商级**：设置后优先于该供应商下所有模型的单模型思考档位，卡片 badge 显示「思考覆盖:档位」、模型 chip 标「（覆盖）」；要按模型分别生效请先在「思考强度」弹层选回「跟随模型预设」。Gemini 的思考/上下文按现有实现不写配置（仅 Claude/Codex 写入对应字段），因此 Gemini 卡片的覆盖主要用于状态记录与 Claude/Codex 共享的思考策略展示。
 32. **旧数据兼容**：v0.12.2 不迁移旧配置格式；`aiCustom` 中残留的旧 `thinkingOverride` 若存在仍会显示并按供应商级生效，可点「思考强度」→「跟随模型预设」清除；旧 spec 字符串仍按冒号分隔解析（因此旧路径无法表示含冒号模型名，新结构化数组 `fields.models` 才支持冒号）。
 33. **E2E 使用本地 mock API 与无头 Chromium**：真实外网各家 API 的 401/404 文案、超时阈值与真机软键盘回车行为未逐家/逐输入法实测；Claude 端点若返回 400 且要求更高 `max_tokens`，界面会如实显示 HTTP 400 与服务端 message。
+
+#### 快捷键与自定义键位（v0.12.3）
+34. **默认快捷键仅 copyPhonePath**：仅 `ctrl+shift+c`（`when: "!terminalFocus"`）为默认键位；终端聚焦时该组合仍归 VS Code 终端复制，其余文件桥命令未设置默认快捷键，需在设置页或命令面板（Ctrl+Shift+P 搜「文件桥」）手动绑定。
+35. **自定义键位为单条用户键位**：设置页每个命令只维护一条用户快捷键；若用户手工在 keybindings.json 写了同命令多条或带 `when` 的条目，本扩展写入时会删除该命令旧用户条目后只保留一条（不含 `when`），手工条目可自行再改。`copyPhonePath` 改键会附加 `-termuxFileBridge.copyPhonePath` 负命令移除默认；清除/全部恢复默认会删掉本扩展的负命令条目。
+36. **仅做桥内冲突校验**：会检测其它文件桥命令的当前生效键位并阻止保存；VS Code 内置快捷键占用不阻止保存（只对常见默认组合给出提示），保存后可能按 VS Code 上下文优先级覆盖或被覆盖；带 `when` 条件的内置键位是否冲突需以 VS Code 实际生效为准。
+37. **keybindings.json 保留注释但重排新增条目**：写入只在原数组内删除/追加 termuxFileBridge.* 条目并保留其它条目原文与注释；新增条目固定追加在数组末尾并采用统一缩进格式。若文件顶层不是数组或 JSONC 解析失败，会报中文错误并保持原文件不动；不会自动修复用户手写的无效 JSONC。若 VS Code 正在运行并同时改同一文件，写入以本扩展读取时的内容为基准，极端并发下可能覆盖同时保存的其它修改。
+38. **F 键与特殊键**：普通单键、纯修饰键、单独 F 键会按需求拒绝并提示需包含 Ctrl/Alt/Shift 等修饰键；带修饰键的 F 键及常见方向/空格/标点组合允许。键盘录制按浏览器 `keydown` 的 `key` 值归一化，个别安卓输入法/外接键盘的键名差异未逐款实测。
 
 ## 二、直连模式（direct）
 - 工作区本身放共享存储（`~/storage/shared/Code/<项目名>`），文件管理器与 git 同目录。
@@ -388,14 +406,14 @@
 Termux 中执行一次 `termux-setup-storage` 并点 ALLOW。
 
 ```bash
-code-server --install-extension termux-file-bridge-0.12.2.vsix
+code-server --install-extension termux-file-bridge-0.12.3.vsix
 ```
 重启 code-server 或刷新浏览器。扩展跑在 code-server 的 Node 扩展宿主（`extensionKind=workspace`）。
-从 0.9.x / 0.10.x / 0.11.0 / 0.12.0 / 0.12.1 升到 0.12.2：直接装新 vsix **覆盖**即可，设置、项目目录、镜像目录、已保存的 AI 自定义供应商与密钥、全局/本项目 Git 身份都不动；装完**重启 code-server 并强刷页面**，看面板页头出现 `· v0.12.2` 即新版生效。v0.12.2 为 AI 面板审计修复（测连通/思考强度/自定义模型），不改配置键与数据；从 v0.11.0 或更早升级后首次激活仍会自动清理旧版代理残留（移除 shell 标记块、停止确认属于本扩展的旧内核进程、删除旧数据目录与内核文件），清理到东西时提示一次「已移除旧版代理设置」；`~/.claude/settings.json` 不会被改动。AI 面板可从 ⚙ 设置页面「AI 模型切换」整卡直接跳转（也仍可从命令面板进入），AI 面板页头「← 设置」可跳回设置页。首次启动仍自动做一次全量校验（按内容握手，不会把手机里已有文件当删除），并弹出「文件桥·同步进度」面板与通知进度条（可在 ⚙ 设置页面「自动校验并同步」关掉，`termuxFileBridge.syncOnStartup=false`）；**v0.10.1 起之后默认手动同步**不变——改完手机文件或工作区文件后，点状态栏云图标 / 同步面板「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若想恢复「保存/镜像变动自动同步」，到 ⚙ 设置页面勾选「变更自动同步」或设置 `termuxFileBridge.autoSync=true`。
+从 0.9.x / 0.10.x / 0.11.0 / 0.12.0 / 0.12.1 / 0.12.2 升到 0.12.3：直接装新 vsix **覆盖**即可，设置、项目目录、镜像目录、已保存的 AI 自定义供应商与密钥、全局/本项目 Git 身份都不动；装完**重启 code-server 并强刷页面**，看面板页头出现 `· v0.12.3` 即新版生效。v0.12.3 新增快捷键设置（默认仅复制手机侧目录路径 Ctrl+Shift+C），不改配置键与数据，首次打开设置页可看到「快捷键」分区；从 v0.11.0 或更早升级后首次激活仍会自动清理旧版代理残留（移除 shell 标记块、停止确认属于本扩展的旧内核进程、删除旧数据目录与内核文件），清理到东西时提示一次「已移除旧版代理设置」；`~/.claude/settings.json` 不会被改动。AI 面板可从 ⚙ 设置页面「AI 模型切换」整卡直接跳转（也仍可从命令面板进入），AI 面板页头「← 设置」可跳回设置页。首次启动仍自动做一次全量校验（按内容握手，不会把手机里已有文件当删除），并弹出「文件桥·同步进度」面板与通知进度条（可在 ⚙ 设置页面「自动校验并同步」关掉，`termuxFileBridge.syncOnStartup=false`）；**v0.10.1 起之后默认手动同步**不变——改完手机文件或工作区文件后，点状态栏云图标 / 同步面板「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若想恢复「保存/镜像变动自动同步」，到 ⚙ 设置页面勾选「变更自动同步」或设置 `termuxFileBridge.autoSync=true`。
 升级到 0.9.0 后首次启动：若没开文件夹或开的是家目录，会自动打开 `~/projects`（带一份 `README.md` 引导），点左下角 📂 图标即可新建/打开项目。
 
 ## 十二、开发 / 自测 / 重新打包
 ```bash
-node test_extension.js   # mock vscode API，实跑扩展逻辑（当前 595 项断言）
-python3 build_vsix.py    # 产出上级目录 termux-file-bridge-0.12.2.vsix
+node test_extension.js   # mock vscode API，实跑扩展逻辑（当前 629 项断言）
+python3 build_vsix.py    # 产出上级目录 termux-file-bridge-0.12.3.vsix
 ```
