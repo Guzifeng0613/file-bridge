@@ -1,5 +1,5 @@
 'use strict';
-// Termux 文件桥 v0.10.3（去掉状态栏 ⚡ AI 快捷图标；Git 面板「SSH 与 GitHub / Gitee」三按钮：生成密钥并复制 / 测试双平台连通 / 设置账户（全局或本项目）；改远程/克隆支持 GitHub 与 Gitee；保留 v0.10.2/v0.10.1 等全部既有行为）
+// Termux 文件桥 v0.10.4（⚙ 设置改为独立设置页面面板（可勾选 + 每项改动弹确认 + 说明开关效果）；设置/快捷菜单移除 4 条 AI 入口（AI 命令保留命令面板）；新增 syncOnStartup 进入 VS Code 自动校验同步开关；保留 v0.10.3/v0.10.2/v0.10.1 等全部既有行为）
 // 兼容 v0.9.3 全部图形化：所有输入/确认走面板内自绘弹层，Esc=取消/Enter=确定；Git 面板含 SSH/GitHub/远程仓库管理。
 // twoWay=true（默认）双向同步：工作区与镜像互相传播增/改/删，冲突按策略（默认修改时间较新者胜出）并备份败方；
 // twoWay=false 退回旧单向（工作区 -> 手机共享存储，只出不进）。点状态栏主图标 = 手动同步一次；保存自动同步可开关。
@@ -12,7 +12,7 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 
 // 当前扩展版本：优先读同目录 package.json，读不到时用常量兜底（各面板页头/标签页显示，一眼确认装的是新版）
-const EXT_VERSION = (() => { try { const p = require('./package.json'); return (p && p.version) || '0.10.3'; } catch (e) { return '0.10.3'; } })();
+const EXT_VERSION = (() => { try { const p = require('./package.json'); return (p && p.version) || '0.10.4'; } catch (e) { return '0.10.4'; } })();
 const DEFAULT_MIRROR_ROOT = '~/storage/shared/CodeMirror';
 const TOL = 2500; // mtime 比较容差(ms)，吸收 FUSE 时间戳精度误差；容差内的疑似改动靠内容比对兜底
 let out, statusBar, context, debounceTimer, syncing = false, pendingSync = false;
@@ -20,6 +20,7 @@ let out, statusBar, context, debounceTimer, syncing = false, pendingSync = false
 let ignoringUntil = 0, mirrorPollTimer = null, mirrorPollIntervalMs = 0, mirrorFsWatcher = null, mirrorWatchedDir = null;
 let lastMirrorSnap = null, lastTwoWayResult = null, withProgressReporter = null;
 let syncPanel = null;
+let settingsPanel = null;
 const syncHistory = [];
 let syncProgress = { phase: 'idle', message: '等待同步…', cur: 0, total: 0, running: false, summary: null, errors: [], at: 0 };
 
@@ -345,6 +346,7 @@ function emitProgress(phase, cur, total, message, extra) {
     try { withProgressReporter.report({ message: message, increment: inc }); } catch (e) { /* 忽略进度上报错误 */ }
   }
   if (syncPanel) { try { syncPanel.webview.postMessage({ type: 'syncProgress', state: st }); } catch (e) { /* 忽略 */ } }
+  if (settingsPanel) { try { settingsPanel.webview.postMessage({ type: 'syncProgress', state: st }); } catch (e) { /* 忽略 */ } }
   renderStatus();
 }
 function pushSyncHistory(rec) {
@@ -774,6 +776,7 @@ function startMirrorPolling() {
   mirrorPollTick().catch(() => {});
 }
 function startupAutoValidate() {
+  if (!cfg().get('syncOnStartup', true)) { log('启动自动校验已关闭（syncOnStartup=false），等待手动同步'); return; }
   if (!twoWayOn() || mode() !== 'mirror') return;
   if (!wsRoot() || !fs.existsSync(sharedRoot())) return;
   setTimeout(() => {
@@ -3552,72 +3555,345 @@ function openFolderModalInPanel(kind) {
   openFolderPicker();
 }
 
-async function openSettings() {
+// ============================================================
+// v0.10.4：⚙ 设置页面（独立 Webview 面板，取代 QuickPick 菜单；每项改动先弹确认再写入）
+// ============================================================
+const SETTING_BOOL_LABELS = {
+  twoWay: '双向同步',
+  autoSync: '变更自动同步',
+  syncOnStartup: '进入 VS Code 时自动校验并同步',
+  autoOpenWorkspace: '启动时自动打开干净工作区',
+  appendProjectName: '项目名子文件夹'
+};
+const SETTING_CONFLICT_LABELS = { newer: '修改时间较新者胜出（newer，默认）', workspace: '工作区胜出（workspace）', mirror: '镜像胜出（mirror）' };
+const SETTING_MODE_LABELS = { auto: '自动判断（auto）', mirror: '镜像模式（mirror）', direct: '直连模式（direct）' };
+
+async function settingsState() {
   const c = cfg();
-  const items = [
-    { label: '打开手机文件管理面板', act: 'manager' },
-    { label: '打开 Git 仓库可视化面板', act: 'git' },
-    { label: '打开 AI 模型切换面板（三应用）', act: 'ai' },
-    { label: 'AI 模型切换 · Claude Code', act: 'aiClaude' },
-    { label: 'AI 模型切换 · Codex', act: 'aiCodex' },
-    { label: 'AI 模型切换 · Gemini CLI', act: 'aiGemini' },
-    { label: 'AI 一键切换（选应用→供应商→模型）', act: 'aiQuick' },
-    { label: '工作区管理（选/建/改名/删项目）', act: 'folder' },
-    { label: '修改工作区目录（打开工作区管理面板 → 弹层）', act: 'wsRoot' },
-    { label: '开关自动打开干净工作区 (autoOpenWorkspace)', act: 'autoOpenWs' },
-    { label: '修改镜像目录（打开工作区管理面板 →「镜像目录」弹层）', act: 'mirrorRoot' },
-    { label: '开关项目名子文件夹 (appendProjectName)', act: 'append' },
-    { label: '开关变更自动同步 (autoSync，默认关；开启后保存/镜像变动自动双向)', act: 'auto' },
-    { label: '开关双向同步 (twoWay，默认开；关掉退回单向 工作区→手机)', act: 'twoWay' },
-    { label: '冲突策略 (conflictPolicy：新者胜/工作区胜/镜像胜)', act: 'conflict' },
-    { label: '查看同步记录/进度（双向同步进度面板）', act: 'syncPanel' },
-    { label: '修改直连落点（打开工作区管理面板 → 弹层）', act: 'directRoot' },
-    { label: '切换存储模式 (mode)', act: 'mode' },
-    { label: '在设置页查看全部文件桥设置', act: 'ui' }
-  ];
-  const pick = await vscode.window.showQuickPick(items, { ignoreFocusOut: true, placeHolder: '文件桥 · 设置与管理' });
-  if (!pick) return;
-  if (pick.act === 'manager') return openManager();
-  if (pick.act === 'git') return openGitPanel();
-  if (pick.act === 'ai') return openAiPanel();
-  if (pick.act === 'aiClaude') return openAiPanel('claude');
-  if (pick.act === 'aiCodex') return openAiPanel('codex');
-  if (pick.act === 'aiGemini') return openAiPanel('gemini');
-  if (pick.act === 'aiQuick') return quickSwitchAi();
-  if (pick.act === 'folder') return openFolderPicker();
-  if (pick.act === 'mirrorRoot') return openFolderModalInPanel('mirror');
-  if (pick.act === 'directRoot') return openFolderModalInPanel('direct');
-  if (pick.act === 'wsRoot') return openFolderModalInPanel('root');
-  if (pick.act === 'autoOpenWs') { await c.update('autoOpenWorkspace', !c.get('autoOpenWorkspace', true), vscode.ConfigurationTarget.Global); vscode.window.showInformationMessage(`文件桥：启动时自动打开干净工作区已${c.get('autoOpenWorkspace', true) ? '开启' : '关闭'}（目标 ${shortPath(wsRootAbs())}）`); return; }
-  if (pick.act === 'ui') return vscode.commands.executeCommand('workbench.action.openSettings', 'termuxFileBridge');
-  if (pick.act === 'mode') return vscode.commands.executeCommand('termuxFileBridge.switchMode');
-  if (pick.act === 'auto') return vscode.commands.executeCommand('termuxFileBridge.toggleAutoSync');
-  if (pick.act === 'twoWay') {
-    await c.update('twoWay', !twoWayOn(), vscode.ConfigurationTarget.Global);
-    renderStatus();
-    vscode.window.showInformationMessage(`文件桥：双向同步已${twoWayOn() ? '开启（工作区 ↔ 手机镜像）' : '关闭，退回单向（工作区 → 手机镜像）'}`);
-    return;
-  }
-  if (pick.act === 'conflict') {
-    const cp = await vscode.window.showQuickPick([
-      { label: 'newer', description: '修改时间较新一方胜出（默认）' },
-      { label: 'workspace', description: '工作区（VS Code）一方胜出' },
-      { label: 'mirror', description: '手机镜像一方胜出' }
-    ], { ignoreFocusOut: true, placeHolder: '双向同步冲突时哪一方胜出（败方备份到 ~/.termux-file-bridge/conflicts/）' });
-    if (!cp) return;
-    await c.update('conflictPolicy', cp.label, vscode.ConfigurationTarget.Global);
-    vscode.window.showInformationMessage(`文件桥：冲突策略已设为 ${cp.label}`);
-    return;
-  }
-  if (pick.act === 'syncPanel') return openSyncPanel();
-  if (pick.act === 'append') {
-    await c.update('appendProjectName', !c.get('appendProjectName', true), vscode.ConfigurationTarget.Global);
-    renderStatus();
-    vscode.window.showInformationMessage(`文件桥：项目名子文件夹已${c.get('appendProjectName', true) ? '开启' : '关闭'}`);
-    return;
-  }
-  // mirrorRoot / directRoot 已在上方改走工作区管理面板的自绘弹层（v0.9.2）；这里不再有原生输入框
+  const wsRaw = wsRootSetting();
+  let wsAbs = path.resolve(expandHome(DEFAULT_WS_ROOT));
+  try { wsAbs = wsRootAbs(); } catch (e) {}
+  const mirRaw = mirrorRootRaw();
+  let mirBase = path.resolve(expandHomePath(DEFAULT_MIRROR_ROOT));
+  try { mirBase = mirrorRootAbs(); } catch (e) {}
+  let mirNow = mirBase; try { mirNow = mirrorDir(); } catch (e) {}
+  const dirRaw = String(c.get('directRoot', '~/storage/shared/Code') || '~/storage/shared/Code');
+  let dirAbs = dirRaw; try { dirAbs = path.resolve(expandHomePath(dirRaw)); } catch (e) {}
+  const curRoot = wsRoot();
+  const ls = lastSync();
+  return {
+    version: EXT_VERSION,
+    wsRootRaw: wsRaw,
+    wsRootShort: shortPath(wsAbs),
+    currentWorkspace: curRoot ? shortPath(curRoot) : '',
+    hasWorkspace: !!curRoot,
+    autoOpenWorkspace: !!c.get('autoOpenWorkspace', true),
+    mirrorRaw: mirRaw,
+    mirrorShort: shortPath(mirNow),
+    mirrorBaseShort: shortPath(mirBase),
+    appendProjectName: !!c.get('appendProjectName', true),
+    directRaw: dirRaw,
+    directShort: shortPath(dirAbs),
+    twoWay: twoWayOn(),
+    autoSync: autoSync(),
+    syncOnStartup: !!c.get('syncOnStartup', true),
+    conflictPolicy: conflictPolicy(),
+    pollMs: pollMs(),
+    exclude: excludes(),
+    mode: String(c.get('mode', 'auto') || 'auto'),
+    modeEffective: mode(),
+    modeOverride: context.workspaceState.get('modeOverride') || '',
+    syncing: !!syncing,
+    lastSync: ls ? new Date(ls).toLocaleString() : '从未',
+    syncMessage: syncProgress && syncProgress.message ? syncProgress.message : ''
+  };
 }
+
+async function applySettingChange(key, value) {
+  const c = cfg();
+  if (Object.prototype.hasOwnProperty.call(SETTING_BOOL_LABELS, key)) {
+    const val = value === true || value === 'true';
+    try {
+      if (key === 'autoSync') await context.workspaceState.update('autoSync', undefined);
+      await c.update(key, val, vscode.ConfigurationTarget.Global);
+    } catch (e) { return { ok: false, msg: '保存设置失败：' + ((e && e.message) || e) }; }
+    if (key === 'autoSync' || key === 'twoWay') { try { startMirrorPolling(); } catch (e) {} renderStatus(); }
+    else if (key === 'appendProjectName' || key === 'mode' || key === 'autoOpenWorkspace') renderStatus();
+    return { ok: true, msg: '已' + (val ? '开启' : '关闭') + ' ' + SETTING_BOOL_LABELS[key], key, value: val };
+  }
+  if (key === 'conflictPolicy') {
+    const val = String(value === undefined || value === null ? '' : value);
+    if (!SETTING_CONFLICT_LABELS[val]) return { ok: false, msg: '冲突策略只能是 newer / workspace / mirror' };
+    try { await c.update(key, val, vscode.ConfigurationTarget.Global); }
+    catch (e) { return { ok: false, msg: '保存设置失败：' + ((e && e.message) || e) }; }
+    return { ok: true, msg: '已保存 冲突策略：' + SETTING_CONFLICT_LABELS[val], key, value: val };
+  }
+  if (key === 'mode') {
+    const val = String(value === undefined || value === null ? '' : value);
+    if (!SETTING_MODE_LABELS[val]) return { ok: false, msg: '存储模式只能是 auto / mirror / direct' };
+    try {
+      // 设置页面以全局设置为准，清掉旧的工作区模式覆盖
+      await context.workspaceState.update('modeOverride', undefined);
+      await c.update(key, val, vscode.ConfigurationTarget.Global);
+    } catch (e) { return { ok: false, msg: '保存设置失败：' + ((e && e.message) || e) }; }
+    renderStatus();
+    return { ok: true, msg: '已保存 存储模式：' + SETTING_MODE_LABELS[val], key, value: val };
+  }
+  return { ok: false, msg: '未知设置项：' + key };
+}
+
+function settingsPanelHtml(cspSource) {
+  const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  return `<!DOCTYPE html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src ${cspSource} 'nonce-${nonce}';">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+ body{font-family:var(--vscode-font-family);color:var(--vscode-editor-foreground);background:var(--vscode-editor-background);margin:0;padding:10px 12px 24px;font-size:13px;line-height:1.5}
+ #top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;position:sticky;top:0;background:var(--vscode-editor-background);padding:8px 0;z-index:3;border-bottom:1px solid var(--vscode-panel-border);margin-bottom:8px}
+ .title{font-size:16px;font-weight:700;margin-right:auto}
+ button{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border:none;border-radius:4px;padding:5px 10px;cursor:pointer;font-size:12px}
+ button:hover{background:var(--vscode-button-hoverBackground)}
+ button:disabled{opacity:.55;cursor:not-allowed}
+ button.link{background:none;color:var(--vscode-textLink-foreground);padding:2px 6px}
+ #note{opacity:.78;font-size:12px;line-height:1.6;margin:8px 0 12px}
+ .setSection{border:1px solid var(--vscode-panel-border);border-radius:8px;padding:10px;margin:0 0 12px;background:var(--vscode-editorWidget-background,rgba(127,127,127,.08))}
+ .setSection h3{margin:2px 0 8px;font-size:14px}
+ .setItem{display:flex;align-items:flex-start;gap:10px;padding:10px;margin:8px 0;border:1px solid var(--vscode-panel-border);border-radius:8px;cursor:pointer;min-height:48px;box-sizing:border-box;background:var(--vscode-editor-background)}
+ .setItem:active{background:var(--vscode-list-activeSelectionBackground)}
+ .setItem input[type=checkbox]{width:24px;height:24px;margin:2px 0 0;flex:0 0 auto;accent-color:var(--vscode-button-background,#0e639c)}
+ .setItemTxt{display:flex;flex-direction:column;gap:3px;min-width:0}
+ .setItemTxt b{font-size:14px}
+ .setItemTxt small{font-size:12px;opacity:.8;line-height:1.55}
+ .setItemTxt small b{font-size:12px;display:inline}
+ .setSub{margin:6px 0 4px;font-size:13px;font-weight:600}
+ .setRadios{display:flex;flex-direction:column;gap:6px}
+ .setRadio{display:flex;align-items:flex-start;gap:9px;padding:9px 10px;border:1px solid var(--vscode-panel-border);border-radius:8px;cursor:pointer;min-height:42px;box-sizing:border-box;background:var(--vscode-editor-background)}
+ .setRadio input[type=radio]{width:20px;height:20px;margin:2px 0 0;flex:0 0 auto;accent-color:var(--vscode-button-background,#0e639c)}
+ .setRadio span{display:flex;flex-direction:column;gap:2px}
+ .setRadio small{opacity:.8;font-size:12px;line-height:1.5}
+ .setPath{display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px dashed var(--vscode-panel-border);flex-wrap:wrap}
+ .setPath:last-of-type{border-bottom:none}
+ .setPathTxt{flex:1 1 200px;min-width:0;font-size:12px;word-break:break-all;line-height:1.55}
+ .setBtns{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
+ .setBtn{padding:9px 14px;font-size:13px;font-weight:600;min-height:38px}
+ .setBtn.primary{min-width:120px}
+ #setSyncInfo{font-size:12px;opacity:.8;margin:6px 0}
+ #setFoot{font-size:12px;opacity:.65;margin-top:12px;line-height:1.6}
+ #toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:var(--vscode-notifications-background);color:var(--vscode-notifications-foreground);border:1px solid var(--vscode-notifications-border);padding:8px 14px;border-radius:6px;display:none;max-width:86%;z-index:120}
+${OV_CSS}
+</style></head><body>
+<div id="top"><span class="title">⚙ 文件桥·设置 · v${EXT_VERSION}</span><button id="bSetRefresh">刷新</button></div>
+<div id="note">每一处改动都会先弹出确认框，点「确定」才会保存生效，点「取消」保持原值不变。开关项都写明了开启 / 关闭后的效果。</div>
+
+<div class="setSection">
+ <h3>A. 同步</h3>
+ <label class="setItem" for="tTwoWay"><input type="checkbox" id="tTwoWay"><span class="setItemTxt"><b>双向同步（twoWay）</b>
+  <small><b>开</b>：工作区 ↔ 手机镜像 双向同步（改 / 增 / 删都互相传播）</small>
+  <small><b>关</b>：退回旧单向 工作区 → 手机镜像（手机侧改动不回传）</small></span></label>
+ <label class="setItem" for="tAutoSync"><input type="checkbox" id="tAutoSync"><span class="setItemTxt"><b>变更自动同步（autoSync，默认关）</b>
+  <small><b>开</b>：保存 / 手机侧变动后自动同步（镜像轮询 2.5s，保存防抖约 0.9s）</small>
+  <small><b>关</b>：仅手动点击状态栏云图标 / 同步进度面板「立即同步」才同步</small></span></label>
+ <label class="setItem" for="tSyncOnStartup"><input type="checkbox" id="tSyncOnStartup"><span class="setItemTxt"><b>进入 VS Code 时自动校验并同步（syncOnStartup）</b>
+  <small><b>开</b>：每次进入自动全量校验 + 双向同步一次，并显示进度条 / 打开进度面板</small>
+  <small><b>关</b>：进入时不自动同步，需手动点同步</small></span></label>
+ <div class="setSub">冲突策略（conflictPolicy）</div>
+ <div class="setRadios">
+  <label class="setRadio"><input type="radio" name="conflictPolicy" value="newer"><span><b>修改时间较新者胜出（newer，默认）</b><small>两侧都改且内容不同时，mtime 较新的一方胜出；败方备份到 conflicts/</small></span></label>
+  <label class="setRadio"><input type="radio" name="conflictPolicy" value="workspace"><span><b>工作区胜出（workspace）</b><small>两侧都改时以 VS Code 工作区为准；败方备份到 conflicts/</small></span></label>
+  <label class="setRadio"><input type="radio" name="conflictPolicy" value="mirror"><span><b>镜像胜出（mirror）</b><small>两侧都改时以手机镜像为准；败方备份到 conflicts/</small></span></label>
+ </div>
+ <div class="setBtns"><button id="bSetSyncNow" class="setBtn primary">立即同步</button><button id="bSetSyncPanel" class="setBtn">查看同步记录/进度</button></div>
+ <div id="setSyncInfo"></div>
+</div>
+
+<div class="setSection">
+ <h3>B. 工作区与目录</h3>
+ <div class="setPath"><div id="vWsRoot" class="setPathTxt"></div><button id="bModWs" class="setBtn">修改</button></div>
+ <label class="setItem" for="tAutoOpenWorkspace"><input type="checkbox" id="tAutoOpenWorkspace"><span class="setItemTxt"><b>启动时自动打开干净工作区（autoOpenWorkspace）</b>
+  <small><b>开</b>：没有打开文件夹 / 打开的是家目录时，自动打开工作区目录</small>
+  <small><b>关</b>：不自动打开，需手动选择项目</small></span></label>
+ <div class="setPath"><div id="vMirrorRoot" class="setPathTxt"></div><button id="bModMirror" class="setBtn">修改</button></div>
+ <label class="setItem" for="tAppendProjectName"><input type="checkbox" id="tAppendProjectName"><span class="setItemTxt"><b>项目名子文件夹（appendProjectName）</b>
+  <small><b>开</b>：镜像落到 mirrorRoot/&lt;项目名&gt;/（每个项目独立）</small>
+  <small><b>关</b>：直接落 mirrorRoot 本身（多项目会互相覆盖，慎用）</small></span></label>
+ <div class="setPath"><div id="vDirectRoot" class="setPathTxt"></div><button id="bModDirect" class="setBtn">修改</button></div>
+ <div class="setSub">存储模式（mode）</div>
+ <div class="setRadios">
+  <label class="setRadio"><input type="radio" name="mode" value="auto"><span><b>auto 自动判断</b><small>工作区在共享存储 = 直连，否则镜像</small></span></label>
+  <label class="setRadio"><input type="radio" name="mode" value="mirror"><span><b>mirror 镜像</b><small>工作区留家目录，镜像到手机共享存储（推荐）</small></span></label>
+  <label class="setRadio"><input type="radio" name="mode" value="direct"><span><b>direct 直连</b><small>工作区本身在共享存储，文件管理器与 git 同目录</small></span></label>
+ </div>
+ <div id="vModeEff"></div>
+ <div class="setBtns"><button id="bOpenFolderMgr" class="setBtn">打开工作区管理</button><button id="bOpenManager" class="setBtn">打开手机文件管理面板</button><button id="bOpenGit" class="setBtn">打开 Git 仓库面板</button></div>
+</div>
+
+<div class="setSection">
+ <h3>C. 其他</h3>
+ <div class="setBtns"><button id="bOpenSettingsUi" class="setBtn">在 VS Code 设置页查看全部文件桥设置</button></div>
+ <div id="setFoot">pollMs（镜像轮询间隔，默认 2500ms）与 exclude（排除目录，默认 .git / node_modules）等高级设置可在上面的 VS Code 设置页查看或编辑。</div>
+</div>
+<div id="setVer" style="font-size:12px;opacity:.7">文件桥 · v${EXT_VERSION}</div>
+<div id="toast"></div>${OV_HTML}
+<script nonce="${nonce}">
+const api = acquireVsCodeApi();
+const $ = id => document.getElementById(id);
+let st = null, ovCb = null, ovBusy = false, ovPendingEnter = false;
+function toast(m){ const t = $('toast'); t.textContent = m; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 3000); }
+function el(t, c, txt){ const e = document.createElement(t); if (c) e.className = c; if (txt !== undefined) e.textContent = txt; return e; }
+function ovOpenF(title, hint, fields, cb){
+  ovCb = cb; ovBusy = false; ovPendingEnter = false;
+  $('ovTitle').textContent = title; $('ovHint').textContent = hint;
+  const box = $('ovFields'); box.textContent = '';
+  (fields || []).forEach(f => {
+    const row = el('div', 'ovRow');
+    if (f.label) { const lab = el('label', '', f.label); lab.htmlFor = 'ovf_' + f.key; row.appendChild(lab); }
+    const inp = el('input'); inp.type = 'text'; inp.id = 'ovf_' + f.key; inp.dataset.key = f.key; inp.value = f.value || '';
+    inp.setAttribute('enterkeyhint', 'done'); inp.setAttribute('autocomplete', 'off'); inp.setAttribute('autocorrect', 'off'); inp.setAttribute('autocapitalize', 'off'); inp.setAttribute('spellcheck', 'false');
+    inp.addEventListener('keydown', e => {
+      if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') ovPendingEnter = true; return; }
+      if (e.key === 'Enter') { e.preventDefault(); ovSubmit(); }
+    });
+    inp.addEventListener('compositionend', () => { if (ovPendingEnter) { ovPendingEnter = false; setTimeout(ovSubmit, 0); } });
+    inp.addEventListener('input', () => { $('ovErr').textContent = ''; });
+    row.appendChild(inp); box.appendChild(row);
+  });
+  $('ovErr').textContent = ''; $('ov').classList.add('show');
+  setTimeout(() => { try { const first = box.querySelector('input'); if (first) { first.focus(); if (first.select) first.select(); } } catch (e) {} }, 30);
+}
+function ovClose(){ $('ov').classList.remove('show'); ovCb = null; ovBusy = false; ovPendingEnter = false; }
+function ovErr(msg){ $('ovErr').textContent = msg || ''; ovBusy = false; }
+function ovSubmit(){
+  if (ovBusy || !$('ov').classList.contains('show')) return;
+  ovBusy = true; $('ovErr').textContent = '';
+  const o = {}; $('ovFields').querySelectorAll('[data-key]').forEach(x => { o[x.dataset.key] = x.value; });
+  try { ovCb && ovCb(o); } catch (e) { ovErr(String(e && e.message || e)); }
+}
+$('ovForm').addEventListener('submit', e => { e.preventDefault(); ovSubmit(); });
+$('ovCancel').onclick = ovClose;
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('ov').classList.contains('show')) { e.preventDefault(); ovClose(); } });
+
+function render(s){
+  st = s;
+  const setChk = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
+  setChk('tTwoWay', s.twoWay); setChk('tAutoSync', s.autoSync); setChk('tSyncOnStartup', s.syncOnStartup);
+  setChk('tAutoOpenWorkspace', s.autoOpenWorkspace); setChk('tAppendProjectName', s.appendProjectName);
+  document.querySelectorAll('input[name="conflictPolicy"]').forEach(r => { r.checked = (r.value === s.conflictPolicy); });
+  document.querySelectorAll('input[name="mode"]').forEach(r => { r.checked = (r.value === s.mode); });
+  $('vWsRoot').textContent = '当前工作区目录：' + s.wsRootShort + (s.currentWorkspace ? '（当前已打开：' + s.currentWorkspace + '）' : '（当前没有打开文件夹）');
+  $('vMirrorRoot').textContent = '当前镜像目录：' + s.mirrorShort + '（mirrorRoot=' + s.mirrorBaseShort + '，' + (s.appendProjectName ? '项目名子文件夹：开' : '项目名子文件夹：关') + '）';
+  $('vDirectRoot').textContent = '当前直连落点：' + s.directShort;
+  $('vModeEff').textContent = '当前生效模式：' + s.modeEffective + (s.modeOverride ? '（工作区覆盖=' + s.modeOverride + '）' : '');
+  $('setSyncInfo').textContent = s.syncing ? ('同步中：' + (s.syncMessage || '正在同步…')) : ('上次同步：' + (s.lastSync || '从未'));
+  const b = $('bSetSyncNow'); if (b) { b.disabled = !!s.syncing; b.textContent = s.syncing ? '同步中…' : '立即同步'; }
+  $('setVer').textContent = '文件桥 · v' + s.version;
+}
+function bindToggle(id, key, label, onTxt, offTxt){
+  const input = $(id);
+  input.addEventListener('change', () => {
+    const prev = !!(st && st[key]); const next = !!input.checked;
+    if (next === prev) return;
+    input.checked = prev; // 取消时回弹为原值，不生效
+    const title = (next ? '开启 ' : '关闭 ') + label + '？';
+    const hint = label + '\\n开启后：' + onTxt + '\\n关闭后：' + offTxt + '\\n\\n点确定后才会保存并生效；点取消保持原值不变。';
+    ovOpenF(title, hint, [], () => { api.postMessage({ type: 'setConfig', key: key, value: next }); });
+  });
+}
+bindToggle('tTwoWay', 'twoWay', '双向同步', '工作区 ↔ 手机镜像 双向同步（改 / 增 / 删都互相传播）', '退回旧单向 工作区 → 手机镜像（手机侧改动不回传）');
+bindToggle('tAutoSync', 'autoSync', '变更自动同步', '保存 / 手机侧变动后自动同步（镜像轮询 2.5s，保存防抖约 0.9s）', '仅手动点击状态栏云图标 / 同步进度面板「立即同步」才同步');
+bindToggle('tSyncOnStartup', 'syncOnStartup', '进入 VS Code 时自动校验并同步', '每次进入自动全量校验 + 双向同步一次，并显示进度条 / 打开进度面板', '进入时不自动同步，需手动点同步');
+bindToggle('tAutoOpenWorkspace', 'autoOpenWorkspace', '启动时自动打开干净工作区', '没有打开文件夹 / 打开的是家目录时，自动打开工作区目录', '不自动打开，需手动选择项目');
+bindToggle('tAppendProjectName', 'appendProjectName', '项目名子文件夹', '镜像落到 mirrorRoot/<项目名>/（每个项目独立）', '直接落 mirrorRoot 本身（多项目会互相覆盖，慎用）');
+function bindRadio(name, key, label, labelFn, descFn){
+  document.querySelectorAll('input[name="' + name + '"]').forEach(r => {
+    r.addEventListener('change', () => {
+      if (!r.checked) return;
+      const prev = st ? st[key] : ''; const next = r.value;
+      if (next === prev) return;
+      document.querySelectorAll('input[name="' + name + '"]').forEach(x => { x.checked = (x.value === prev); }); // 取消回弹
+      const title = '切换 ' + label + '为「' + labelFn(next) + '」？';
+      const hint = '当前：' + labelFn(prev) + '\\n改为：' + labelFn(next) + '\\n开启 / 选择后会怎样：' + descFn(next) + '\\n取消则保持「' + labelFn(prev) + '」不变。';
+      ovOpenF(title, hint, [], () => { api.postMessage({ type: 'setConfig', key: key, value: next }); });
+    });
+  });
+}
+bindRadio('conflictPolicy', 'conflictPolicy', '冲突策略', v => (v === 'workspace' ? '工作区胜出（workspace）' : v === 'mirror' ? '镜像胜出（mirror）' : '修改时间较新者胜出（newer，默认）'), v => (v === 'workspace' ? '两侧都改且内容不同时以工作区（VS Code）为准，败方备份到 conflicts/' : v === 'mirror' ? '两侧都改且内容不同时以手机镜像为准，败方备份到 conflicts/' : '两侧都改且内容不同时以修改时间较新的一方为准，败方备份到 conflicts/'));
+bindRadio('mode', 'mode', '存储模式', v => (v === 'mirror' ? '镜像模式（mirror）' : v === 'direct' ? '直连模式（direct）' : '自动判断（auto）'), v => (v === 'mirror' ? '工作区留家目录，镜像到手机共享存储；git 健康，推荐' : v === 'direct' ? '工作区本身位于共享存储，文件管理器与 git 同目录（无执行位/符号链接）' : '工作区位于共享存储时直连，否则镜像'));
+function openPathModal(kind, title, hint, val){
+  ovOpenF(title, hint + ' 输入后点确定或按回车。', [{ key: 'value', value: val }], vals => api.postMessage({ type: 'setPath', kind: kind, value: vals.value }));
+}
+$('bModWs').onclick = () => openPathModal('workspace', '修改工作区目录', '工作区目录是干净的项目根，必须在 Termux 家目录内、不能是家目录本身、不能放手机共享存储。', st ? st.wsRootRaw : '~/projects');
+$('bModMirror').onclick = () => openPathModal('mirror', '修改镜像目录', '镜像目录必须在手机共享存储下（~/storage/shared），不能与工作区相同 / 在上层 / 内部；留空恢复默认 ~/storage/shared/CodeMirror。', st ? st.mirrorRaw : '~/storage/shared/CodeMirror');
+$('bModDirect').onclick = () => openPathModal('direct', '修改直连落点目录', '直连迁移的落点根目录，必须在手机共享存储下（~/storage/shared）；默认 ~/storage/shared/Code。', st ? st.directRaw : '~/storage/shared/Code');
+$('bSetRefresh').onclick = () => api.postMessage({ type: 'refresh' });
+$('bSetSyncNow').onclick = () => { const b = $('bSetSyncNow'); if (b.disabled) return; b.disabled = true; b.textContent = '同步中…'; $('setSyncInfo').textContent = '同步中…'; api.postMessage({ type: 'syncNow' }); };
+$('bSetSyncPanel').onclick = () => api.postMessage({ type: 'openSyncPanel' });
+$('bOpenFolderMgr').onclick = () => api.postMessage({ type: 'openFolder' });
+$('bOpenManager').onclick = () => api.postMessage({ type: 'openManager' });
+$('bOpenGit').onclick = () => api.postMessage({ type: 'openGit' });
+$('bOpenSettingsUi').onclick = () => api.postMessage({ type: 'openSettingsUi' });
+window.addEventListener('message', e => {
+  const m = e.data || {};
+  if (m.type === 'settingsState') render(m.state || {});
+  else if (m.type === 'syncProgress') { const s = m.state || {}; const b = $('bSetSyncNow'); if (b) { b.disabled = !!s.running; b.textContent = s.running ? '同步中…' : '立即同步'; } if (s.running) $('setSyncInfo').textContent = '同步中：' + (s.message || '正在同步…'); }
+  else if (m.type === 'syncBusy') { const b = $('bSetSyncNow'); if (b) { b.disabled = !!m.busy; b.textContent = m.busy ? '同步中…' : '立即同步'; } }
+  else if (m.type === 'ovClose') ovClose();
+  else if (m.type === 'toast') toast(m.msg);
+  else if (m.type === 'error') { if ($('ov').classList.contains('show')) ovErr(m.msg); else toast('⚠ ' + m.msg); }
+});
+api.postMessage({ type: 'ready' });
+</script></body></html>`;
+}
+
+function postSettings(o) { if (settingsPanel) { try { settingsPanel.webview.postMessage(o); } catch (e) {} } }
+async function refreshSettings() { if (!settingsPanel) return; postSettings({ type: 'settingsState', state: await settingsState() }); }
+
+async function openSettingsPanel() {
+  if (settingsPanel) { try { settingsPanel.reveal(); } catch (e) {} await refreshSettings(); return; }
+  settingsPanel = vscode.window.createWebviewPanel('termuxFileBridgeSettings', '文件桥·设置 · v' + EXT_VERSION, vscode.ViewColumn.One, { enableScripts: true, retainContextWhenHidden: true });
+  settingsPanel.webview.html = settingsPanelHtml(settingsPanel.webview.cspSource);
+  settingsPanel.onDidDispose(() => { settingsPanel = null; });
+  settingsPanel.webview.onDidReceiveMessage(async m => {
+    if (!m) return;
+    try {
+      if (m.type === 'ready' || m.type === 'refresh') { await refreshSettings(); return; }
+      if (m.type === 'setConfig') {
+        const r = await applySettingChange(m.key, m.value);
+        if (!r.ok) return postSettings({ type: 'error', msg: r.msg });
+        postSettings({ type: 'ovClose' });
+        postSettings({ type: 'toast', msg: r.msg });
+        await refreshSettings();
+        return;
+      }
+      if (m.type === 'setPath') {
+        let r;
+        if (m.kind === 'workspace') { r = await saveWorkspaceRoot(m.value); if (r.ok) r.msg = '已保存 工作区目录：' + shortPath(r.abs); }
+        else if (m.kind === 'mirror') r = await saveMirrorRoot(m.value);
+        else if (m.kind === 'direct') r = await saveDirectRoot(m.value);
+        else r = { ok: false, msg: '未知目录类型' };
+        if (!r.ok) return postSettings({ type: 'error', msg: r.msg });
+        postSettings({ type: 'ovClose' });
+        postSettings({ type: 'toast', msg: r.msg || '已保存' });
+        await refreshSettings();
+        return;
+      }
+      if (m.type === 'syncNow') {
+        postSettings({ type: 'syncBusy', busy: true });
+        try { await runSyncCommand(); } catch (e) { postSettings({ type: 'error', msg: '同步失败：' + ((e && e.message) || e) }); }
+        await refreshSettings();
+        return;
+      }
+      if (m.type === 'openSyncPanel') { openSyncPanel(); return; }
+      if (m.type === 'openFolder') { openFolderPicker(); return; }
+      if (m.type === 'openManager') { openManager(); return; }
+      if (m.type === 'openGit') { openGitPanel(); return; }
+      if (m.type === 'openSettingsUi') { await vscode.commands.executeCommand('workbench.action.openSettings', 'termuxFileBridge'); return; }
+    } catch (e) { postSettings({ type: 'error', msg: (e && e.message) || String(e) }); }
+  });
+  await refreshSettings();
+}
+// ⚙ 状态栏按钮 / openSettings 命令 / menu 快捷命令统一打开独立设置页面（原 QuickPick 菜单废弃）
+async function openSettings() { return openSettingsPanel(); }
+function openSettingsCommand() { return openSettingsPanel(); }
 
 function activate(ctx) {
   context = ctx;
@@ -3631,7 +3907,7 @@ function activate(ctx) {
   const setBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
   setBar.text = '$(gear) 设置';
   setBar.command = 'termuxFileBridge.openSettings';
-  setBar.tooltip = '文件桥 · 设置与管理菜单（镜像目录/自动更新/管理面板）';
+  setBar.tooltip = '文件桥 · 设置页面（同步 / 工作区与目录 / 同步记录与面板入口）';
   setBar.show();
   ctx.subscriptions.push(setBar);
   const gitBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 98);
@@ -3693,40 +3969,24 @@ function activate(ctx) {
     await vscode.env.clipboard.writeText(p);
     vscode.window.showInformationMessage(`文件桥：已复制手机侧路径 ${p}`);
   });
-  reg('termuxFileBridge.menu', async () => {
-    const items = [
-      ['打开手机文件管理面板', 'termuxFileBridge.openManager'],
-      ['打开 Git 仓库可视化面板', 'termuxFileBridge.openGitPanel'],
-      ['打开 AI 模型切换面板（三应用）', 'termuxFileBridge.openAiPanel'],
-      ['AI 模型切换 · Claude Code', 'termuxFileBridge.openAiClaude'],
-      ['AI 模型切换 · Codex', 'termuxFileBridge.openAiCodex'],
-      ['AI 模型切换 · Gemini CLI', 'termuxFileBridge.openAiGemini'],
-      ['AI 一键切换（选应用→供应商→模型）', 'termuxFileBridge.quickSwitchAi'],
-      ['工作区管理（选/建/改名/删项目）', 'termuxFileBridge.openFolderPicker'],
-      ['修改工作区目录', 'termuxFileBridge.setWorkspaceRoot'],
-      ['修改镜像目录（📂 工作区管理 → 镜像目录）', 'termuxFileBridge.setMirrorRoot'],
-      ['立即同步（双向：工作区 ↔ 手机镜像；twoWay=false 时单向）', 'termuxFileBridge.syncNow'],
-      ['查看同步记录/进度（进度面板）', 'termuxFileBridge.showSyncProgress'],
-      ['开关变更自动同步（默认关，手动同步）', 'termuxFileBridge.toggleAutoSync'],
-      ['切换存储模式', 'termuxFileBridge.switchMode'],
-      ['迁移当前项目到共享存储', 'termuxFileBridge.migrateToShared'],
-      ['复制手机侧路径', 'termuxFileBridge.copyPhonePath']
-    ];
-    const pick = await vscode.window.showQuickPick(items.map(i => ({ label: i[0], cmd: i[1] })), { ignoreFocusOut: true, placeHolder: '文件桥菜单' });
-    if (pick) vscode.commands.executeCommand(pick.cmd);
-  });
+  reg('termuxFileBridge.menu', async () => { await openSettingsPanel(); });
 
   ctx.subscriptions.push(vscode.workspace.onDidSaveTextDocument(() => { schedule(null, true); gitSchedule(); }));
   // v0.10.1：设置页直接改 autoSync / twoWay / pollMs 时即时生效（清掉旧 workspaceState 覆盖，让设置项权威；轮询开关随 autoSync 启停）
   if (typeof vscode.workspace.onDidChangeConfiguration === 'function') {
     const cfgWatch = vscode.workspace.onDidChangeConfiguration(e => {
       if (!e || typeof e.affectsConfiguration !== 'function') return;
-      if (!e.affectsConfiguration('termuxFileBridge.autoSync') && !e.affectsConfiguration('termuxFileBridge.twoWay') && !e.affectsConfiguration('termuxFileBridge.pollMs')) return;
+      const keys = ['autoSync', 'twoWay', 'pollMs', 'syncOnStartup', 'autoOpenWorkspace', 'appendProjectName', 'conflictPolicy', 'mode', 'workspaceRoot', 'mirrorRoot', 'directRoot'];
+      if (!keys.some(k => e.affectsConfiguration('termuxFileBridge.' + k))) return;
       if (e.affectsConfiguration('termuxFileBridge.autoSync')) {
         try { const p = ctx.workspaceState.update('autoSync', undefined); if (p && p.catch) p.catch(() => {}); } catch (err) {}
       }
+      if (e.affectsConfiguration('termuxFileBridge.mode')) {
+        try { const p = ctx.workspaceState.update('modeOverride', undefined); if (p && p.catch) p.catch(() => {}); } catch (err) {}
+      }
       startMirrorPolling();
       renderStatus();
+      refreshSettings().catch(() => {});
     });
     if (cfgWatch && ctx.subscriptions && ctx.subscriptions.push) ctx.subscriptions.push(cfgWatch);
   }
@@ -3760,5 +4020,5 @@ function deactivate() { clearTimeout(debounceTimer); clearTimeout(gitTimer); cle
 module.exports = {
   activate, deactivate,
   // 供离线单测直接校验的纯函数 / 小工具（VS Code 侧不使用这些导出）
-  _test: { gitEnv, gitTestHint, gitStderrKeyLine, gitValidBranchName, gitValidRemoteUrl, expandHomePath, mirrorRootRaw, mirrorRootAbs, mirrorDir, validateMirrorRoot, validateDirectRoot, EXT_VERSION, remoteProtocol, remoteProtocolLabel, remotePlatformFromUrl, platformHost, platformName, githubHttpsToSsh, giteeHttpsToSsh, githubSshToHttps, giteeSshToHttps, isGithubHttpsUrl, isGiteeHttpsUrl, isGithubSshUrl, isGiteeSshUrl, extractRepoFor, extractGithubRepo, extractGiteeRepo, normalizeGitUrl, sshKeyStatus, sshPubInfo, sshGenerateKey, sshGenerateAndCopy, parseSshAuth, sshAuthUser, sshTestText, formatSshProbeLine, sshShouldFallback443, sshProbePlatform, sshProbeAll, sshConfig443State, sshSet443, gitReadIdentity, gitSetIdentity, autoSync: () => autoSync(), isMirrorPolling: () => !!mirrorPollTimer, twoWayOn, pollMs, conflictPolicy, syncStatePath, loadBaseline, saveBaseline, sha256File, atomicCopy, twoWayScan, mirrorSnapshot, snapDiff, mirrorDiffersFromBaseline, getSyncProgress: () => syncProgress, getSyncEvents: () => syncEventsLog.slice(), getLastResult: () => lastTwoWayResult, getHistory: () => syncHistory.slice() }
+  _test: { gitEnv, gitTestHint, gitStderrKeyLine, gitValidBranchName, gitValidRemoteUrl, expandHomePath, mirrorRootRaw, mirrorRootAbs, mirrorDir, validateMirrorRoot, validateDirectRoot, EXT_VERSION, remoteProtocol, remoteProtocolLabel, remotePlatformFromUrl, platformHost, platformName, githubHttpsToSsh, giteeHttpsToSsh, githubSshToHttps, giteeSshToHttps, isGithubHttpsUrl, isGiteeHttpsUrl, isGithubSshUrl, isGiteeSshUrl, extractRepoFor, extractGithubRepo, extractGiteeRepo, normalizeGitUrl, sshKeyStatus, sshPubInfo, sshGenerateKey, sshGenerateAndCopy, parseSshAuth, sshAuthUser, sshTestText, formatSshProbeLine, sshShouldFallback443, sshProbePlatform, sshProbeAll, sshConfig443State, sshSet443, gitReadIdentity, gitSetIdentity, settingsState, applySettingChange, openSettingsPanel, autoSync: () => autoSync(), isMirrorPolling: () => !!mirrorPollTimer, twoWayOn, pollMs, conflictPolicy, syncStatePath, loadBaseline, saveBaseline, sha256File, atomicCopy, twoWayScan, mirrorSnapshot, snapDiff, mirrorDiffersFromBaseline, getSyncProgress: () => syncProgress, getSyncEvents: () => syncEventsLog.slice(), getLastResult: () => lastTwoWayResult, getHistory: () => syncHistory.slice() }
 };

@@ -1,9 +1,26 @@
-# Termux 文件桥（termux-file-bridge）v0.10.3
+# Termux 文件桥（termux-file-bridge）v0.10.4
 
 为 Termux + code-server（骁龙安卓平板免 root 场景）设计的一体化文件 / 工作区 / Git / AI 供应商管理扩展。
 
 沙箱事实：Termux 家目录对外面（系统文件管理器 / 其他 App）不可见；外面也进不了沙箱。
 因此需要一份手机文件管理器可见的镜像。**v0.10.0 起镜像默认双向同步**：工作区 ↔ 手机镜像同步增 / 改 / 删（`termuxFileBridge.twoWay` 默认 `true`）；把 `twoWay` 设为 `false` 可退回旧版单向（工作区 → 手机目录，只出不进）。**v0.10.1 起默认「手动同步优先」**：只在刚进入 VS Code（插件激活）时自动校验并双向同步一次，并显示通知进度条 + 「文件桥·同步进度」面板；之后改动默认**不会**自动同步（`termuxFileBridge.autoSync` 默认 `false`，且不启动镜像轮询定时器），需要点状态栏云图标 / 进度面板里的「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若希望手机侧改完约 2–3 秒自动回传、VS Code 保存后自动同步，把 `autoSync` 打开即可（设置项或设置菜单开关）。
+
+---
+
+## 零点零零四、v0.10.4：⚙ 设置改为独立「文件桥·设置」页面（可勾选 + 改动弹确认）+ 移除 4 条 AI 菜单入口 + syncOnStartup
+
+- **⚙ 设置按钮 / `termuxFileBridge.openSettings` / `termuxFileBridge.menu` 不再弹 QuickPick 菜单**，统一打开独立 Webview 面板「文件桥·设置 · v0.10.4」（与 Git 面板同风格，单实例，已有则 reveal + 刷新；`retainContextWhenHidden`）。原 QuickPick 设置菜单废弃；旧 4 条 AI 入口（Claude Code / Codex / Gemini CLI / AI 一键切换）从设置页面与快捷菜单彻底移除——`openAiPanel / openAiClaude / openAiCodex / openAiGemini / quickSwitchAi` 命令仍保留在命令面板，一个不少。
+- **设置页面分区**（控件大号 tap 区域，每项都写明开启 / 关闭效果）：
+  - **A. 同步**：
+    - ☑ 双向同步（`twoWay`，默认开）：开 = 工作区 ↔ 手机镜像 双向同步（改 / 增 / 删都传播）；关 = 退回旧单向 工作区 → 手机镜像（手机侧改动不回传）。
+    - ☑ 变更自动同步（`autoSync`，默认关）：开 = 保存 / 手机侧变动后自动同步（镜像轮询 2.5s，保存防抖约 0.9s）；关 = 仅手动点击状态栏云图标 / 同步进度面板「立即同步」才同步。
+    - ☑ 进入 VS Code 时自动校验并同步（**新增 setting `termuxFileBridge.syncOnStartup`，默认 `true`**）：开 = 每次进入自动全量校验 + 双向同步一次并显示进度条 / 打开进度面板；关 = 进入时不自动同步，需手动点同步。
+    - 冲突策略（`conflictPolicy`）单选：修改时间较新者胜出（`newer`，默认）/ 工作区胜出（`workspace`）/ 镜像胜出（`mirror`），带解释。
+    - 按钮：**立即同步**（触发 `syncNow`，同步中按钮显示「同步中…」并禁用）、**查看同步记录/进度**（打开同步进度面板）。
+  - **B. 工作区与目录**：当前工作区目录（shortPath + 当前打开项目）+「修改」；☑ 启动时自动打开干净工作区（`autoOpenWorkspace`，默认开）；当前镜像目录（有效路径 shortPath，如 `内部存储/CodeMirror/<项目名>`）+「修改」；☑ 项目名子文件夹（`appendProjectName`，默认开）；当前直连落点 `directRoot` +「修改」；存储模式（`mode`）单选 auto 自动判断 / mirror 镜像 / direct 直连，带解释；按钮：打开工作区管理 / 打开手机文件管理面板 / 打开 Git 仓库面板。
+  - **C. 其他**：在 VS Code 设置页查看全部文件桥设置（`workbench.action.openSettings`，`termuxFileBridge`）；`pollMs / exclude` 等高级项说明；页脚显示版本号。
+- **每次改动都有明确提示 + 弹框确认**：勾选 checkbox / 切换 radio 时控件先不生效（回弹原值），弹出面板内自绘确认弹层（标题如「开启 变更自动同步？」「关闭 变更自动同步？」，正文写清开启后会怎样 / 关闭后会怎样）；点确定才 `ConfigurationTarget.Global` 写入并 toast「已开启 / 已关闭 / 已保存」，点取消或 Esc 保持原值不写配置。修改目录仍走面板内自绘输入弹层（Enter / 软键盘确定 / 点确定提交，Esc/取消关闭，校验失败内联红字不关弹层；复用/等价 `saveWorkspaceRoot`、`saveMirrorRoot`（underShared、不可与工作区重叠、留空恢复默认）、`saveDirectRoot` 校验）。写入后刷新面板状态，并监听 `onDidChangeConfiguration`（在 VS Code 设置页直接改也会刷新面板 / 即时启停轮询）。`syncOnStartup=false` 时插件激活不再自动校验同步，也不弹启动校验进度条 / 进度面板；点状态栏云图标 / 同步面板「立即同步」/ 命令仍可手动同步。
+- 版本 `0.10.4`；测试保留原 475 项并全部适配（设置 QuickPick 废弃、4 个 AI 项不在设置面板、settings 面板 HTML/勾选/确认弹层），新增 S123–S127 共 37 项断言覆盖 syncOnStartup、设置面板状态与渲染、确认后写入/取消不写/非法值、目录修改、按钮命令、单实例刷新、设置页改动联动与启动不自动同步等。
 
 ---
 
@@ -164,7 +181,7 @@
 - 安全护栏：镜像 == 工作区、镜像位于工作区内部（不自我复制）、**镜像被设成工作区的上级目录**（防误删兄弟项目）都会被拒绝。
 - 同步状态基线文件：`~/.termux-file-bridge/sync-state/<工作区路径hash>.json`；冲突备份：`~/.termux-file-bridge/conflicts/<时间戳>/<相对路径>`。
 
-### 已知局限（v0.10.3）
+### 已知局限（v0.10.4）
 1. **镜像侧轮询延迟**：Android FUSE/shared 上 `fs.watch` 不可靠，靠轮询（默认 2.5s）感知，手机侧改完保存到写回工作区通常 2–4 秒（大项目/大量变更更久）；想更快可调小 `pollMs`（不建议低于 1000ms）。
 2. **冲突策略**：默认 `newer` 按文件 mtime 判断，FUSE 时间戳精度/回拨或同毫秒修改可能判断偏差，可改 `workspace`/`mirror` 明确指定；一边删一边改默认保留仍存在（被修改）的一方；败方备份在 `~/.termux-file-bridge/conflicts/<时间戳>/<相对路径>`，不会自动合并文本，需手动处理。
 3. **首次全量较慢**：首次升级 / 换镜像目录需要全量握手（每个文件读一遍算 sha256），文件多或体积大时需要等待；后续走 stat 快路径，只对 mtime/size 变了的文件算 hash。
@@ -182,6 +199,9 @@
 15. **GitHub 443 自动回退会写 `~/.ssh/config`**：仅当 GitHub 22 端口表现为超时/连接被拒等网络原因、且 443 探测成功时，自动写入带 `# >>> termux-file-bridge github-443 >>>` 标记的 `Host github.com → ssh.github.com:443` 块（可随时点 SSH 区块下方次级小链接「撤销 GitHub 443 配置」）；认证失败（publickey）不会触发 443 回退。443 成功后 git fetch/push 也会走 443。
 16. **设置账户作用域**：「本项目」仅对当前工作区是 Git 仓库时可用（非仓库在弹层内禁用并提示）；`git config --local` 写入当前仓库 `.git/config`，对其它项目无效；user.email 只做基础格式校验（`x@y`），不验证真实邮箱。
 17. **Gitee 连接**：远程/克隆地址识别支持标准 `github.com` / `gitee.com` 的 HTTPS / SSH / `ssh://` 形态与 `owner/repo` 简写；Gitee 企业版/自建域名不自动改写，请填完整 URL。Gitee SSH 实测依赖网络环境，无头 E2E 仅验证面板渲染与本地逻辑，真机连通性未逐网络实测。
+18. **设置页面确认弹层**：每项勾选 / 单选 / 改目录都需要点「确定」才生效（点取消 / Esc 保持原值）；确认弹层是面板内自绘的 `#ov` 弹层，不调用原生对话框；在 VS Code 设置页（UI/JSON）直接改设置不会弹此确认，仍会即时生效并刷新设置面板。
+19. **syncOnStartup 只影响进入 VS Code 时的自动校验**：设为 `false` 后插件激活不自动校验/同步、不显示启动校验进度条/进度面板；状态栏手动同步、同步进度面板「立即同步」、命令面板「立即同步」、设置页面「立即同步」按钮均照常可用；`autoSync` 默认仍为 `false`。
+20. **设置页面修改模式 `mode`**：写入全局 `termuxFileBridge.mode` 并清掉旧的工作区 `modeOverride`，之后的模式统一以设置为准；`autoOpenWorkspace`/`appendProjectName`/`directRoot` 等修改保存后立即刷新状态，但已打开的项目不会自动迁移，直连迁移仍需命令面板「迁移当前项目到共享存储」。
 
 ## 二、直连模式（direct）
 - 工作区本身放共享存储（`~/storage/shared/Code/<项目名>`），文件管理器与 git 同目录。
@@ -272,7 +292,7 @@
 - **预设**：Claude Code 8 家；Codex 7 家（OpenAI 官方 / DeepSeek / Kimi / 智谱 GLM / 豆包 Coding Plan / 通义千问 Coding / OpenRouter）；Gemini CLI 3 家（Google 官方 / Google AI Studio / OpenRouter）。同一供应商密钥多应用共用（设一次即可）。
 - **模型芯片**：每个模型带 上下文档位(k) · 思考强度 · 最大输出；点芯片即切换。
 - **每个供应商可**：设/改密钥（仅存 globalState 本机，面板只显 `sk-x…1234` 掩码）、测连通、思考强度覆盖、编辑、删除；「恢复默认预设」；「添加自定义供应商」。
-- **三种入口**：① 设置菜单（⚙）→「打开 AI 模型切换面板（三应用）」或三个直达 AI 菜单项（v0.10.3 起状态栏 ⚡ 图标已移除）；② 命令面板：三个直达命令 + `AI 一键切换（选应用→供应商→模型）`；③ 快捷菜单。
+- **入口（v0.10.4）**：状态栏 ⚡ 已移除，设置菜单与快捷菜单中的 4 条 AI 入口也已移除；AI 面板统一从**命令面板**进入：`打开 AI 模型切换面板（三应用）`、`AI 模型切换 · Claude Code / Codex / Gemini CLI` 三个直达命令、`AI 一键切换（选应用→供应商→模型）`。
 - **输入方式（v0.9.1 / v0.10.2）**：设/改密钥、编辑供应商、添加自定义供应商都走面板内自绘表单弹层（密钥为 password 输入框；供应商为多字段表单：名称 / base URL / wire_api(Codex，下拉) / **模型列表（v0.10.2 结构化编辑器：每模型一张卡片，模型名称文本 + 上下文长度下拉/自定义 + 思考强度横向单选 关/低/中/高 + 最大输出下拉/自定义 + 删除该模型；底部＋添加模型，至少 1 个，新行默认 200k/中/32000）** / 请求超时下拉 1/5/10/20 分钟）；回车 / 软键盘确定 / 点「确定」均可提交（radio/select 不误提交），校验失败弹层内报错且不关闭、已输内容保留；弹层内部可滚动、确定/取消按钮始终可点。
 - **生效方式**：Claude Code 新开会话热重载生效；Codex / Gemini CLI 需重启。
 - **安全与容错**：写前校验；首次写已存在配置文件前字节级备份到 `~/.termux-file-bridge/backups/ai-first-write/`（`*.bak` + `.source`）；原子写（临时文件 + rename）+ 0600 权限；带写锁。
@@ -297,14 +317,14 @@
 Termux 中执行一次 `termux-setup-storage` 并点 ALLOW。
 
 ```bash
-code-server --install-extension termux-file-bridge-0.10.3.vsix
+code-server --install-extension termux-file-bridge-0.10.4.vsix
 ```
 重启 code-server 或刷新浏览器。扩展跑在 code-server 的 Node 扩展宿主（`extensionKind=workspace`）。
-从 0.9.x / 0.10.0 / 0.10.1 / 0.10.2 升到 0.10.3：直接装新 vsix **覆盖**即可，设置、项目目录、镜像目录、已保存的 AI 自定义供应商、全局/本项目 Git 身份都不动；装完**重启 code-server 并强刷页面**，看面板页头出现 `· v0.10.3` 即新版生效。首次启动仍自动做一次全量校验（按内容握手，不会把手机里已有文件当删除），并弹出「文件桥·同步进度」面板与通知进度条；**v0.10.1 起之后默认手动同步**不变——改完手机文件或工作区文件后，点状态栏云图标 / 同步面板「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若想恢复「保存/镜像变动自动同步」，到设置菜单打开「开关变更自动同步」（`termuxFileBridge.autoSync=true`）。v0.10.3 起状态栏不再显示 ⚡ 图标（AI 面板从设置菜单/命令面板进入），Git 面板 SSH 区块改为 3 个主按钮并支持 Gitee。
+从 0.9.x / 0.10.0 / 0.10.1 / 0.10.2 / 0.10.3 升到 0.10.4：直接装新 vsix **覆盖**即可，设置、项目目录、镜像目录、已保存的 AI 自定义供应商、全局/本项目 Git 身份都不动；装完**重启 code-server 并强刷页面**，看面板页头出现 `· v0.10.4` 即新版生效。首次启动仍自动做一次全量校验（按内容握手，不会把手机里已有文件当删除），并弹出「文件桥·同步进度」面板与通知进度条（可在 ⚙ 设置页面「进入 VS Code 时自动校验并同步」关掉，`termuxFileBridge.syncOnStartup=false`）；**v0.10.1 起之后默认手动同步**不变——改完手机文件或工作区文件后，点状态栏云图标 / 同步面板「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若想恢复「保存/镜像变动自动同步」，到 ⚙ 设置页面勾选「变更自动同步」或设置 `termuxFileBridge.autoSync=true`。v0.10.4 起 ⚙ 设置是独立页面而非 QuickPick；AI 面板只从命令面板进入。
 升级到 0.9.0 后首次启动：若没开文件夹或开的是家目录，会自动打开 `~/projects`（带一份 `README.md` 引导），点左下角 📂 图标即可新建/打开项目。
 
 ## 十二、开发 / 自测 / 重新打包
 ```bash
-node test_extension.js   # mock vscode API，实跑扩展逻辑（当前 475 项断言）
-python3 build_vsix.py    # 产出上级目录 termux-file-bridge-0.10.3.vsix
+node test_extension.js   # mock vscode API，实跑扩展逻辑（当前 512 项断言）
+python3 build_vsix.py    # 产出上级目录 termux-file-bridge-0.10.4.vsix
 ```

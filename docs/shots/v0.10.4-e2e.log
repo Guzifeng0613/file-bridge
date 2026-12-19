@@ -1,0 +1,29 @@
+TITLE 文件桥·同步进度 · v0.10.4 - demo - code-server
+STATUS ['cloud, 双向同步：工作区 ↔ 手机镜像\n保存自动更新：关（手动点此同步）\n点击 = 立即双向同步一次（启动时自动校验一次）\n上次同步：12/19/2026, 12:23:03 AM\n上次结果：更新0 回传0 删除0 冲突0', 'gear  设置, 文件桥 · 设置页面（同步 / 工作区与目录 / 同步记录与面板入口）', 'git-branch, 文件桥 · Git 仓库可视化（远程/提交/分支/连通性/基础操作）', 'folder-opened, 文件桥 · 工作区管理（📂 干净的项目根：选/建/改名/删项目；替代「文件 → 打开文件夹…」手敲长路径）']
+TITLE_SETTINGS 文件桥·设置 · v0.10.4 - demo - code-server
+SETTINGS_BODY_HEAD ⚙ 文件桥·设置 · v0.10.4 | 刷新 | 每一处改动都会先弹出确认框，点「确定」才会保存生效，点「取消」保持原值不变。开关项都写明了开启 / 关闭后的效果。 | A. 同步 | 双向同步（twoWay） | 开：工作区 ↔ 手机镜像 双向同步（改 / 增 / 删都互相传播） | 关：退回旧单向 工作区 → 手机镜像（手机侧改动不回传） | 变更自动同步（autoSync，默认
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.4-01-settings-page.png
+OV_AUTOSYNC_ON 开启 变更自动同步？ | 变更自动同步 开启后：保存 / 手机侧变动后自动同步（镜像轮询 2.5s，保存防抖约 0.9s） 关闭后：仅手动点击状态栏云图标 / 同步进度面板「立即同步」才同步 点确定后才会保存并生效；点取消保持原值不变。
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.4-02-confirm-autosync-on.png
+CANCEL_AUTOSYNC_OK {}
+STATUS_AFTER_AUTO_ON cloud, 双向同步：工作区 ↔ 手机镜像 / 保存自动更新：开（保存/镜像变动自动同步） / 点击 = 立即双向同步一次（启动时自动校验一次） / 上次同步：12/19/2026, 12:23:03 AM / 上次结果：更新0 回传0 删除0 冲突0
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.4-03-autosync-on-saved.png
+STATUS_AFTER_AUTO_OFF cloud, 双向同步：工作区 ↔ 手机镜像 / 保存自动更新：关（手动点此同步） / 点击 = 立即双向同步一次（启动时自动校验一次） / 上次同步：12/19/2026, 12:23:03 AM / 上次结果：更新0 回传0 删除0 冲突0
+OV_STARTUP_OFF 关闭 进入 VS Code 时自动校验并同步？ | 进入 VS Code 时自动校验并同步 开启后：每次进入自动全量校验 + 双向同步一次，并显示进度条 / 打开进度面板 关闭后：进入时不自动同步，需手动点同步 点确定后才会保存并生效；点取消保持原值不变。
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.4-04-confirm-syncOnStartup-off.png
+CANCEL_SYNC_ON_STARTUP_OK {'termuxFileBridge.autoSync': False}
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.4-05-syncOnStartup-off-saved.png
+OV_CONFLICT 切换 冲突策略为「工作区胜出（workspace）」？ | 当前：修改时间较新者胜出（newer，默认） 改为：工作区胜出（workspace） 开启 / 选择后会怎样：两侧都改且内容不同时以工作区（VS Code）为准，败方备份到 conflicts/ 取消则保持「修改时间较新者胜出（newer，默认）」不变。
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.4-06-conflict-saved.png
+MOD_WS_PREFILL ~/projects
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.4-07-mod-workspace.png
+MOD_MIRROR_PREFILL ~/storage/shared/CodeMirror
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.4-08-mod-mirror-invalid.png
+TITLE_AFTER_SYNC_PANEL 文件桥·同步进度 · v0.10.4 - demo - code-server
+TITLE_AFTER_FOLDER 文件桥·工作区管理 · v0.10.4 - demo - code-server
+TITLE_AFTER_GIT 文件桥·Git 仓库可视化 · v0.10.4 - demo - code-server
+TITLE_AFTER_MGR 文件桥·手机文件管理 · v0.10.4 - demo - code-server
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.4-09-settings-after-open-mgr.png
+TITLE_AFTER_VS_SETTINGS Settings - demo - code-server
+SHOT /home/user/Doubao/chats/38461042854808066/docs/shots/v0.10.4-10-vs-settings.png
+ALL_E2E_OK
