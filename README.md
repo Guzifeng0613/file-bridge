@@ -1,9 +1,31 @@
-# Termux 文件桥（termux-file-bridge）v0.12.1
+# Termux 文件桥（termux-file-bridge）v0.12.2
 
 为 Termux + code-server（骁龙安卓平板免 root 场景）设计的一体化文件 / 工作区 / Git / AI 供应商管理扩展。
 
 沙箱事实：Termux 家目录对外面（系统文件管理器 / 其他 App）不可见；外面也进不了沙箱。
 因此需要一份手机文件管理器可见的镜像。**v0.10.0 起镜像默认双向同步**：工作区 ↔ 手机镜像同步增 / 改 / 删（`termuxFileBridge.twoWay` 默认 `true`）；把 `twoWay` 设为 `false` 可退回旧版单向（工作区 → 手机目录，只出不进）。**v0.10.1 起默认「手动同步优先」**：只在刚进入 VS Code（插件激活）时自动校验并双向同步一次，并显示通知进度条 + 「文件桥·同步进度」面板；之后改动默认**不会**自动同步（`termuxFileBridge.autoSync` 默认 `false`，且不启动镜像轮询定时器），需要点状态栏云图标 / 进度面板里的「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若希望手机侧改完约 2–3 秒自动回传、VS Code 保存后自动同步，把 `autoSync` 打开即可（设置项或设置菜单开关）。
+
+---
+
+## 零点零零八、v0.12.2：AI 模型切换面板审计修复（测连通 / 思考强度 / 自定义模型）
+
+- **「测连通」修复**：
+  - 前端按钮按「当前激活模型」发起测试（若该供应商未激活则测第一个模型），`op:'test'` 显式带 `model`；后端未收到 `model` 时也优先回退当前激活模型，不再永远测 `models[0]`。
+  - 按钮点击后显示「测试中…」并禁用防连点；测试结果按 `app:id` 存入前端 `connState`，`aiState` 重渲染（如 apply/编辑后）不会清空结果；连接结果 `conn` 携带 `model`，标题提示测试的模型。
+  - 官方态统一：Claude 的 `anthropic` 预设补 `official:true`，`applyAi` 统一按 `!p.official && !key` 判密钥；Claude / Codex 官方账号态测连通分别提示「官方登录态无需 API 端点，请直接运行 claude / codex」，Gemini 官方 OAuth 提示「官方 OAuth 登录态无需 API 端点，请直接运行 gemini」。
+  - Claude 测试请求改用更兼容的 `max_tokens: 16`（保留 `content-type` / `x-api-key` / `authorization` / `anthropic-version` / `accept`）；错误信息解析服务端 JSON `error.message`（截断 160 字）并显示 `HTTP <状态>：<message>`；网络/超时给出中文原因（连接被拒 / 域名解析失败 / 连接被重置 / TLS 失败 / 请求超时）。
+- **「思考强度 / 上下文长度」修复**：
+  - 卡片「思考强度」不再调用原生 `showQuickPick`，改为 AI 面板内自绘单选弹层（`op:'think'` + `type:'choice'`，选项：跟随模型预设 / 关 / 低 / 中 / 高，当前值预选）；点确定才写、取消不写，写入后回 `ovClose` 并刷新卡片 badge/chips。
+  - 修复自定义供应商（`aiCustom`）的思考覆盖此前只写预设 `ov` 不生效的问题：自定义供应商的思考覆盖写入 `aiCustom` 对应项并清理同名 `ov`。
+  - `thinkingOverride` 优先于单模型 `thinking`：卡片显示「思考覆盖: 档位」badge、模型 chip 标「（覆盖）」；编辑弹层 hint 提示当前存在覆盖、可回卡片改回「跟随模型预设」。
+  - 模型编辑器归一化：`maxOutput=0`（旧 Codex/Gemini 预设「不限制」）在编辑时归一化为 32000，打开旧预设直接保存不再报「最大输出需为大于 0 的数字」；上下文/思考/最大输出/超时在编辑保存后重新打开完整回显。
+  - 模型名校验改为只禁止空白/控制字符，**允许冒号**（如 `qwen3:32b`、`deepseek-r1:free`）；前端与后端一致，空名/重名报错保留并指明第几个模型；旧 spec 字符串（`name:contextK:thinking:maxOutput`）兼容路径不变。
+  - 模型名称/自定义数值输入框回车不再误触发表单整体提交：改为阻止冒泡并跳到下一字段/下一张卡片/添加按钮；`＋ 添加模型`与删除按钮显式 `type=button`；删除仍至少保留 1 个模型。
+- **「添加自定义供应商 / 添加模型」修复**：
+  - 新增自定义供应商时 `base URL` 输入框不再预填示例值（`value` 留空），改用 placeholder 提示（Claude `https://api.example.com/anthropic`、Codex `https://api.example.com/v1`）；编辑已有供应商仍回显真实 base。
+  - 逐项校验默认模型卡片（200k / 中 / 32000 / 空名称）、添加多个模型、删除、重命名、重复名/空名报错不关弹层且保留输入；自定义供应商保存后出现在列表、可设密钥、可编辑（编辑后留在 `aiCustom` 不落入预设 `ov`）、可删除。
+  - Codex `wire_api`（responses / chat）与请求超时下拉在新增/编辑/回显链路正常带入；自定义供应商 `apply` 写 Claude 配置时 `CLAUDE_CODE_MAX_CONTEXT_TOKENS = contextK * 1024`、输出/思考/超时与档位一致。
+- 测试：全量 `node test_extension.js` **595 项断言全绿**（新增本地 mock HTTP server 真实请求级测试：Claude 200/401/404、Codex/Gemini 200/401 与请求模型断言；新增官方态、op:think 自绘、自定义覆盖、base 留空、Codex maxOutput 归一化等断言）；code-server + 无头 Chromium + 本地 mock API E2E 通过（详见 `docs/18-v0.12.2-验收记录.md`）。
 
 ---
 
@@ -211,7 +233,7 @@
 - 安全护栏：镜像 == 工作区、镜像位于工作区内部（不自我复制）、**镜像被设成工作区的上级目录**（防误删兄弟项目）都会被拒绝。
 - 同步状态基线文件：`~/.termux-file-bridge/sync-state/<工作区路径hash>.json`；冲突备份：`~/.termux-file-bridge/conflicts/<时间戳>/<相对路径>`。
 
-### 已知局限（v0.12.1）
+### 已知局限（v0.12.2）
 1. **镜像侧轮询延迟**：Android FUSE/shared 上 `fs.watch` 不可靠，靠轮询（默认 2.5s）感知，手机侧改完保存到写回工作区通常 2–4 秒（大项目/大量变更更久）；想更快可调小 `pollMs`（不建议低于 1000ms）。
 2. **冲突策略**：默认 `newer` 按文件 mtime 判断，FUSE 时间戳精度/回拨或同毫秒修改可能判断偏差，可改 `workspace`/`mirror` 明确指定；一边删一边改默认保留仍存在（被修改）的一方；败方备份在 `~/.termux-file-bridge/conflicts/<时间戳>/<相对路径>`，不会自动合并文本，需手动处理。
 3. **首次全量较慢**：首次升级 / 换镜像目录需要全量握手（每个文件读一遍算 sha256），文件多或体积大时需要等待；后续走 stat 快路径，只对 mtime/size 变了的文件算 hash。
@@ -223,7 +245,7 @@
 9. **启动自动校验/首次全量**：每次激活插件（进入 VS Code / 重新加载窗口）都会自动跑一次全量校验+双向同步；项目大或首次握手时需等待进度条跑完，期间不要重复点同步。
 10. **面板按钮/状态栏点击**：手动同步当前不提供取消按钮，进行中再点会被 `syncing` 互斥忽略（面板按钮同时置灰「同步中…」）；同步结束后可再点一次。
 11. 自动校验进度条/进度面板在无头 Chromium + code-server 下 E2E 验证；安卓真机文件管理器保存行为与各款输入法未逐款实测。
-12. **结构化模型编辑器**：上下文/最大输出「自定义…」是数字输入（仍需输入数字，但不是手输整串 spec）；编辑旧 Codex/Gemini 预设时若原 `maxOutput=0`（不限制）会显示为自定义 0，保存前需改选 >0（v0.10.2 校验要求最大输出 >0；旧 spec 字符串格式仍按旧解析兼容）；模型名称只禁止空、空白、冒号与重名，其余字符（如 `/`、`[]`）仍允许。
+12. **结构化模型编辑器**：上下文/最大输出「自定义…」是数字输入（仍需输入数字，但不是手输整串 spec）；v0.12.2 起编辑旧 Codex/Gemini 预设时原 `maxOutput=0` 会自动归一化为 32000 再保存（旧 spec 字符串格式仍按旧解析兼容）；模型名称只禁止空、空白（含控制字符）与重名，**允许冒号**（如 `qwen3:32b`、`deepseek-r1:free`），其余字符（如 `/`、`[]`）仍允许。
 13. **旧 spec 兼容**：服务端仍接受旧的逗号分隔字符串（供旧测试/旧数据/脚本调用），但 AI 面板 UI 已不再暴露手输 spec 的入口；旧 spec 解析保持原有限制（maxOutput 上限 64000、缺省 32000）。
 14. **SSH 测试连通会实际访问网络**：「测试连通」会并行执行 `ssh -T git@github.com` 与 `ssh -T git@gitee.com`（ConnectTimeout 10s；GitHub 22 端口连不上时会再试 `ssh.github.com:443`，整套最坏约 20s）；无网络/防火墙会等待超时后给中文原因，不会卡住面板（按钮同步置灰「测试中…」）。Gitee 若只认 `Welcome to Gitee.com, 用户名!` 也会被解析为已认证用户名。
 15. **GitHub 443 自动回退会写 `~/.ssh/config`**：仅当 GitHub 22 端口表现为超时/连接被拒等网络原因、且 443 探测成功时，自动写入带 `# >>> termux-file-bridge github-443 >>>` 标记的 `Host github.com → ssh.github.com:443` 块（可随时点 SSH 区块下方次级小链接「撤销 GitHub 443 配置」）；认证失败（publickey）不会触发 443 回退。443 成功后 git fetch/push 也会走 443。
@@ -244,6 +266,13 @@
 26. **只优化呈现层**：v0.12.1 只调整设置页 Webview 的文案 / 样式与 AI 面板说明长句；控件 id、消息协议、确认弹框、配置键与同步 / 工作区 / 目录 / Git / AI 逻辑均未改动；历史章节里提到的 A./B./C. 编号仅为旧版界面描述。
 27. **短副标题不展开开关细节**：开关与单选的详细开 / 关效果仍完整写在点击后弹出的自绘确认弹框中；设置页卡片副标题只保留一行短提示，小字过长时按一行省略显示。
 28. **窄屏与主题**：自绘 switch / 卡片胶囊依赖 Webview 的 CSS 变量与 `appearance` 支持（现代 Chromium / Android WebView）；无头 Chromium + code-server 下已验证深 / 浅主题与桌面 / 390px 手机视口，未在实体安卓平板逐款输入法与系统 WebView 实测。
+
+#### AI 模型切换面板审计修复（v0.12.2）
+29. **测连通只验证端点可达与鉴权，不验证模型名业务可用性**：Claude POST `/v1/messages` 用 `max_tokens:16`（兼容性优先，不生成完整回答）；Codex/Gemini 用 `GET /models` 检查 Key 与端点可达，不校验当前模型是否在该账号权限内；部分端点若要求更大 `max_tokens` 或非标准路径，会按服务端返回的 `HTTP 状态 + message` 显示原因，请结合端点文档排查。
+30. **官方登录态测连通按设计不发请求**：Claude `Anthropic 官方`、Codex `OpenAI 官方`、Gemini `Google 官方`卡片点「测连通」只返回官方登录态提示（「无需 API 端点，请直接运行 …」），不验证未登录/令牌过期；请直接运行对应 CLI 检查登录态。Claude 官方预设 `official:true` 后可无密钥 apply，但仍会写入 `~/.claude/settings.json` 的端点/模型字段（如需纯账号态可在 Claude 侧自行调整）。
+31. **思考强度覆盖是供应商级**：设置后优先于该供应商下所有模型的单模型思考档位，卡片 badge 显示「思考覆盖:档位」、模型 chip 标「（覆盖）」；要按模型分别生效请先在「思考强度」弹层选回「跟随模型预设」。Gemini 的思考/上下文按现有实现不写配置（仅 Claude/Codex 写入对应字段），因此 Gemini 卡片的覆盖主要用于状态记录与 Claude/Codex 共享的思考策略展示。
+32. **旧数据兼容**：v0.12.2 不迁移旧配置格式；`aiCustom` 中残留的旧 `thinkingOverride` 若存在仍会显示并按供应商级生效，可点「思考强度」→「跟随模型预设」清除；旧 spec 字符串仍按冒号分隔解析（因此旧路径无法表示含冒号模型名，新结构化数组 `fields.models` 才支持冒号）。
+33. **E2E 使用本地 mock API 与无头 Chromium**：真实外网各家 API 的 401/404 文案、超时阈值与真机软键盘回车行为未逐家/逐输入法实测；Claude 端点若返回 400 且要求更高 `max_tokens`，界面会如实显示 HTTP 400 与服务端 message。
 
 ## 二、直连模式（direct）
 - 工作区本身放共享存储（`~/storage/shared/Code/<项目名>`），文件管理器与 git 同目录。
@@ -359,14 +388,14 @@
 Termux 中执行一次 `termux-setup-storage` 并点 ALLOW。
 
 ```bash
-code-server --install-extension termux-file-bridge-0.12.1.vsix
+code-server --install-extension termux-file-bridge-0.12.2.vsix
 ```
 重启 code-server 或刷新浏览器。扩展跑在 code-server 的 Node 扩展宿主（`extensionKind=workspace`）。
-从 0.9.x / 0.10.x / 0.11.0 / 0.12.0 升到 0.12.1：直接装新 vsix **覆盖**即可，设置、项目目录、镜像目录、已保存的 AI 自定义供应商、全局/本项目 Git 身份都不动；装完**重启 code-server 并强刷页面**，看面板页头出现 `· v0.12.1` 即新版生效。v0.12.1 仅精简设置页 UI 与 AI 面板说明文案，不改配置键与数据；从 v0.11.0 或更早升级后首次激活仍会自动清理旧版代理残留（移除 shell 标记块、停止确认属于本扩展的旧内核进程、删除旧数据目录与内核文件），清理到东西时提示一次「已移除旧版代理设置」；`~/.claude/settings.json` 不会被改动。AI 面板可从 ⚙ 设置页面「AI 模型切换」整卡直接跳转（也仍可从命令面板进入），AI 面板页头「← 设置」可跳回设置页。首次启动仍自动做一次全量校验（按内容握手，不会把手机里已有文件当删除），并弹出「文件桥·同步进度」面板与通知进度条（可在 ⚙ 设置页面「自动校验并同步」关掉，`termuxFileBridge.syncOnStartup=false`）；**v0.10.1 起之后默认手动同步**不变——改完手机文件或工作区文件后，点状态栏云图标 / 同步面板「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若想恢复「保存/镜像变动自动同步」，到 ⚙ 设置页面勾选「变更自动同步」或设置 `termuxFileBridge.autoSync=true`。
+从 0.9.x / 0.10.x / 0.11.0 / 0.12.0 / 0.12.1 升到 0.12.2：直接装新 vsix **覆盖**即可，设置、项目目录、镜像目录、已保存的 AI 自定义供应商与密钥、全局/本项目 Git 身份都不动；装完**重启 code-server 并强刷页面**，看面板页头出现 `· v0.12.2` 即新版生效。v0.12.2 为 AI 面板审计修复（测连通/思考强度/自定义模型），不改配置键与数据；从 v0.11.0 或更早升级后首次激活仍会自动清理旧版代理残留（移除 shell 标记块、停止确认属于本扩展的旧内核进程、删除旧数据目录与内核文件），清理到东西时提示一次「已移除旧版代理设置」；`~/.claude/settings.json` 不会被改动。AI 面板可从 ⚙ 设置页面「AI 模型切换」整卡直接跳转（也仍可从命令面板进入），AI 面板页头「← 设置」可跳回设置页。首次启动仍自动做一次全量校验（按内容握手，不会把手机里已有文件当删除），并弹出「文件桥·同步进度」面板与通知进度条（可在 ⚙ 设置页面「自动校验并同步」关掉，`termuxFileBridge.syncOnStartup=false`）；**v0.10.1 起之后默认手动同步**不变——改完手机文件或工作区文件后，点状态栏云图标 / 同步面板「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若想恢复「保存/镜像变动自动同步」，到 ⚙ 设置页面勾选「变更自动同步」或设置 `termuxFileBridge.autoSync=true`。
 升级到 0.9.0 后首次启动：若没开文件夹或开的是家目录，会自动打开 `~/projects`（带一份 `README.md` 引导），点左下角 📂 图标即可新建/打开项目。
 
 ## 十二、开发 / 自测 / 重新打包
 ```bash
-node test_extension.js   # mock vscode API，实跑扩展逻辑（当前 563 项断言）
-python3 build_vsix.py    # 产出上级目录 termux-file-bridge-0.12.1.vsix
+node test_extension.js   # mock vscode API，实跑扩展逻辑（当前 595 项断言）
+python3 build_vsix.py    # 产出上级目录 termux-file-bridge-0.12.2.vsix
 ```

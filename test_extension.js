@@ -546,7 +546,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   await calls.webviewMsgCb({ type: 'op', op: 'test', id: 'deepseek' });
   const conn49 = calls.webviewPosts.filter(p => p.type === 'conn' && p.id === 'deepseek').pop();
   ok('S49 假密钥连通判失败', !!conn49 && conn49.ok === false);
-  ok('S50 v0.12.1 移除状态栏 AI ⚡ 图标（无 $(zap) / openAiPanel 状态栏项），AI 命令仍注册', !calls.statusItems.some(s => s.command === 'termuxFileBridge.openAiPanel' || String(s.text || '').includes('$(zap)')) && typeof registered.get('termuxFileBridge.openAiPanel') === 'function' && typeof registered.get('termuxFileBridge.openAiClaude') === 'function');
+  ok('S50 v0.12.2 移除状态栏 AI ⚡ 图标（无 $(zap) / openAiPanel 状态栏项），AI 命令仍注册', !calls.statusItems.some(s => s.command === 'termuxFileBridge.openAiPanel' || String(s.text || '').includes('$(zap)')) && typeof registered.get('termuxFileBridge.openAiPanel') === 'function' && typeof registered.get('termuxFileBridge.openAiClaude') === 'function');
 
   // S51-S58 预设参数（上下文k/思考/输出/超时）与全自定义
   as = calls.webviewPosts.filter(p => p.type === 'aiState').pop();
@@ -573,9 +573,9 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   await calls.webviewMsgCb({ type: 'op', op: 'restore' });
   as = calls.webviewPosts.filter(p => p.type === 'aiState').pop();
   ok('S56 可恢复且编辑清空', as.providers.some(p => p.id === 'glm') && as.providers.find(p => p.id === 'deepseek').name === 'DeepSeek');
-  responses.pick = items => items.find(i => i.label === 'low');
-  await calls.webviewMsgCb({ type: 'op', op: 'think', id: 'deepseek' });
-  responses.pick = null;
+  const qBefore57 = calls.quick.length;
+  await calls.webviewMsgCb({ type: 'op', op: 'think', id: 'deepseek', value: 'low' });
+  ok('S57 v0.12.2 思考强度改用自绘 op:think（不经原生 showQuickPick）', calls.quick.length === qBefore57);
   await calls.webviewMsgCb({ type: 'op', op: 'apply', id: 'deepseek', model: 'deepseek-v4-pro' });
   sj = JSON.parse(read(sf));
   ok('S57 思考强度覆盖生效', sj.env.MAX_THINKING_TOKENS === '4096' && sj.env.CLAUDE_CODE_EFFORT_LEVEL === 'low');
@@ -1029,7 +1029,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   const pkg89 = JSON.parse(read(path.join(__dirname, 'package.json')));
   const cmds89 = pkg89.contributes.commands.map(c => c.command);
   const props89 = pkg89.contributes.configuration.properties;
-  ok('S89 package.json 0.12.1 命令/配置齐全', pkg89.version === '0.12.1' && cmds89.includes('termuxFileBridge.openWorkspaceManager') && cmds89.includes('termuxFileBridge.setWorkspaceRoot') && cmds89.length === 19 && cmds89.includes('termuxFileBridge.setMirrorRoot') && props89['termuxFileBridge.workspaceRoot'].default === '~/projects' && props89['termuxFileBridge.autoOpenWorkspace'].default === true && pkg89.contributes.menus.commandPalette.some(x => x.command === 'termuxFileBridge.openWorkspaceManager' && x.when === 'false') && pkg89.contributes.commands.find(c => c.command === 'termuxFileBridge.openFolderPicker').title.includes('打开工作区管理'));
+  ok('S89 package.json 0.12.2 命令/配置齐全', pkg89.version === '0.12.2' && cmds89.includes('termuxFileBridge.openWorkspaceManager') && cmds89.includes('termuxFileBridge.setWorkspaceRoot') && cmds89.length === 19 && cmds89.includes('termuxFileBridge.setMirrorRoot') && props89['termuxFileBridge.workspaceRoot'].default === '~/projects' && props89['termuxFileBridge.autoOpenWorkspace'].default === true && pkg89.contributes.menus.commandPalette.some(x => x.command === 'termuxFileBridge.openWorkspaceManager' && x.when === 'false') && pkg89.contributes.commands.find(c => c.command === 'termuxFileBridge.openFolderPicker').title.includes('打开工作区管理'));
   const fldHtml89 = panelOf('termuxFileBridgeFolder').webview.html;
   ok('S89 面板标题与操作按钮', fldHtml89.includes('工作区管理') && fldHtml89.includes('bNewProject') && fldHtml89.includes('bNewFolder') && fldHtml89.includes('bSetRoot') && fldHtml89.includes('bBrowse') && fldHtml89.includes('bBackWs') && !fldHtml89.includes('选择文件夹'));
 
@@ -1209,7 +1209,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   const pkg95 = JSON.parse(read(path.join(__dirname, 'package.json')));
   const rd95 = read(path.join(__dirname, 'README.md'));
   const bv95 = read(path.join(__dirname, 'build_vsix.py'));
-  ok('S95 版本 0.12.1 与 README/build_vsix.py 同步', pkg95.version === '0.12.1' && rd95.includes('v0.12.1') && rd95.includes('termux-file-bridge-0.12.1.vsix') && bv95.includes('termux-file-bridge-0.12.1.vsix') && bv95.includes('Version="0.12.1"') && pkg95.description.includes('v0.12.1') && rd95.includes('Git 面板') && rd95.includes('镜像目录'));
+  ok('S95 版本 0.12.2 与 README/build_vsix.py 同步', pkg95.version === '0.12.2' && rd95.includes('v0.12.2') && rd95.includes('termux-file-bridge-0.12.2.vsix') && bv95.includes('termux-file-bridge-0.12.2.vsix') && bv95.includes('Version="0.12.2"') && pkg95.description.includes('v0.12.2') && rd95.includes('Git 面板') && rd95.includes('镜像目录'));
   ok('S95 README 写明面板不再用原生框、键盘确定可提交', rd95.includes('enterkeyhint="done"') && rd95.includes('手机软键盘「确定」') && rd95.includes('弹层不关、已输入内容保留'));
 
   // ================================================================
@@ -1356,15 +1356,15 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   // S100 原生输入框清零 + 版本号可见
   ok('S100 extension.js 全文 showInputBox 0 处（注释也清零）', (extSrc03.match(/showInputBox/g) || []).length === 0 && !extSrc03.includes('askWorkspaceRoot'));
   ok('S100 修改工作区目录命令走 openFolderModalInPanel(root) 面板弹层', extSrc03.includes("async function setWorkspaceRootCommand() {\n  return openFolderModalInPanel('root');") && extSrc03.includes("msgType = kind === 'root' ? 'openRoot'"));
-  ok('S100 EXT_VERSION / package.json 版本 0.12.1', T03.EXT_VERSION === '0.12.1' && pkg03.version === '0.12.1');
+  ok('S100 EXT_VERSION / package.json 版本 0.12.2', T03.EXT_VERSION === '0.12.2' && pkg03.version === '0.12.2');
   const lastPanel03 = id => calls.panels.filter(p => p.id === id).pop();
   const htmlMgr03 = lastPanel03('termuxFileBridgeManager').webview.html;
   const htmlFld03 = lastPanel03('termuxFileBridgeFolder').webview.html;
   const htmlGit03 = lastPanel03('termuxFileBridgeGit').webview.html;
   const htmlAi03 = lastPanel03('termuxFileBridgeAi').webview.html;
-  ok('S100 四个面板页头均显示当前版本 v0.12.1', htmlMgr03.includes('📱 手机文件管理 · v0.12.1') && htmlFld03.includes('📂 工作区管理 · v0.12.1') && htmlGit03.includes('🌿 Git 仓库 · v0.12.1') && htmlAi03.includes('⚡ AI 模型切换 · v0.12.1'));
-  ok('S100 四个面板标签标题含 v0.12.1', ['termuxFileBridgeManager','termuxFileBridgeFolder','termuxFileBridgeGit','termuxFileBridgeAi'].every(id => lastPanel03(id).title.includes('v0.12.1')) && extSrc03.includes("文件桥·Git 仓库可视化 · v' + EXT_VERSION") && extSrc03.includes("文件桥·手机文件管理 · v' + EXT_VERSION") && extSrc03.includes("文件桥·工作区管理 · v' + EXT_VERSION") && extSrc03.includes("文件桥·AI 模型切换 · v' + EXT_VERSION"));
-  ok('S100 Git 面板 render 保留版本号（EXT_VER 追加）', htmlGit03.includes("const EXT_VER = '0.12.1'") && htmlGit03.includes("' · v' + EXT_VER") && htmlGit03.includes("'🌿 ' + (s.repoName || '（未打开工作区）') + ' · v' + EXT_VER"));
+  ok('S100 四个面板页头均显示当前版本 v0.12.2', htmlMgr03.includes('📱 手机文件管理 · v0.12.2') && htmlFld03.includes('📂 工作区管理 · v0.12.2') && htmlGit03.includes('🌿 Git 仓库 · v0.12.2') && htmlAi03.includes('⚡ AI 模型切换 · v0.12.2'));
+  ok('S100 四个面板标签标题含 v0.12.2', ['termuxFileBridgeManager','termuxFileBridgeFolder','termuxFileBridgeGit','termuxFileBridgeAi'].every(id => lastPanel03(id).title.includes('v0.12.2')) && extSrc03.includes("文件桥·Git 仓库可视化 · v' + EXT_VERSION") && extSrc03.includes("文件桥·手机文件管理 · v' + EXT_VERSION") && extSrc03.includes("文件桥·工作区管理 · v' + EXT_VERSION") && extSrc03.includes("文件桥·AI 模型切换 · v' + EXT_VERSION"));
+  ok('S100 Git 面板 render 保留版本号（EXT_VER 追加）', htmlGit03.includes("const EXT_VER = '0.12.2'") && htmlGit03.includes("' · v' + EXT_VER") && htmlGit03.includes("'🌿 ' + (s.repoName || '（未打开工作区）') + ' · v' + EXT_VER"));
 
   // S101 统一弹层交互：Esc 取消 + 确认弹层（删除/覆盖/删除远程/克隆完成）
   ok('S101 四个面板自绘弹层均支持 Esc 取消', [htmlMgr03, htmlFld03, htmlGit03, htmlAi03].every(h => h.includes("e.key === 'Escape'") && h.includes("$('ov').classList.contains('show')") && h.includes('ovClose()')));
@@ -1448,7 +1448,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   setWs(proj);
   await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: path.join(HOME, 'remote2.git') });
   let gs103 = lastPost('gitState');
-  ok('S103 gitState 返回协议/双作用域身份/SSH 密钥/平台/版本（本地路径）', gs103.remote && gs103.remoteProto === 'local' && gs103.remoteProtoLabel === '本地路径' && gs103.remoteIsGithub === false && gs103.remoteIsGitee === false && gs103.remotePlatform === '' && gs103.version === '0.12.1' && gs103.sshKeys && typeof gs103.sshKeys.hasKey === 'boolean' && gs103.sshKeys.pub && gs103.identity && gs103.identityGlobal && gs103.identityLocal && typeof gs103.sshSuggested === 'string');
+  ok('S103 gitState 返回协议/双作用域身份/SSH 密钥/平台/版本（本地路径）', gs103.remote && gs103.remoteProto === 'local' && gs103.remoteProtoLabel === '本地路径' && gs103.remoteIsGithub === false && gs103.remoteIsGitee === false && gs103.remotePlatform === '' && gs103.version === '0.12.2' && gs103.sshKeys && typeof gs103.sshKeys.hasKey === 'boolean' && gs103.sshKeys.pub && gs103.identity && gs103.identityGlobal && gs103.identityLocal && typeof gs103.sshSuggested === 'string');
   await sendTo('termuxFileBridgeGit', { type: 'op', op: 'remoteSet', url: 'Guzifeng0613/EditHere', proto: 'ssh' });
   gs103 = lastPost('gitState');
   ok('S103 改远程：owner/repo 简写 + SSH 协议 → git@github.com 地址', gs103.remote && gs103.remote.url === 'git@github.com:Guzifeng0613/EditHere.git' && gs103.remoteProto === 'ssh' && gs103.remoteProtoLabel === 'SSH' && gs103.remoteIsGithub === true && gs103.githubSshSuggested === '');
@@ -1481,9 +1481,9 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   for (let i = 0; i < 60; i++) { await sleep(100); conn105 = calls.webviewPosts.slice(n103).filter(p => p.type === 'conn').pop(); if (conn105) break; }
   ok('S105 测连通本地 bare 仓库成功并显示耗时、无 sshText（非 GitHub SSH 不跑 ssh）', !!conn105 && conn105.ok === true && typeof conn105.ms === 'number' && conn105.msg === '远程可达' && !conn105.sshText && extSrc03.includes("if (!r.err) { postGit({ type: 'conn', ok: true, ms, msg: '远程可达', ssh: sshInfo, sshText }); return; }"));
   ok('S105 Git 面板探测 SSH 身份提示（超时建议 443 / ssh 密钥生成建议）', T03.gitTestHint('git@github.com:u/r.git', { err: { killed: true, message: 'x' }, errText: '' }).includes('ssh.github.com:443') && T03.gitTestHint('git@github.com:u/r.git', { err: { message: 'x' }, errText: 'Permission denied (publickey)' }).includes('ssh-keygen'));
-  ok('S105 版本/文档/打包脚本同步 v0.12.1', pkg03.version === '0.12.1' && rd03.includes('v0.12.1') && rd03.includes('termux-file-bridge-0.12.1.vsix') && bv03.includes('termux-file-bridge-0.12.1.vsix') && bv03.includes('Version="0.12.1"'));
-  ok('S105 README 写明 SSH 与 GitHub / Gitee 三按钮、生成并复制、双平台测试连通、设置账户与已知局限', ['SSH 与 GitHub / Gitee','生成密钥并复制','复制公钥','测试连通','设置账户','GitHub 与 Gitee','经 443 端口','owner/repo','默认走 SSH','已知局限（v0.12.1）','覆盖'].every(x => rd03.includes(x)) && rd03.includes('GitHub HTTPS 需用户名+个人令牌 PAT'));
-  ok('S105 showQuickPick 仅纯点选列表（无输入框；全文件 0 处 showInputBox）', (extSrc03.match(/showQuickPick/g) || []).length >= 6 && !extSrc03.includes('showInputBox'));
+  ok('S105 版本/文档/打包脚本同步 v0.12.2', pkg03.version === '0.12.2' && rd03.includes('v0.12.2') && rd03.includes('termux-file-bridge-0.12.2.vsix') && bv03.includes('termux-file-bridge-0.12.2.vsix') && bv03.includes('Version="0.12.2"'));
+  ok('S105 README 写明 SSH 与 GitHub / Gitee 三按钮、生成并复制、双平台测试连通、设置账户与已知局限', ['SSH 与 GitHub / Gitee','生成密钥并复制','复制公钥','测试连通','设置账户','GitHub 与 Gitee','经 443 端口','owner/repo','默认走 SSH','已知局限（v0.12.2）','覆盖'].every(x => rd03.includes(x)) && rd03.includes('GitHub HTTPS 需用户名+个人令牌 PAT'));
+  ok('S105 showQuickPick 仅纯点选列表（无输入框；全文件 0 处 showInputBox）', (extSrc03.match(/showQuickPick/g) || []).length >= 5 && !extSrc03.includes('showInputBox'));
 
 
   // ============ v0.10.1 双向同步（twoway 默认 true）+ 启动自动校验进度条 ============
@@ -1498,7 +1498,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   // S106 默认设置 + 基线读写 + 首次内容握手（不把单边文件当删除）
   delete configStore['twoWay']; delete configStore['pollMs']; delete configStore['conflictPolicy']; delete configStore['mirrorRoot']; delete configStore['appendProjectName'];
   ok('S106 twoWay 默认 true + pollMs 默认 2500 + conflictPolicy 默认 newer', TX.twoWayOn() === true && TX.pollMs() === 2500 && TX.conflictPolicy() === 'newer');
-  ok('S106 package.json 声明 twoWay 默认 true / pollMs / conflictPolicy / showSyncProgress 命令', pkg10.version === '0.12.1' && pkg10.contributes.configuration.properties['termuxFileBridge.twoWay'].default === true && pkg10.contributes.configuration.properties['termuxFileBridge.pollMs'].default === 2500 && pkg10.contributes.configuration.properties['termuxFileBridge.conflictPolicy'].enum.join(',') === 'newer,workspace,mirror' && pkg10.contributes.commands.some(c => c.command === 'termuxFileBridge.showSyncProgress' && c.title.includes('同步记录')) && pkg10.contributes.commands.find(c => c.command === 'termuxFileBridge.syncNow').title.includes('双向'));
+  ok('S106 package.json 声明 twoWay 默认 true / pollMs / conflictPolicy / showSyncProgress 命令', pkg10.version === '0.12.2' && pkg10.contributes.configuration.properties['termuxFileBridge.twoWay'].default === true && pkg10.contributes.configuration.properties['termuxFileBridge.pollMs'].default === 2500 && pkg10.contributes.configuration.properties['termuxFileBridge.conflictPolicy'].enum.join(',') === 'newer,workspace,mirror' && pkg10.contributes.commands.some(c => c.command === 'termuxFileBridge.showSyncProgress' && c.title.includes('同步记录')) && pkg10.contributes.commands.find(c => c.command === 'termuxFileBridge.syncNow').title.includes('双向'));
   fs.rmSync(tenth, { recursive: true, force: true }); fs.rmSync(tenthMir, { recursive: true, force: true });
   fs.rmSync(path.join(HOME, '.termux-file-bridge', 'sync-state'), { recursive: true, force: true });
   write(path.join(tenth, 'keep.txt'), 'same');
@@ -1517,7 +1517,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   ok('S106 首次握手：仅工作区文件复制到镜像、仅镜像文件回传到工作区、相同内容记基线（不当删除）', r106 && r106.firstHandshake === true && read(path.join(tenthMir, 'ws_only.txt')) === 'w1' && read(path.join(tenth, 'mir_only.txt')) === 'm1' && read(path.join(tenthMir, 'keep.txt')) === 'same' && read(path.join(tenth, 'keep.txt')) === 'same' && r106.deleted === 0 && r106.conflicts === 0 && r106.pulled === 1 && r106.updated === 1);
   const state106 = JSON.parse(read(stPath10));
   ok('S106 握手后写下基线：含每个文件的 size/mtimeMs/sha256', ['keep.txt', 'ws_only.txt', 'mir_only.txt'].every(k => state106.files[k] && typeof state106.files[k].size === 'number' && typeof state106.files[k].mtimeMs === 'number' && /^[0-9a-f]{64}$/.test(state106.files[k].sha256)) && state106.mirror === path.resolve(tenthMir));
-  ok('S106 同步进度面板自动打开：标题 v0.12.1 + 大进度条 + 完成汇总 + 历史', calls.panels.some(p => p.id === 'termuxFileBridgeSync' && p.title.includes('文件桥·同步进度') && p.title.includes('v0.12.1') && p.webview.html.includes('id="fill"') && p.webview.html.includes('阶段') === false && p.webview.html.includes('最近同步记录') && p.webview.html.includes('扫描') && p.webview.html.includes('已是最新')) && pr106.phase === 'done' && pr106.summary && pr106.summary.scanned === 3 && pr106.summary.updated === 1 && pr106.summary.pulled === 1 && TX.getHistory().length >= 1);
+  ok('S106 同步进度面板自动打开：标题 v0.12.2 + 大进度条 + 完成汇总 + 历史', calls.panels.some(p => p.id === 'termuxFileBridgeSync' && p.title.includes('文件桥·同步进度') && p.title.includes('v0.12.2') && p.webview.html.includes('id="fill"') && p.webview.html.includes('阶段') === false && p.webview.html.includes('最近同步记录') && p.webview.html.includes('扫描') && p.webview.html.includes('已是最新')) && pr106.phase === 'done' && pr106.summary && pr106.summary.scanned === 3 && pr106.summary.updated === 1 && pr106.summary.pulled === 1 && TX.getHistory().length >= 1);
   const sp10 = calls.panels.filter(p => p.id === 'termuxFileBridgeSync').pop();
   await sp10._msgCb({ type: 'ready' });
   const readyPost10 = calls.webviewPosts.filter(p => p.type === 'syncProgress').pop();
@@ -1651,7 +1651,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   ok('S110 状态栏 tooltip 显示双向同步上次时间与结果', !!bar110 && String(bar110.tooltip).includes('双向同步') && String(bar110.tooltip).includes('上次结果') && String(bar110.tooltip).includes('更新') && String(bar110.tooltip).includes('冲突'));
   const sp110 = calls.panels.filter(p => p.id === 'termuxFileBridgeSync').pop();
   await sp110._msgCb({ type: 'ready' });
-  ok('S110 启动自动打开同步进度面板并显示完成汇总（扫描/更新/回传/删除/冲突/耗时）', !!sp110 && sp110.title.includes('v0.12.1') && calls.webviewPosts.filter(p => p.type === 'syncProgress').some(p => p.state && p.state.phase === 'done' && p.state.summary && p.state.summary.scanned >= 3 && typeof p.state.summary.updated === 'number' && typeof p.state.summary.pulled === 'number'));
+  ok('S110 启动自动打开同步进度面板并显示完成汇总（扫描/更新/回传/删除/冲突/耗时）', !!sp110 && sp110.title.includes('v0.12.2') && calls.webviewPosts.filter(p => p.type === 'syncProgress').some(p => p.state && p.state.phase === 'done' && p.state.summary && p.state.summary.scanned >= 3 && typeof p.state.summary.updated === 'number' && typeof p.state.summary.pulled === 'number'));
   await cmd('termuxFileBridge.showSyncProgress');
   ok('S110 命令「查看同步记录/进度」可复用/打开同步进度面板（reveal）', calls.reveals >= 1);
   // 设置页面开关 twoWay（独立面板 + 确认弹层由前端控制，服务端消息直写配置）
@@ -1715,7 +1715,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   while (w113 < 7000 && !(TX.getLastResult() && TX.getLastResult() !== prevLast113 && TX.getLastResult().trigger === 'startup' && TX.getSyncProgress().phase === 'done')) { await sleep(100); w113 += 100; }
   const r113start = TX.getLastResult();
   ok('S113 启动自动校验+双向同步一次保留（自动握手：ws→mirror、mirror→ws）', !!r113start && r113start.trigger === 'startup' && r113start.firstHandshake === true && read(path.join(manualMir, 'a.txt')) === 'base' && read(path.join(manualMir, 'mir-b.txt')) === 'mirror-base' && read(path.join(manual, 'mir-b.txt')) === 'mirror-base' && read(path.join(manual, 'pdel.txt')) === 'pdel');
-  ok('S113 启动校验进度条/面板照旧，面板页头 v0.12.1 且有明显「立即同步」按钮（#bSyncNow）', calls.progressCalls.some(o => o.location === 15 && String(o.title).includes('启动校验')) && TX.getSyncProgress().phase === 'done' && (() => { const sp = calls.panels.filter(p => p.id === 'termuxFileBridgeSync').pop(); return !!sp && sp.title.includes('v0.12.1') && sp.webview.html.includes('id="bSyncNow"') && sp.webview.html.includes('立即同步') && sp.webview.html.includes("type: 'syncNow'") && sp.webview.html.includes('同步中…'); })());
+  ok('S113 启动校验进度条/面板照旧，面板页头 v0.12.2 且有明显「立即同步」按钮（#bSyncNow）', calls.progressCalls.some(o => o.location === 15 && String(o.title).includes('启动校验')) && TX.getSyncProgress().phase === 'done' && (() => { const sp = calls.panels.filter(p => p.id === 'termuxFileBridgeSync').pop(); return !!sp && sp.title.includes('v0.12.2') && sp.webview.html.includes('id="bSyncNow"') && sp.webview.html.includes('立即同步') && sp.webview.html.includes("type: 'syncNow'") && sp.webview.html.includes('同步中…'); })());
   const bar113 = calls.statusItems.filter(s => s.command === 'termuxFileBridge.syncNow').pop();
   ok('S113 状态栏 tooltip 明示「保存自动更新：关（手动点此同步）」', !!bar113 && String(bar113.tooltip).includes('双向同步') && String(bar113.tooltip).includes('保存自动更新：关（手动点此同步）') && String(bar113.tooltip).includes('点击 = 立即双向同步一次'));
   // 镜像侧改动（改/增/删）在 autoSync=false 下静置不自动同步（即使 pollMs=500 也没有轮询定时器）
@@ -1784,13 +1784,13 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   ok('S114 关闭后镜像再改不自动回传（静置 >1.5s）', read(path.join(manual, 'auto-m.txt')) === 'auto-from-phone' && TX.getLastResult() === r114off && TX.isMirrorPolling() === false);
 
   // S112 文档/打包/状态版本与升级说明
-  ok('S112 版本 0.12.1：README/build_vsix.py/package.json 同步', pkg10.version === '0.12.1' && rd10.startsWith('# Termux 文件桥（termux-file-bridge）v0.12.1') && rd10.includes('termux-file-bridge-0.12.1.vsix') && bv10.includes('termux-file-bridge-0.12.1.vsix') && bv10.includes('Version="0.12.1"') && pkg10.description.includes('v0.12.1'));
-  ok('S112 README 写明双向同步契约、启动校验进度条/面板、twoWay=false 退回与已知局限', ['双向同步','twoWay','sync-state','conflicts','启动自动校验','withProgress','文件桥·同步进度','查看同步记录/进度','twoWay=false','已知局限（v0.12.1）','首次升级握手','pollMs','conflictPolicy'].every(k => rd10.includes(k)) && !rd10.includes('只出不进。**') );
+  ok('S112 版本 0.12.2：README/build_vsix.py/package.json 同步', pkg10.version === '0.12.2' && rd10.startsWith('# Termux 文件桥（termux-file-bridge）v0.12.2') && rd10.includes('termux-file-bridge-0.12.2.vsix') && bv10.includes('termux-file-bridge-0.12.2.vsix') && bv10.includes('Version="0.12.2"') && pkg10.description.includes('v0.12.2'));
+  ok('S112 README 写明双向同步契约、启动校验进度条/面板、twoWay=false 退回与已知局限', ['双向同步','twoWay','sync-state','conflicts','启动自动校验','withProgress','文件桥·同步进度','查看同步记录/进度','twoWay=false','已知局限（v0.12.2）','首次升级握手','pollMs','conflictPolicy'].every(k => rd10.includes(k)) && !rd10.includes('只出不进。**') );
   ok('S112 代码含进度面板/轮询/基线纯函数与 twoWay 判定（静态）', extSrc10.includes('function runTwoWaySync') && extSrc10.includes('syncPanelHtml') && extSrc10.includes('mirrorPollTick') && extSrc10.includes('startupAutoValidate') && extSrc10.includes('withProgress') && extSrc10.includes("trigger: 'startup'") && extSrc10.includes('saveBaseline') && extSrc10.includes('backupConflict') && extSrc10.includes("cfg().get('twoWay', true)") && !extSrc10.includes('showInputBox'));
   // S115 v0.10.1 文档/静态：默认手动同步说明、面板按钮、轮询只在 autoSync 开启时运行
   ok('S115 README 写明 v0.10.1 默认手动同步：仅启动一次、按钮/命令手动、tooltip 文案与 autoSync=false', ['零点零零一、v0.10.1','默认手动同步优先','仅启动时自动一次','立即同步','保存自动更新：关（手动点此同步）','#bSyncNow','`termuxFileBridge.autoSync` 默认改为 `false`','不启动轮询定时器','想恢复自动同步'].every(k => rd10.includes(k)));
   ok('S115 代码静态：autoSync 默认 false / 轮询门控 / 面板立即同步按钮与消息 / tooltip / 开关启停轮询', extSrc10.includes("cfg().get('autoSync', false)") && extSrc10.includes("if (!autoSync() || !twoWayOn()) { stopMirrorPolling(); return; }") && extSrc10.includes('id="bSyncNow"') && extSrc10.includes("m.type === 'syncNow'") && extSrc10.includes('保存自动更新：${autoSync() ?') && extSrc10.includes('if (autoSync()) startMirrorPolling(); else stopMirrorPolling();') && !extSrc10.includes('showInputBox'));
-  ok('S115 build_vsix.py 0.12.1 描述写明默认手动同步/结构化模型编辑器 + README 文档与断言计数同步', bv10.includes('v0.10.1 起默认手动同步') && bv10.includes('v0.10.2 AI 自定义供应商弹层结构化模型编辑器') && bv10.includes('Version="0.12.1"') && rd10.includes('当前 563 项断言') && ['零点零零二、v0.10.2','结构化模型编辑器','32k / 64k / 128k / 200k / 256k / 512k / 1000k / 2000k','关(off) / 低(low) / 中(medium) / 高(high)','1 分钟（60000 ms）','自定义…'].every(k => rd10.includes(k)));
+  ok('S115 build_vsix.py 0.12.2 描述写明默认手动同步/结构化模型编辑器 + README 文档与断言计数同步', bv10.includes('v0.10.1 起默认手动同步') && bv10.includes('v0.10.2 AI 自定义供应商弹层结构化模型编辑器') && bv10.includes('Version="0.12.2"') && rd10.includes('当前 595 项断言') && ['零点零零二、v0.10.2','结构化模型编辑器','32k / 64k / 128k / 200k / 256k / 512k / 1000k / 2000k','关(off) / 低(low) / 中(medium) / 高(high)','1 分钟（60000 ms）','自定义…'].every(k => rd10.includes(k)));
 
   // ============ v0.10.2：AI 自定义供应商弹层结构化模型编辑器（点选，不再手输 spec） ============
   // S116 弹层 HTML/前端纯函数：模型行模板、上下文 select/自定义、思考 radio、最大输出 select、超时 select、增删按钮
@@ -1830,20 +1830,23 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   const fmEdit102 = fsEdit102.find(f => f.key === 'models'); const ftEdit102 = fsEdit102.find(f => f.key === 'timeoutMs');
   const fsPreset102 = AIF102.aiFields('codex', { name: 'GPT', base: 'https://x/v1', wireApi: 'responses', models: [{ name: 'gpt-5', contextK: 272, thinking: 'high', maxOutput: 0 }], timeoutMs: 450000 });
   const fmPreset102 = fsPreset102.find(f => f.key === 'models'); const ftPreset102 = fsPreset102.find(f => f.key === 'timeoutMs');
-  ok('S116 编辑预填：已有 models 逐项预填（含 256k/1000k、high/off、64k）；非标准上下文 272/最大输出 0/超时 450000 也保留不丢',
+  ok('S116 编辑预填：已有 models 逐项预填（含 256k/1000k、high/off、64k）；非标准上下文 272/最大输出 0 归一化 32000/超时 450000 保留不丢',
     fmEdit102.models.length === 2 && fmEdit102.models[0].name === 'e-pro' && fmEdit102.models[0].contextK === 256 && fmEdit102.models[0].thinking === 'high' && fmEdit102.models[0].maxOutput === 64000
     && fmEdit102.models[1].name === 'e-flash' && fmEdit102.models[1].contextK === 1000 && fmEdit102.models[1].thinking === 'off' && fmEdit102.models[1].maxOutput === 16000
     && ftEdit102.value === '1200000'
-    && fmPreset102.models[0].contextK === 272 && fmPreset102.models[0].maxOutput === 0 && ftPreset102.value === '450000' && ftPreset102.options.some(o => o.v === '450000'));
+    && fmPreset102.models[0].contextK === 272 && fmPreset102.models[0].maxOutput === 32000 && ftPreset102.value === '450000' && ftPreset102.options.some(o => o.v === '450000'));
   const valSrc102 = htmlAi102.slice(htmlAi102.indexOf('function validateModelsUi('), htmlAi102.indexOf('function ovVals('));
   const V102 = new Function(valSrc102 + '; return validateModelsUi;')();
   const vmGood102 = { name: 'm1', contextK: 256, thinking: 'high', maxOutput: 64000 };
-  ok('S116 前端校验错误分支：空列表/空名/空格/冒号/重名/上下文非数字或≤0/思考非法/最大输出≤0 均有中文报错',
+  ok('S116 前端校验错误分支：空列表/空名/空白/重名/上下文非数字或≤0/思考非法/最大输出≤0 均有中文报错；冒号模型名允许',
     V102([vmGood102]) === ''
     && V102([]).includes('至少保留 1 个模型')
     && V102([{ ...vmGood102, name: '' }]).includes('模型名称不能为空')
-    && V102([{ ...vmGood102, name: 'bad name' }]).includes('模型名称不能包含空格或冒号')
-    && V102([{ ...vmGood102, name: 'bad:name' }]).includes('模型名称不能包含空格或冒号')
+    && V102([{ ...vmGood102, name: 'bad name' }]).includes('模型名称不能包含空白字符')
+    && V102([{ ...vmGood102, name: 'bad\tname' }]).includes('模型名称不能包含空白字符')
+    && V102([{ ...vmGood102, name: 'bad:name' }]) === ''
+    && V102([{ ...vmGood102, name: 'qwen3:32b' }]) === ''
+    && V102([{ ...vmGood102, name: 'deepseek-r1:free' }]) === ''
     && V102([{ ...vmGood102, name: 'dup' }, { ...vmGood102, name: 'dup' }]).includes('模型名称重复')
     && V102([{ ...vmGood102, contextK: 'abc' }]).includes('上下文长度需为大于 0 的数字')
     && V102([{ ...vmGood102, contextK: 0 }]).includes('上下文长度需为大于 0 的数字')
@@ -1863,9 +1866,9 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   };
   const nameBad117 = await errStruct117({ ...structBase117, models: [{ name: '', contextK: 200, thinking: 'medium', maxOutput: 32000 }] })
     && await errStruct117({ ...structBase117, models: [{ name: 'bad name', contextK: 200, thinking: 'medium', maxOutput: 32000 }] })
-    && await errStruct117({ ...structBase117, models: [{ name: 'bad:name', contextK: 200, thinking: 'medium', maxOutput: 32000 }] })
+    && await errStruct117({ ...structBase117, models: [{ name: 'bad\nname', contextK: 200, thinking: 'medium', maxOutput: 32000 }] })
     && await errStruct117({ ...structBase117, models: [{ name: 'dup', contextK: 200, thinking: 'medium', maxOutput: 32000 }, { name: 'dup', contextK: 128, thinking: 'low', maxOutput: 16000 }] });
-  ok('S117 服务端结构化校验（名称）：空名/含空格/含冒号/重名均报错且不关弹层、不落库', nameBad117 && !lastPost('aiState').providers.some(p => p.name === 'StructCo'));
+  ok('S117 服务端结构化校验（名称）：空名/含空白（空格/换行）/重名均报错且不关弹层、不落库', nameBad117 && !lastPost('aiState').providers.some(p => p.name === 'StructCo'));
   const numBad117 = await errStruct117({ ...structBase117, models: [{ name: 'm', contextK: 'abc', thinking: 'medium', maxOutput: 32000 }] })
     && await errStruct117({ ...structBase117, models: [{ name: 'm', contextK: 0, thinking: 'medium', maxOutput: 32000 }] })
     && await errStruct117({ ...structBase117, models: [{ name: 'm', contextK: 128, thinking: 'medium', maxOutput: 0 }] })
@@ -1880,11 +1883,11 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   const nAdd117 = calls.webviewPosts.length;
   await sendTo('termuxFileBridgeAi', { type: 'op', op: 'addCustom', app: 'claude', fields: { ...structBase117, models: [
     { name: 's-pro', contextK: '256', thinking: 'HIGH', maxOutput: '64000' },
-    { name: 's-fast', contextK: 64, thinking: 'off', maxOutput: 8000 } ] } });
+    { name: 'qwen3:32b', contextK: 64, thinking: 'off', maxOutput: 8000 } ] } });
   const sc117 = lastPost('aiState').providers.find(p => p.name === 'StructCo');
-  ok('S117 结构化数组添加成功：Provider.models 为 [{name,contextK,thinking,maxOutput}] 数值化、思考归一化、timeoutMs=300000、ovClose+toast',
+  ok('S117 结构化数组添加成功：Provider.models 为 [{name,contextK,thinking,maxOutput}] 数值化、思考归一化、冒号模型名保留、timeoutMs=300000、ovClose+toast',
     !!sc117 && sc117.custom === true && sc117.models.length === 2 && JSON.stringify(sc117.models) === JSON.stringify([
-      { name: 's-pro', contextK: 256, thinking: 'high', maxOutput: 64000 }, { name: 's-fast', contextK: 64, thinking: 'off', maxOutput: 8000 } ])
+      { name: 's-pro', contextK: 256, thinking: 'high', maxOutput: 64000 }, { name: 'qwen3:32b', contextK: 64, thinking: 'off', maxOutput: 8000 } ])
     && sc117.timeoutMs === 300000 && sc117.category === '自定义'
     && calls.webviewPosts.slice(nAdd117).some(p => p.type === 'ovClose') && calls.webviewPosts.slice(nAdd117).some(p => p.type === 'toast' && String(p.msg).includes('已添加自定义供应商')));
   const e117edit = errPosts().length;
@@ -1896,7 +1899,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   ok('S117 旧 spec 字符串兼容仍可用：逗号分隔 名称:上下文k:思考:最大输出 正常解析入数组', !!lc117 && lc117.models.length === 2 && lc117.models[0].name === 'l1' && lc117.models[0].contextK === 128 && lc117.models[0].thinking === 'low' && lc117.models[0].maxOutput === 16000 && lc117.timeoutMs === 60000);
 
 
-  // ============ v0.12.1：去状态栏 ⚡ + SSH 与 GitHub/Gitee 三主按钮 + 设置账户 + Gitee 远程/克隆 ============
+  // ============ v0.12.2：去状态栏 ⚡ + SSH 与 GitHub/Gitee 三主按钮 + 设置账户 + Gitee 远程/克隆 ============
 
   // S118 状态栏仅 4 个文件桥图标、无 aiBar；AI 面板入口仍在设置菜单/命令
   const fbCmds118 = new Set(['termuxFileBridge.syncNow', 'termuxFileBridge.openSettings', 'termuxFileBridge.openGitPanel', 'termuxFileBridge.openFolderPicker']);
@@ -2121,14 +2124,14 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
     && extSrc03.includes("isGiteeSshUrl(s.remote.url)") && extSrc03.includes('SSH 身份（') && extSrc03.includes("isGiteeSshUrl") && extSrc03.includes('gitTestHint'));
 
 
-  // ============ v0.12.1：⚙ 设置独立页面 + 改动弹确认 + syncOnStartup + 设置/快捷菜单去 AI 入口 ============
+  // ============ v0.12.2：⚙ 设置独立页面 + 改动弹确认 + syncOnStartup + 设置/快捷菜单去 AI 入口 ============
 
   // S123 package.json / 启动逻辑 / 设置 QuickPick 废弃静态
   const extSrc04 = read(path.join(__dirname, 'extension.js'));
   const pkg04 = JSON.parse(read(path.join(__dirname, 'package.json')));
   const prop04 = pkg04.contributes.configuration.properties['termuxFileBridge.syncOnStartup'];
-  ok('S123 package.json 新增 syncOnStartup setting（boolean 默认 true，说明含开/关行为）及版本 0.12.1',
-    pkg04.version === '0.12.1' && !!prop04 && prop04.type === 'boolean' && prop04.default === true
+  ok('S123 package.json 新增 syncOnStartup setting（boolean 默认 true，说明含开/关行为）及版本 0.12.2',
+    pkg04.version === '0.12.2' && !!prop04 && prop04.type === 'boolean' && prop04.default === true
     && prop04.description.includes('进入 VS Code') && prop04.description.includes('自动校验') && prop04.description.includes('关闭 false'));
   const startIdx04 = extSrc04.indexOf('function startupAutoValidate()');
   const startBody04 = extSrc04.slice(startIdx04, extSrc04.indexOf('function emitProgress', startIdx04));
@@ -2146,12 +2149,12 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
     && !extSrc04.includes("'AI 模型切换 · Claude Code'")
     && !extSrc04.includes("'AI 一键切换（选应用→供应商→模型）'"));
 
-  // S124 打开设置页面：v0.12.1 精简 UI 的 HTML 结构/文案/自绘确认弹层/取消不写静态
+  // S124 打开设置页面：v0.12.2 精简 UI 的 HTML 结构/文案/自绘确认弹层/取消不写静态
   await cmd('termuxFileBridge.openSettings');
   const sp04 = calls.panels.filter(p => p.id === 'termuxFileBridgeSettings').pop();
   const htmlSet04 = sp04 ? sp04.webview.html : '';
-  ok('S124 设置页面标题含版本 v0.12.1，四区块（同步 / 工作区与目录 / 其他 / AI 模型切换）无编号，单实例面板标题 v0.12.1',
-    !!sp04 && sp04.title === '文件桥·设置 · v0.12.1' && htmlSet04.includes('⚙ 文件桥·设置 · v0.12.1')
+  ok('S124 设置页面标题含版本 v0.12.2，四区块（同步 / 工作区与目录 / 其他 / AI 模型切换）无编号，单实例面板标题 v0.12.2',
+    !!sp04 && sp04.title === '文件桥·设置 · v0.12.2' && htmlSet04.includes('⚙ 文件桥·设置 · v0.12.2')
     && ['<h3>同步</h3>','<h3>工作区与目录</h3>','<h3>其他</h3>','<h3>AI 模型切换</h3>'].every(x => htmlSet04.includes(x))
     && htmlSet04.indexOf('<h3>同步</h3>') < htmlSet04.indexOf('<h3>工作区与目录</h3>') && htmlSet04.indexOf('<h3>工作区与目录</h3>') < htmlSet04.indexOf('<h3>其他</h3>') && htmlSet04.indexOf('<h3>其他</h3>') < htmlSet04.indexOf('<h3>AI 模型切换</h3>')
     && !['A. 同步','B. 工作区与目录','C. 其他'].some(x => htmlSet04.includes(x))
@@ -2202,7 +2205,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   await sp04._msgCb({ type: 'ready' });
   const st04 = lastPost('settingsState').state;
   ok('S125 设置面板 ready 回传完整状态字段（version/syncOnStartup/twoWay/autoSync/路径/模式/冲突/版本）',
-    st04.version === '0.12.1' && st04.syncOnStartup === true && st04.twoWay === true && st04.autoSync === false
+    st04.version === '0.12.2' && st04.syncOnStartup === true && st04.twoWay === true && st04.autoSync === false
     && typeof st04.wsRootShort === 'string' && st04.wsRootShort.length > 0 && typeof st04.currentWorkspace === 'string'
     && typeof st04.mirrorShort === 'string' && st04.mirrorShort.includes('CodeMirror') && typeof st04.mirrorBaseShort === 'string'
     && typeof st04.directShort === 'string' && st04.directShort.includes('Code')
@@ -2339,7 +2342,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
     TX.getLastResult() && TX.getLastResult() !== rBeforeManual127 && TX.getLastResult().trigger === 'manual' && TX.getLastResult().ok !== false);
   configStore['syncOnStartup'] = true;
 
-  // ============ v0.12.1：移除内置代理 + 旧版残留清理 + AI 摘要 / 设置页与 AI 面板双向跳转 ============
+  // ============ v0.12.2：移除内置代理 + 旧版残留清理 + AI 摘要 / 设置页与 AI 面板双向跳转 ============
   const T12 = ext._test;
   const { spawn } = require('child_process');
   const pkg12 = JSON.parse(read(path.join(__dirname, 'package.json')));
@@ -2348,22 +2351,22 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   const extSrc12 = read(path.join(__dirname, 'extension.js'));
 
   // S128 版本 / 文档 / 打包脚本 / 关键字清零
-  ok('S128 版本 0.12.1：package.json / README / build_vsix.py / 扩展源码同步，命令仍 19 条、配置 12 项', pkg12.version === '0.12.1' && rd12.startsWith('# Termux 文件桥（termux-file-bridge）v0.12.1') && rd12.includes('termux-file-bridge-0.12.1.vsix') && bv12.includes('termux-file-bridge-0.12.1.vsix') && bv12.includes('Version="0.12.1"') && pkg12.description.includes('v0.12.1') && extSrc12.includes('v0.12.1') && pkg12.contributes.commands.length === 19 && Object.keys(pkg12.contributes.configuration.properties).length === 12);
+  ok('S128 版本 0.12.2：package.json / README / build_vsix.py / 扩展源码同步，命令仍 19 条、配置 12 项', pkg12.version === '0.12.2' && rd12.startsWith('# Termux 文件桥（termux-file-bridge）v0.12.2') && rd12.includes('termux-file-bridge-0.12.2.vsix') && bv12.includes('termux-file-bridge-0.12.2.vsix') && bv12.includes('Version="0.12.2"') && pkg12.description.includes('v0.12.2') && extSrc12.includes('v0.12.2') && pkg12.contributes.commands.length === 19 && Object.keys(pkg12.contributes.configuration.properties).length === 12);
   ok('S128 package.json 无代理命令/配置项/描述（syncOnStartup 仍默认 true，AI 命令保留）', !JSON.stringify(pkg12).match(/\b(proxy|mihomo|clash|subscription)\b|订阅|节点|延迟|7890|9090/i) && pkg12.contributes.configuration.properties['termuxFileBridge.syncOnStartup'].default === true && ['termuxFileBridge.openAiPanel', 'termuxFileBridge.quickSwitchAi', 'termuxFileBridge.openSettings'].every(c => pkg12.contributes.commands.some(x => x.command === c)));
-  ok('S128 README v0.12.1：保留 v0.12.0 移除代理/旧版清理/AI 摘要/「← 设置」记录并新增 v0.12.1 UI 精简章节，已知局限 v0.12.1，无代理关键字', rd12.includes('零点零零六、v0.12.0') && rd12.includes('零点零零七、v0.12.1') && rd12.includes('旧版残留清理') && rd12.includes('已移除旧版代理设置') && rd12.includes('← 设置') && rd12.includes('已知局限（v0.12.1）') && rd12.includes('自绘 switch') && rd12.includes('当前：供应商 · 模型') && !rd12.includes('零点零零五、v0.12.1') && !rd12.includes('D. 代理（Clash 订阅）') && !rd12.match(/\b(proxy|mihomo|clash|subscription)\b|7890|9090/i));
+  ok('S128 README v0.12.2：保留 v0.12.0 移除代理/旧版清理/AI 摘要/「← 设置」记录并新增 v0.12.2 UI 精简章节，已知局限 v0.12.2，无代理关键字', rd12.includes('零点零零六、v0.12.0') && rd12.includes('零点零零七、v0.12.1') && rd12.includes('旧版残留清理') && rd12.includes('已移除旧版代理设置') && rd12.includes('← 设置') && rd12.includes('已知局限（v0.12.2）') && rd12.includes('自绘 switch') && rd12.includes('当前：供应商 · 模型') && !rd12.includes('零点零零五、v0.12.2') && !rd12.includes('D. 代理（Clash 订阅）') && !rd12.match(/\b(proxy|mihomo|clash|subscription)\b|7890|9090/i));
   const legacyCutStart = extSrc12.indexOf('// v0.12.0：旧版代理残留一次性清理');
   const legacyCutEnd = extSrc12.indexOf('// ============================================================\n// v0.10.4：⚙ 设置页面', legacyCutStart);
   const extClean12 = (legacyCutStart >= 0 && legacyCutEnd > legacyCutStart ? extSrc12.slice(0, legacyCutStart) + extSrc12.slice(legacyCutEnd) : extSrc12)
     .replace(/claude-code-proxy/g, '')
     .split('\n').filter(l => !/LEGACY_PROXY|LegacyProxy|legacyProxy|cleanupLegacyProxy|旧版代理|旧版残留|已移除旧版代理设置/.test(l)).join('\n');
   ok('S128 扩展源码代理/内核/订阅/端口关键字清零（仅旧版清理迁移段与既有厂商端点除外），showInputBox 仍 0 处', !extClean12.match(/\b(proxy|mihomo|clash|subscription)\b|订阅|节点|延迟|7890|9090/i) && !extSrc12.includes('showInputBox') && !extSrc12.includes('MIHOMO_') && !extSrc12.includes('PROXY_PORT'));
-  ok('S128 build_vsix.py v0.12.1 描述含 UI 精简 + 保留 v0.12.0 移除代理/旧版清理/AI 摘要，不再出现旧代理内核/端口描述', bv12.includes('Version="0.12.1"') && bv12.includes('v0.12.1 ⚙ 设置页 UI 精简与视觉优化') && bv12.includes('v0.12.0 移除内置代理与设置页代理区块') && bv12.includes('旧版代理残留清理') && bv12.includes('当前供应商 / 当前模型') && bv12.includes('← 设置') && bv12.includes('整卡可点卡片') && !bv12.match(/\b(mihomo|clash|subscription)\b|7890|9090/i));
+  ok('S128 build_vsix.py v0.12.2 描述含 UI 精简 + 保留 v0.12.0 移除代理/旧版清理/AI 摘要，不再出现旧代理内核/端口描述', bv12.includes('Version="0.12.2"') && bv12.includes('v0.12.1 ⚙ 设置页 UI 精简与视觉优化') && bv12.includes('v0.12.0 移除内置代理与设置页代理区块') && bv12.includes('旧版代理残留清理') && bv12.includes('当前供应商 / 当前模型') && bv12.includes('← 设置') && bv12.includes('整卡可点卡片') && !bv12.match(/\b(mihomo|clash|subscription)\b|7890|9090/i));
 
   // S129 设置页 HTML：四区块顺序 / 无代理残留 / AI 4 入口摘要 / 页面跳转 / 自绘弹层 / 脚本可解析
   await cmd('termuxFileBridge.openSettings');
   let sp12 = calls.panels.filter(p => p.id === 'termuxFileBridgeSettings').pop();
   let h12 = sp12 ? sp12.webview.html : '';
-  ok('S129 设置页 v0.12.1：标题含版本 + 同步 / 工作区与目录 / 其他 / AI 模型切换 四区块顺序（无 A./B./C. 编号，无 #note / #setFoot / #setVer）', !!sp12 && sp12.title === '文件桥·设置 · v0.12.1' && h12.includes('⚙ 文件桥·设置 · v0.12.1') && !h12.includes('文件桥 · v0.12.1</div>') && h12.includes('<h3>同步</h3>') && h12.includes('<h3>工作区与目录</h3>') && h12.includes('<h3>其他</h3>') && h12.includes('<h3>AI 模型切换</h3>') && h12.indexOf('<h3>同步</h3>') < h12.indexOf('<h3>工作区与目录</h3>') && h12.indexOf('<h3>工作区与目录</h3>') < h12.indexOf('<h3>其他</h3>') && h12.indexOf('<h3>其他</h3>') < h12.indexOf('<h3>AI 模型切换</h3>') && !h12.includes('A. 同步') && !h12.includes('B. 工作区与目录') && !h12.includes('C. 其他') && !h12.includes('D. ') && !h12.includes('E. 其他') && !h12.includes('id="note"') && !h12.includes('id="setFoot"') && !h12.includes('id="setVer"'));
+  ok('S129 设置页 v0.12.2：标题含版本 + 同步 / 工作区与目录 / 其他 / AI 模型切换 四区块顺序（无 A./B./C. 编号，无 #note / #setFoot / #setVer）', !!sp12 && sp12.title === '文件桥·设置 · v0.12.2' && h12.includes('⚙ 文件桥·设置 · v0.12.2') && !h12.includes('文件桥 · v0.12.2</div>') && h12.includes('<h3>同步</h3>') && h12.includes('<h3>工作区与目录</h3>') && h12.includes('<h3>其他</h3>') && h12.includes('<h3>AI 模型切换</h3>') && h12.indexOf('<h3>同步</h3>') < h12.indexOf('<h3>工作区与目录</h3>') && h12.indexOf('<h3>工作区与目录</h3>') < h12.indexOf('<h3>其他</h3>') && h12.indexOf('<h3>其他</h3>') < h12.indexOf('<h3>AI 模型切换</h3>') && !h12.includes('A. 同步') && !h12.includes('B. 工作区与目录') && !h12.includes('C. 其他') && !h12.includes('D. ') && !h12.includes('E. 其他') && !h12.includes('id="note"') && !h12.includes('id="setFoot"') && !h12.includes('id="setVer"'));
   ok('S129 设置页彻底移除代理区块/控件/文案/脚本（含 proxy/mihomo/clash/7890/9090/代理 字样）', !['secProxy', 'bProxy', 'vProxy', 'tProxyEnabled', 'setProxyTestInfo', 'ovOpenPick', 'proxyBusy', 'setProxyEnabled', 'bProxySub', 'bProxyNode', 'D. 代理'].some(x => h12.includes(x)) && !/proxy|mihomo|clash|7890|9090|代理/i.test(h12));
   ok('S129 AI 模型切换区块：4 个整卡入口（bAi* id 保留、应用名 + 摘要 + 打开 ›），摘要占位「未配置」，跳转消息非 QuickPick', ['id="secAi"', 'id="vAiClaude"', 'id="vAiCodex"', 'id="vAiGemini"', 'id="vAiQuick"', 'id="bAiClaude"', 'id="bAiCodex"', 'id="bAiGemini"', 'id="bAiQuick"', 'class="aiCard"', '>打开 ›</span>', '>未配置</span>', '当前标签：未配置', "type: 'openAi', tab: 'claude'", "type: 'openAi', tab: 'codex'", "type: 'openAi', tab: 'gemini'", "type: 'openAi', tab: 'quick'"].every(x => h12.includes(x)) && !h12.includes("openAi: 'quickSwitch") && !h12.includes('每个入口显示当前供应商 / 当前模型') && !h12.includes('不再弹出 QuickPick 选单') && (h12.match(/id="bAiClaude"/g) || []).length === 1 && (h12.match(/id="bAiQuick"/g) || []).length === 1);
   ok('S129 设置页回归：sync 开关 / 目录修改 / 自绘确认弹层 / 消息脚本齐全，脚本与 AI 面板脚本语法均可解析', (() => {
@@ -2371,7 +2374,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
     return jsOk(h12) && jsOk(T12.aiHtml('vscode-webview://test')) && ['bindToggle(', 'paintChoices()', "ovOpenF(title, hint, [], () => { api.postMessage({ type: 'setConfig', key: key, value: next }); });", "type: 'setPath'", "type: 'syncNow'", 'bOpenFolderMgr', 'bOpenManager', 'bOpenGit', 'bOpenSettingsUi', "$('ovCancel').onclick = ovClose", 'compositionend', 'bModWs', 'bModMirror', 'bModDirect'].every(x => h12.includes(x));
   })());
   const aiHtmlBack12 = T12.aiHtml('vscode-webview://test');
-  ok('S129 AI 面板页头保留「← 设置」按钮并绑定 openSettings 消息，标题 v0.12.1，说明长句已轻度精简', aiHtmlBack12.includes('id="bABack"') && aiHtmlBack12.includes('← 设置') && aiHtmlBack12.includes("type: 'openSettings'") && aiHtmlBack12.includes('⚡ AI 模型切换 · v0.12.1') && aiHtmlBack12.indexOf('id="bABack"') < aiHtmlBack12.indexOf('class="title"') && aiHtmlBack12.includes("当前应用：' + s.appLabel + ' · 配置：' + s.file") && !aiHtmlBack12.includes('cc-switch 直连机制') && !aiHtmlBack12.includes('点模型芯片即切换') && aiHtmlBack12.includes('id="bAAdd"') && aiHtmlBack12.includes('id="bARestore"') && aiHtmlBack12.includes('id="bARefresh"'));
+  ok('S129 AI 面板页头保留「← 设置」按钮并绑定 openSettings 消息，标题 v0.12.2，说明长句已轻度精简', aiHtmlBack12.includes('id="bABack"') && aiHtmlBack12.includes('← 设置') && aiHtmlBack12.includes("type: 'openSettings'") && aiHtmlBack12.includes('⚡ AI 模型切换 · v0.12.2') && aiHtmlBack12.indexOf('id="bABack"') < aiHtmlBack12.indexOf('class="title"') && aiHtmlBack12.includes("当前应用：' + s.appLabel + ' · 配置：' + s.file") && !aiHtmlBack12.includes('cc-switch 直连机制') && !aiHtmlBack12.includes('点模型芯片即切换') && aiHtmlBack12.includes('id="bAAdd"') && aiHtmlBack12.includes('id="bARestore"') && aiHtmlBack12.includes('id="bARefresh"'));
 
   // S130 AI 摘要读取真实配置 + 未配置回退 + settingsState 不泄露密钥
   const claudeFile12 = path.join(HOME, '.claude', 'settings.json');
@@ -2410,7 +2413,7 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   let nBack12 = calls.webviewPosts.length;
   await aiP12._msgCb({ type: 'openSettings' });
   const spNew12 = calls.panels.filter(p => p.id === 'termuxFileBridgeSettings').pop();
-  ok('S131 AI 面板点「← 设置」→ 新建设置面板（v0.12.1）并回传最新 settingsState', calls.panels.length === panelsBeforeBack12 + 1 && !!spNew12 && spNew12 !== sp12 && spNew12.title === '文件桥·设置 · v0.12.1' && calls.webviewPosts.slice(nBack12).some(p => p.type === 'settingsState' && p.state.ai && p.state.ai.claude));
+  ok('S131 AI 面板点「← 设置」→ 新建设置面板（v0.12.2）并回传最新 settingsState', calls.panels.length === panelsBeforeBack12 + 1 && !!spNew12 && spNew12 !== sp12 && spNew12.title === '文件桥·设置 · v0.12.2' && calls.webviewPosts.slice(nBack12).some(p => p.type === 'settingsState' && p.state.ai && p.state.ai.claude));
   const revBack12 = calls.reveals; nBack12 = calls.webviewPosts.length;
   await aiP12._msgCb({ type: 'openSettings' });
   ok('S131 设置面板已存在时「← 设置」只 reveal + 刷新，不新建面板', calls.reveals > revBack12 && calls.panels.length === panelsBeforeBack12 + 1 && calls.webviewPosts.slice(nBack12).some(p => p.type === 'settingsState'));
@@ -2522,14 +2525,276 @@ function ok(name, cond) { assert.ok(cond, name); passed++; console.log('PASS ' +
   fs.rmSync(path.join(HOME, '.termux-file-bridge', 'bin'), { recursive: true, force: true });
   configStore['syncOnStartup'] = true;
 
-  // ============ v0.12.1：⚙ 设置页 UI 精简与视觉优化 ============
-  ok('S134 设置页 v0.12.1：冗余说明/编号/内部键名清理干净，旧 CSS 选择器与旧文案无残留', !['id="note"','setFoot','setVer','setItemTxt small b','.aiEntry{','.aiEntry .setBtn','.setItem input[type=checkbox]{width:24px','查看同步记录/进度','打开工作区管理','打开手机文件管理面板','打开 Git 仓库面板','在 VS Code 设置页查看全部文件桥设置'].some(x => h12.includes(x))
+  // ============ v0.12.2：⚙ 设置页 UI 精简与视觉优化 ============
+  ok('S134 设置页 v0.12.2：冗余说明/编号/内部键名清理干净，旧 CSS 选择器与旧文案无残留', !['id="note"','setFoot','setVer','setItemTxt small b','.aiEntry{','.aiEntry .setBtn','.setItem input[type=checkbox]{width:24px','查看同步记录/进度','打开工作区管理','打开手机文件管理面板','打开 Git 仓库面板','在 VS Code 设置页查看全部文件桥设置'].some(x => h12.includes(x))
     && !/（twoWay）|（autoSync|（syncOnStartup）|（autoOpenWorkspace）|（appendProjectName）|（conflictPolicy）|（mode）/.test(h12)
     && !h12.includes('每一处改动都会先弹出确认框') && !h12.includes('每个入口显示当前供应商 / 当前模型') && !h12.includes('Claude Code / Codex / Gemini CLI 直接打开 AI 面板对应标签'));
-  ok('S134 设置页 v0.12.1：自绘 switch / 卡片式胶囊单选 / AI 整卡 / 圆角 10px / 按钮 ≥40px / 窄屏媒体查询 / 明暗主题变量齐全', h12.includes('.setItem input[type=checkbox]{-webkit-appearance:none;appearance:none;width:44px;height:26px') && h12.includes('.setItem input[type=checkbox]:checked::after{transform:translateX(18px)') && h12.includes('.setRadios{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr))') && h12.includes('.setRadios{grid-template-columns:1fr}') && h12.includes('.setRadio.on{') && h12.includes('paintChoices()') && h12.includes('.aiCard{') && h12.includes('@media (max-width:420px)') && h12.includes('border-radius:10px') && h12.includes('min-height:40px') && h12.includes('min-height:42px') && h12.includes('var(--vscode-'));
-  ok('S134 设置页 v0.12.1：保留全部功能 id、4 个 AI 跳转消息与确认弹框回调，无原生 showInputBox', ['tTwoWay','tAutoSync','tSyncOnStartup','tAutoOpenWorkspace','tAppendProjectName','conflictPolicy','mode','bSetSyncNow','bSetSyncPanel','bModWs','bModMirror','bModDirect','vWsRoot','vMirrorRoot','vDirectRoot','vModeEff','bOpenFolderMgr','bOpenManager','bOpenGit','bOpenSettingsUi','bAiClaude','bAiCodex','bAiGemini','bAiQuick','vAiClaude','vAiCodex','vAiGemini','vAiQuick'].every(id => h12.includes(id))
+  ok('S134 设置页 v0.12.2：自绘 switch / 卡片式胶囊单选 / AI 整卡 / 圆角 10px / 按钮 ≥40px / 窄屏媒体查询 / 明暗主题变量齐全', h12.includes('.setItem input[type=checkbox]{-webkit-appearance:none;appearance:none;width:44px;height:26px') && h12.includes('.setItem input[type=checkbox]:checked::after{transform:translateX(18px)') && h12.includes('.setRadios{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr))') && h12.includes('.setRadios{grid-template-columns:1fr}') && h12.includes('.setRadio.on{') && h12.includes('paintChoices()') && h12.includes('.aiCard{') && h12.includes('@media (max-width:420px)') && h12.includes('border-radius:10px') && h12.includes('min-height:40px') && h12.includes('min-height:42px') && h12.includes('var(--vscode-'));
+  ok('S134 设置页 v0.12.2：保留全部功能 id、4 个 AI 跳转消息与确认弹框回调，无原生 showInputBox', ['tTwoWay','tAutoSync','tSyncOnStartup','tAutoOpenWorkspace','tAppendProjectName','conflictPolicy','mode','bSetSyncNow','bSetSyncPanel','bModWs','bModMirror','bModDirect','vWsRoot','vMirrorRoot','vDirectRoot','vModeEff','bOpenFolderMgr','bOpenManager','bOpenGit','bOpenSettingsUi','bAiClaude','bAiCodex','bAiGemini','bAiQuick','vAiClaude','vAiCodex','vAiGemini','vAiQuick'].every(id => h12.includes(id))
     && ['openSyncPanel','openFolder','openManager','openGit','openSettingsUi','syncNow',"type: 'setPath'", "type: 'openAi'"].every(x => h12.includes(x)) && !extSrc12.includes('showInputBox'));
   ok('S134 AI 面板说明长句精简为「当前应用 · 配置 · 生效方式 · 密钥仅存本机」，功能按钮/表单/标签与布局结构不变', aiHtmlBack12.includes("当前应用：' + s.appLabel + ' · 配置：' + s.file + (s.file2 ? ' + ' + s.file2 : '') + (s.activation ? ' · ' + s.activation : '') + ' · 密钥仅存本机'") && !aiHtmlBack12.includes('cc-switch 直连机制') && !aiHtmlBack12.includes('点模型芯片即切换') && ['id="bABack"','id="bARefresh"','id="bAAdd"','id="bARestore"','id="tabs"','id="cards"','id="note"'].every(x => aiHtmlBack12.includes(x)));
+
+  // ============ v0.12.2：AI 模型切换面板审计修复（测连通 / 思考强度 / 自定义模型） ============
+  const T122 = ext._test;
+  const extSrc122 = fs.readFileSync(path.join(__dirname, 'extension.js'), 'utf8');
+
+  // S135 官方态统一：Claude anthropic 预设 official:true，无密钥 apply 允许；官方测连通提示统一
+  await sendTo('termuxFileBridgeAi', { type: 'app', app: 'claude' });
+  let as135 = lastPost('aiState');
+  const anth135 = as135.providers.find(p => p.id === 'anthropic');
+  ok('S135 Claude anthropic 预设标记 official:true（界面显示官方登录态），无需密钥即可 apply',
+    !!anth135 && anth135.official === true);
+  const errBefore135 = errPosts().length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'claude', id: 'anthropic', model: 'claude-sonnet-4-5' });
+  const sj135 = JSON.parse(read(path.join(HOME, '.claude', 'settings.json')));
+  ok('S135 官方 Claude 无密钥 apply 成功并写入配置（不再被「请先为...设置密钥」拦截）',
+    errPosts().length === errBefore135 && sj135.env.ANTHROPIC_MODEL === 'claude-sonnet-4-5' && sj135.env.ANTHROPIC_BASE_URL === 'https://api.anthropic.com');
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'test', app: 'claude', id: 'anthropic', model: 'claude-sonnet-4-5' });
+  const conn135 = lastPost('conn', p => p.id === 'anthropic');
+  ok('S135 官方 Claude 测连通提示官方登录态（非「未设置密钥」），并不发网络请求',
+    !!conn135 && conn135.ok === false && conn135.model === 'claude-sonnet-4-5' && conn135.msg.includes('官方登录态无需 API 端点') && conn135.msg.includes('直接运行 claude'));
+  const offCodex135 = await T122.aiTest('codex', { official: true, base: '' }, '', 'gpt-5.6-sol');
+  const offGem135 = await T122.aiTest('gemini', { official: true, base: '' }, '', 'gemini-3.8-flash');
+  ok('S135 Codex / Gemini 官方态测连通提示统一且无网络请求',
+    offCodex135.ok === false && offCodex135.msg.includes('官方登录态无需 API 端点') && offCodex135.msg.includes('codex')
+    && offGem135.ok === false && offGem135.msg.includes('官方 OAuth 登录态无需 API 端点') && offGem135.msg.includes('gemini'));
+
+  // S136 真实请求级测试：本地 mock HTTP server（Claude POST /v1/messages、Codex /models、Gemini /v1beta/models）
+  const httpMod = require('http');
+  const seen136 = [];
+  const mockSrv136 = httpMod.createServer((req, res) => {
+    let body = ''; req.on('data', c => { body += c; });
+    req.on('end', () => {
+      seen136.push({ method: req.method, url: req.url, headers: req.headers, body });
+      const sendJson = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
+      if (req.url.endsWith('/v1/messages')) {
+        if (req.url.startsWith('/missing/')) return sendJson(404, { type: 'error', error: { type: 'not_found_error', message: 'model not found: chosen-model' } });
+        if (req.headers['x-api-key'] !== 'sk-ok') return sendJson(401, { type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } });
+        let j = {}; try { j = JSON.parse(body || '{}'); } catch (e) {}
+        if (!(Number(j.max_tokens) >= 16)) return sendJson(400, { type: 'error', error: { type: 'invalid_request_error', message: 'max_tokens: must be >= 16' } });
+        return sendJson(200, { id: 'msg_1', content: [{ type: 'text', text: 'pong' }] });
+      }
+      if (req.url === '/codex/models') {
+        if (req.headers.authorization !== 'Bearer sk-ok') return sendJson(401, { error: { message: 'bad codex key' } });
+        return sendJson(200, { data: [{ id: 'm' }] });
+      }
+      if (req.url === '/gemini/v1beta/models') {
+        if (req.headers['x-goog-api-key'] !== 'sk-ok') return sendJson(401, { error: { message: 'gemini key invalid' } });
+        return sendJson(200, { models: [] });
+      }
+      sendJson(404, { error: { message: 'no route' } });
+    });
+  });
+  await new Promise(r => mockSrv136.listen(0, '127.0.0.1', r));
+  mockSrv136.unref();
+  const port136 = mockSrv136.address().port;
+  const base136 = 'http://127.0.0.1:' + port136;
+  // Claude 200：payload 用更兼容的 max_tokens:16，model 为指定当前模型，headers 齐全
+  const rClaude136 = await T122.aiTest('claude', { base: base136 + '/anthropic' }, 'sk-ok', 'chosen-model');
+  const reqC136 = seen136.find(r => r.url === '/anthropic/v1/messages');
+  ok('S136 Claude 测连通：POST /v1/messages 携带当前模型与 max_tokens=16、headers 齐全，200 返回成功',
+    rClaude136.ok === true && !!reqC136 && reqC136.method === 'POST' && JSON.parse(reqC136.body).model === 'chosen-model' && JSON.parse(reqC136.body).max_tokens === 16
+    && reqC136.headers['x-api-key'] === 'sk-ok' && reqC136.headers.authorization === 'Bearer sk-ok' && reqC136.headers['anthropic-version'] === '2023-06-01' && reqC136.headers['content-type'].includes('application/json'));
+  // Claude 401：显示 HTTP 状态 + 服务端 JSON message（中文可读）
+  const rClaude401 = await T122.aiTest('claude', { base: base136 + '/anthropic' }, 'sk-bad', 'chosen-model');
+  ok('S136 Claude 401：显示「HTTP 401：invalid x-api-key」（解析服务端 message，不刷整段 JSON）',
+    rClaude401.ok === false && rClaude401.msg === 'HTTP 401：invalid x-api-key');
+  // Claude 404：错误信息含状态 + message
+  const rClaude404 = await T122.aiTest('claude', { base: base136 + '/missing' }, 'sk-ok', 'chosen-model');
+  ok('S136 Claude 404：显示 HTTP 404 + 服务端 message',
+    rClaude404.ok === false && rClaude404.msg.includes('HTTP 404') && rClaude404.msg.includes('model not found: chosen-model'));
+  // Codex GET /models 200 / 401
+  const rCodex136 = await T122.aiTest('codex', { base: base136 + '/codex', wireApi: 'responses' }, 'sk-ok', 'gpt-x');
+  const reqX136 = seen136.find(r => r.url === '/codex/models');
+  const rCodex401 = await T122.aiTest('codex', { base: base136 + '/codex', wireApi: 'responses' }, 'sk-bad', 'gpt-x');
+  ok('S136 Codex 测连通：GET <base>/models Bearer 鉴权；200 成功，401 显示「HTTP 401：bad codex key」',
+    rCodex136.ok === true && !!reqX136 && reqX136.method === 'GET' && reqX136.headers.authorization === 'Bearer sk-ok'
+    && rCodex401.ok === false && rCodex401.msg === 'HTTP 401：bad codex key');
+  // Gemini GET /v1beta/models 200 / 401
+  const rGem136 = await T122.aiTest('gemini', { base: base136 + '/gemini' }, 'sk-ok', 'gemini-3.8-flash');
+  const reqG136 = seen136.find(r => r.url === '/gemini/v1beta/models');
+  const rGem401 = await T122.aiTest('gemini', { base: base136 + '/gemini' }, 'sk-bad', 'gemini-3.8-flash');
+  ok('S136 Gemini 测连通：GET <base>/v1beta/models x-goog-api-key 鉴权；200 成功，401 显示「HTTP 401：gemini key invalid」',
+    rGem136.ok === true && !!reqG136 && reqG136.method === 'GET' && reqG136.headers['x-goog-api-key'] === 'sk-ok'
+    && rGem401.ok === false && rGem401.msg === 'HTTP 401：gemini key invalid');
+  ok('S136 网络/超时错误统一中文原因；超长错误 message 截断到 160 字',
+    T122.aiHttpErrText({ code: 'ETIMEDOUT', message: '请求超时（15 秒）' }).includes('超时')
+    && T122.aiHttpErrText({ code: 'ECONNREFUSED', message: 'connect ECONNREFUSED' }).includes('连接被拒绝')
+    && T122.aiHttpErrText({ code: 'ENOTFOUND', message: 'getaddrinfo ENOTFOUND' }).includes('域名解析失败')
+    && T122.aiHttpBodyMsg(JSON.stringify({ error: { message: 'x'.repeat(300) } })).endsWith('…')
+    && T122.aiHttpBodyMsg(JSON.stringify({ error: { message: 'x'.repeat(300) } })).length === 161
+    && T122.aiHttpBodyMsg('{"error":{"message":"ok"}}') === 'ok');
+  // 通过面板 op:test 走当前激活模型：新增 LocalMock（两个模型），激活第二个 qwen3:32b 后测连通应带当前模型而非首个
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'addCustom', app: 'claude', fields: { name: 'LocalMock', base: base136 + '/anthropic', timeoutMs: '60000', models: [
+    { name: 'first-model', contextK: 64, thinking: 'low', maxOutput: 8000 },
+    { name: 'qwen3:32b', contextK: 128, thinking: 'high', maxOutput: 16000 } ] } });
+  let as136 = lastPost('aiState');
+  const lm136 = as136.providers.find(p => p.name === 'LocalMock');
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'setKey', app: 'claude', id: lm136.id, key: 'sk-ok' });
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'claude', id: lm136.id, model: 'qwen3:32b' });
+  seen136.length = 0;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'test', app: 'claude', id: lm136.id, model: 'qwen3:32b' });
+  const conn136a = lastPost('conn', p => p.id === lm136.id);
+  const req136a = seen136.find(r => r.url === '/anthropic/v1/messages');
+  ok('S136 面板测连通按「当前激活模型」发请求：请求体 model=qwen3:32b（含冒号），conn 回包带 model 与 ms',
+    !!conn136a && conn136a.ok === true && conn136a.model === 'qwen3:32b' && typeof conn136a.ms === 'number' && typeof conn136a.ms === 'number'
+    && !!req136a && JSON.parse(req136a.body).model === 'qwen3:32b');
+  seen136.length = 0;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'test', app: 'claude', id: lm136.id });
+  const conn136b = lastPost('conn', p => p.id === lm136.id);
+  const req136b = seen136.find(r => r.url === '/anthropic/v1/messages');
+  ok('S136 后端兜底：op:test 未显式带 model 时自动取当前激活模型 qwen3:32b（而不是 models[0]）',
+    !!conn136b && conn136b.ok === true && conn136b.model === 'qwen3:32b' && !!req136b && JSON.parse(req136b.body).model === 'qwen3:32b');
+  ok('S136 前端测连通：显示「测试中…」并禁用按钮防重复点击；render 用 connState 保留结果/按 app:id 隔离',
+    htmlAi102.includes("bt.textContent = '测试中…'") && htmlAi102.includes("bt.disabled = true") && htmlAi102.includes("if (prev && prev.pending) return;")
+    && htmlAi102.includes('const connState = {};') && htmlAi102.includes("const cst = connState[ck] || null;") && htmlAi102.includes("conn.dataset.ckey = ck")
+    && htmlAi102.includes("测试模型：") && htmlAi102.includes("model: mdl") && htmlAi102.includes("const testModel = activeModel && pkModels.some(m => m.name === activeModel) ? activeModel : (pkModels[0] ? pkModels[0].name : '')"));
+  await new Promise(r => mockSrv136.close(r));
+
+  // S137 思考强度改为 AI 面板自绘单选弹层（无原生 QuickPick），预设 ov 与自定义 aiCustom 两条路径均生效/可清除/可回显
+  const thinkStart137 = extSrc122.indexOf("if (m.op === 'think')");
+  const thinkEnd137 = extSrc122.indexOf('function aiHtml(', thinkStart137);
+  const thinkBlock137 = extSrc122.slice(thinkStart137, thinkEnd137);
+  ok('S137 op:think 已移除 showQuickPick，改为前端自绘 choice 弹层（确认才写、取消不写），后端同时支持 ov 与 aiCustom 并回 ovClose',
+    !thinkBlock137.includes('showQuickPick') && thinkBlock137.includes('ks.cu') && thinkBlock137.includes("postAi({ type: 'ovClose' })")
+    && thinkBlock137.includes("['', 'off', 'low', 'medium', 'high']") && thinkBlock137.includes('thinkingOverride')
+    && htmlAi102.includes('function renderTabs') && htmlAi102.includes("bth.id = 'bThink-' + p.id")
+    && htmlAi102.includes("key: 'thinkingOverride', type: 'choice'")
+    && htmlAi102.includes("v: '', t: '跟随模型预设'") && htmlAi102.includes("v: 'off', t: '关'") && htmlAi102.includes("v: 'low', t: '低'") && htmlAi102.includes("v: 'medium', t: '中'") && htmlAi102.includes("v: 'high', t: '高'")
+    && htmlAi102.includes("if (f.type === 'choice')") && htmlAi102.includes("row.dataset.type = 'choice'") && htmlAi102.includes("const choiceName = 'ovc_' + f.key + '_' + (++mdlSeq);") && htmlAi102.includes("r.name = choiceName;") && htmlAi102.includes("choiceOpt") && htmlAi102.includes('.choiceOpt.on{')
+    && htmlAi102.includes("if (x.dataset.type === 'choice')")
+    && htmlAi102.includes("$('ovCancel').onclick = ovClose;")
+    && (extSrc122.match(/showQuickPick\(/g) || []).length === 5);
+  // 预设路径：deepseek 设 low 覆盖 -> apply deepseek-flash(off) 应写 4096/low；清除覆盖后回到模型自身 off
+  await sendTo('termuxFileBridgeAi', { type: 'app', app: 'claude' });
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'setKey', app: 'claude', id: 'deepseek', key: 'sk-test-deepseek-123456' });
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'think', app: 'claude', id: 'deepseek', value: 'low' });
+  let as137 = lastPost('aiState');
+  ok('S137 预设思考覆盖：op think low 写入并刷新状态（ovClose + state thinkingOverride=low）',
+    as137.providers.find(p => p.id === 'deepseek').thinkingOverride === 'low' && calls.webviewPosts.slice(-6).some(p => p.type === 'ovClose'));
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'claude', id: 'deepseek', model: 'deepseek-flash' });
+  const sj137 = JSON.parse(read(path.join(HOME, '.claude', 'settings.json')));
+  ok('S137 预设思考覆盖生效：deepseek-flash(off) + 覆盖 low => MAX_THINKING_TOKENS=4096 / EFFORT=low',
+    sj137.env.MAX_THINKING_TOKENS === '4096' && sj137.env.CLAUDE_CODE_EFFORT_LEVEL === 'low');
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'think', app: 'claude', id: 'deepseek', value: '' });
+  as137 = lastPost('aiState');
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'claude', id: 'deepseek', model: 'deepseek-flash' });
+  const sj137b = JSON.parse(read(path.join(HOME, '.claude', 'settings.json')));
+  ok('S137 清除覆盖「跟随模型预设」：state thinkingOverride 清空，apply 回到模型自身 off（MAX=0、无 EFFORT）',
+    as137.providers.find(p => p.id === 'deepseek').thinkingOverride === '' && sj137b.env.MAX_THINKING_TOKENS === '0' && sj137b.env.CLAUDE_CODE_EFFORT_LEVEL === undefined);
+  // 自定义路径：LocalMock 设 off 覆盖 -> apply first-model(low) 应 0；清除后回到 low(4096)
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'think', app: 'claude', id: lm136.id, value: 'off' });
+  as137 = lastPost('aiState');
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'claude', id: lm136.id, model: 'first-model' });
+  const sj137c = JSON.parse(read(path.join(HOME, '.claude', 'settings.json')));
+  ok('S137 自定义供应商思考覆盖：写入 aiCustom（而非只写 ov），apply first-model(low)+覆盖 off => MAX=0',
+    as137.providers.find(p => p.id === lm136.id).thinkingOverride === 'off' && as137.providers.find(p => p.id === lm136.id).custom === true
+    && sj137c.env.ANTHROPIC_MODEL === 'first-model' && sj137c.env.MAX_THINKING_TOKENS === '0');
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'think', app: 'claude', id: lm136.id, value: '' });
+  as137 = lastPost('aiState');
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'claude', id: lm136.id, model: 'first-model' });
+  const sj137d = JSON.parse(read(path.join(HOME, '.claude', 'settings.json')));
+  ok('S137 自定义清除覆盖：state thinkingOverride 清空，回到模型 thinking=low（MAX=4096 / EFFORT=low）',
+    as137.providers.find(p => p.id === lm136.id).thinkingOverride === '' && sj137d.env.MAX_THINKING_TOKENS === '4096' && sj137d.env.CLAUDE_CODE_EFFORT_LEVEL === 'low');
+  const errBefore137e = errPosts().length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'think', app: 'claude', id: lm136.id, value: 'ultra' });
+  ok('S137 非法思考强度取值被拒（error 且状态不变）',
+    errPosts().length === errBefore137e + 1 && String(lastPost('error').msg).includes('思考强度取值无效') && lastPost('aiState').providers.find(p => p.id === lm136.id).thinkingOverride === '');
+  const fsHint137 = AIF102.aiFields('claude', { name: 'H', base: 'https://h.example.com/anthropic', models: [{ name: 'm', contextK: 128, thinking: 'medium', maxOutput: 32000 }], timeoutMs: 600000, thinkingOverride: 'high' });
+  ok('S137 编辑弹层提示：存在供应商思考覆盖时，模型编辑器 hint 明确提示「会优先于单模型思考设置 / 可在卡片改回跟随模型预设」',
+    fsHint137.find(f => f.key === 'models').hint.includes('思考强度覆盖') && fsHint137.find(f => f.key === 'models').hint.includes('跟随模型预设'));
+  // 前端渲染/卡片 badge/按钮 id 静态断言
+  ok('S137 卡片显示覆盖 badge/模型 chip 标「（覆盖）」，测试/思考/编辑/删除/密钥按钮有稳定 id 且保留原协议',
+    htmlAi102.includes("el('span', 'badge', '思考覆盖:' + (TL[p.thinkingOverride] || p.thinkingOverride))")
+    && htmlAi102.includes("const ovTag = p.thinkingOverride ? '（覆盖）' : '';")
+    && ['bKey-', 'bTest-', 'bThink-', 'bEdit-', 'bDel-'].every(pre => htmlAi102.includes("id = '" + pre + "' + p.id") || htmlAi102.includes("id='" + pre + "'") || htmlAi102.includes("'" + pre + "' + p.id"))
+    && ['type: \'op\', op: \'apply\'', "op: 'setKey'", "op: 'test'", "op: 'edit'", "op: 'remove'"].every(x => htmlAi102.includes(x)));
+
+  // S138 自定义供应商/添加模型：base 新增留空 + placeholder；编辑回显；冒号模型名；Codex 字段；编辑保存后重开回显；maxOutput 0 归一化
+  const fieldsNew138 = AIF102.aiFields('claude', null);
+  const baseNew138 = fieldsNew138.find(f => f.key === 'base');
+  const nameNew138 = fieldsNew138.find(f => f.key === 'name');
+  const fieldsCodexNew138 = AIF102.aiFields('codex', null);
+  const baseCodexNew138 = fieldsCodexNew138.find(f => f.key === 'base');
+  const wire138 = fieldsCodexNew138.find(f => f.key === 'wireApi');
+  const to138 = fieldsCodexNew138.find(f => f.key === 'timeoutMs');
+  const fieldsEdit138 = AIF102.aiFields('claude', { name: 'E', base: 'https://real.example.com/anthropic', models: [{ name: 'qwen3:32b', contextK: 256, thinking: 'high', maxOutput: 64000 }], timeoutMs: 120000 });
+  ok('S138 新增自定义供应商 base URL 不再预填示例值：value 留空 + placeholder 占位（Claude/Codex）；编辑已有仍回显真实 base',
+    baseNew138.value === '' && baseNew138.placeholder.includes('https://api.example.com/anthropic')
+    && baseCodexNew138.value === '' && baseCodexNew138.placeholder.includes('https://api.example.com/v1')
+    && fieldsEdit138.find(f => f.key === 'base').value === 'https://real.example.com/anthropic'
+    && nameNew138.value === '' && !!nameNew138.placeholder
+    && wire138 && wire138.type === 'select' && wire138.options.includes('responses') && wire138.options.includes('chat') && wire138.value === 'responses'
+    && to138 && to138.type === 'select' && to138.value === '600000' && to138.options.some(o => o && o.v === '1200000')
+    && fieldsNew138.find(f => f.key === 'models').models.length === 1 && fieldsNew138.find(f => f.key === 'models').models[0].name === '');
+  ok('S138 模型卡片：默认 200k/中/32000、名称空；上下文/最大输出自定义、思考单选 .on 与 checked 同步、回车只跳下一字段不提交、删除按钮 type=button',
+    htmlAi102.includes("const AI_CTX_OPTS = [32, 64, 128, 200, 256, 512, 1000, 2000]")
+    && htmlAi102.includes('function focusNextModelField(cur){')
+    && htmlAi102.includes("if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); focusNextModelField(ni); }")
+    && htmlAi102.includes("if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); focusNextModelField(ci); }")
+    && htmlAi102.includes("if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); focusNextModelField(mi); }")
+    && htmlAi102.includes("if (t.closest && t.closest('.mdlCard')) { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); } return; }")
+    && htmlAi102.includes("const del = el('button', 'mdlDel', '删除该模型'); del.type = 'button';")
+    && htmlAi102.includes("add.type = 'button'")
+    && htmlAi102.includes("maxOutput: isFinite(rawOut) && rawOut > 0 ? rawOut : 32000")
+    && htmlAi102.includes("if ((d.thinking || 'medium') === o.v) { r.checked = true; lab.classList.add('on'); }")
+    && htmlAi102.includes("ni.value = d.name || ''") && htmlAi102.includes("ni.placeholder = '如 claude-sonnet-4-5 / qwen3:32b'")
+    && htmlAi102.includes("ctxIsCustom ? '__custom__' : String(d.contextK)") && htmlAi102.includes('ctxCustom') && htmlAi102.includes('maxCustom'));
+  // 编辑自定义供应商后回显 + 停留在 aiCustom；应用新参数生效
+  await sendTo('termuxFileBridgeAi', { type: 'app', app: 'claude' });
+  const errBefore138 = errPosts().length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'edit', app: 'claude', id: lm136.id, fields: { name: 'LocalMock2', base: base136 + '/anthropic', models: [{ name: 'qwen3:32b', contextK: 300, thinking: 'high', maxOutput: 128000 }, { name: 'deepseek-r1:free', contextK: 64, thinking: 'off', maxOutput: 8000 }], timeoutMs: '120000' } });
+  const as138 = lastPost('aiState');
+  const lm138 = as138.providers.find(p => p.id === lm136.id);
+  const reopen138 = AIF102.aiFields('claude', lm138);
+  ok('S138 自定义供应商编辑保存后：停留在 aiCustom（custom=true/不在预设）、字段重开完整回显（名称/冒号模型/300k/high/128000/超时 120000）',
+    errPosts().length === errBefore138 && !!lm138 && lm138.custom === true && lm138.name === 'LocalMock2'
+    && JSON.stringify(lm138.models) === JSON.stringify([{ name: 'qwen3:32b', contextK: 300, thinking: 'high', maxOutput: 128000 }, { name: 'deepseek-r1:free', contextK: 64, thinking: 'off', maxOutput: 8000 }])
+    && lm138.timeoutMs === 120000 && as138.providers.filter(p => p.name === 'LocalMock2').length === 1
+    && reopen138.find(f => f.key === 'name').value === 'LocalMock2' && reopen138.find(f => f.key === 'base').value === base136 + '/anthropic'
+    && reopen138.find(f => f.key === 'models').models.length === 2 && reopen138.find(f => f.key === 'models').models[0].name === 'qwen3:32b'
+    && reopen138.find(f => f.key === 'models').models[0].contextK === 300 && reopen138.find(f => f.key === 'models').models[0].thinking === 'high' && reopen138.find(f => f.key === 'models').models[0].maxOutput === 128000
+    && reopen138.find(f => f.key === 'models').models[1].name === 'deepseek-r1:free'
+    && reopen138.find(f => f.key === 'timeoutMs').value === '120000');
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'apply', app: 'claude', id: lm136.id, model: 'qwen3:32b' });
+  const sj138 = JSON.parse(read(path.join(HOME, '.claude', 'settings.json')));
+  ok('S138 编辑后的自定义供应商 apply 正确写 Claude 配置：base 为新值、上下文 300*1024=307200、输出 128000、思考 high=31999、超时 120000',
+    sj138.env.ANTHROPIC_BASE_URL === base136 + '/anthropic' && sj138.env.ANTHROPIC_MODEL === 'qwen3:32b'
+    && sj138.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS === '307200' && sj138.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS === '128000'
+    && sj138.env.MAX_THINKING_TOKENS === '31999' && sj138.env.CLAUDE_CODE_EFFORT_LEVEL === 'high' && sj138.env.API_TIMEOUT_MS === '120000');
+  // Codex 预设（maxOutput:0）编辑：aiFields 归一化 32000，直接保存不再因 maxOutput<=0 报错；wireApi / timeout 带入
+  await sendTo('termuxFileBridgeAi', { type: 'app', app: 'codex' });
+  let as138c = lastPost('aiState');
+  const cOpen138 = as138c.providers.find(p => p.id === 'openai') || as138c.providers.find(p => p.official);
+  const cFs138 = AIF102.aiFields('codex', cOpen138);
+  const cModels138 = cFs138.find(f => f.key === 'models');
+  const errN138c = errPosts().length;
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'edit', app: 'codex', id: cOpen138.id, fields: { name: cOpen138.name, base: cOpen138.base || '', wireApi: cOpen138.wireApi || 'responses', models: cModels138.models, timeoutMs: String(cOpen138.timeoutMs || 600000) } });
+  const cBack138 = lastPost('aiState').providers.find(p => p.id === cOpen138.id);
+  ok('S138 Codex 预设编辑：aiFields 把 maxOutput=0 归一化为 32000，直接保存成功不报「最大输出需为大于 0 的数字」；wire_api/超时正常带入',
+    !!cOpen138 && cOpen138.official === true && cOpen138.wireApi === 'responses' && cOpen138.timeoutMs === 600000
+    && cModels138.models.every(m => m.maxOutput === 32000)
+    && cFs138.find(f => f.key === 'wireApi').value === 'responses' && cFs138.find(f => f.key === 'timeoutMs').value === '600000'
+    && errPosts().length === errN138c && !!cBack138 && cBack138.models.every(m => m.maxOutput === 32000));
+  // 自定义 Codex 供应商：wire_api=chat 保存后回显，编辑停留 aiCustom；超时下拉值保留
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'addCustom', app: 'codex', fields: { name: 'CodexMock', base: 'https://codex-mock.example/v1', wireApi: 'chat', models: [{ name: 'qwen3:32b', contextK: 128, thinking: 'medium', maxOutput: 32000 }], timeoutMs: '300000' } });
+  const cx138 = lastPost('aiState').providers.find(p => p.name === 'CodexMock');
+  const cxFs138 = AIF102.aiFields('codex', cx138);
+  ok('S138 自定义 Codex 供应商：保存后出现在列表、wire_api=chat 与 timeout=300000 回显、模型名冒号保留',
+    !!cx138 && cx138.custom === true && cx138.wireApi === 'chat' && cx138.timeoutMs === 300000 && cx138.models[0].name === 'qwen3:32b'
+    && cxFs138.find(f => f.key === 'wireApi').value === 'chat' && cxFs138.find(f => f.key === 'timeoutMs').value === '300000');
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'edit', app: 'codex', id: cx138.id, fields: { name: 'CodexMock2', base: 'https://codex-mock.example/v1', wireApi: 'responses', models: [{ name: 'qwen3:32b', contextK: 256, thinking: 'low', maxOutput: 64000 }], timeoutMs: '600000' } });
+  const cx138b = lastPost('aiState').providers.find(p => p.id === cx138.id);
+  ok('S138 自定义 Codex 供应商编辑后停留 aiCustom、wire_api 与模型更新可回显、不产生重复条目',
+    !!cx138b && cx138b.custom === true && cx138b.name === 'CodexMock2' && cx138b.wireApi === 'responses' && cx138b.timeoutMs === 600000
+    && cx138b.models[0].name === 'qwen3:32b' && cx138b.models[0].contextK === 256 && cx138b.models[0].thinking === 'low' && cx138b.models[0].maxOutput === 64000
+    && lastPost('aiState').providers.filter(p => p.name.startsWith('CodexMock')).length === 1);
+  await sendTo('termuxFileBridgeAi', { type: 'op', op: 'remove', app: 'codex', id: cx138.id });
+  const rem138 = lastPost('aiState').providers.some(p => p.id === cx138.id);
+  ok('S138 自定义 Codex 供应商可删除（从列表移除）', rem138 === false);
+  await sendTo('termuxFileBridgeAi', { type: 'app', app: 'claude' });
+  ok('S138 全局回归：AI 面板仍无 showInputBox；showQuickPick 总数为 5（仅保留 quickSwitchAi 等非 AI 面板弹层）',
+    !extSrc122.includes('showInputBox') && (extSrc122.match(/showQuickPick\(/g) || []).length === 5);
 
   console.log(`\n全部通过：${passed} 项断言`);
   process.exit(0);

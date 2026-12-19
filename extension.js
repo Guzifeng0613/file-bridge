@@ -1,5 +1,5 @@
 'use strict';
-// Termux 文件桥 v0.12.1（⚙ 设置页 UI 精简与视觉优化：去冗余说明/内部键名、自绘 switch 与卡片单选、AI 整卡入口；保留 v0.12.0 移除内置代理与旧版残留清理、v0.10.4 独立设置页及全部既有行为）
+// Termux 文件桥 v0.12.2（AI 模型切换面板审计修复：测连通按当前激活模型/官方态统一/兼容 payload 与错误信息/重渲染保留结果；思考强度改自绘单选弹层并修自定义覆盖；模型名允许冒号、新增 base 留空+placeholder、maxOutput 0 归一化；保留 v0.12.1 设置页 UI 精简、v0.12.0 移除内置代理与旧版残留清理及全部既有行为）
 // 兼容 v0.9.3 全部图形化：所有输入/确认走面板内自绘弹层，Esc=取消/Enter=确定；Git 面板含 SSH/GitHub/远程仓库管理。
 // twoWay=true（默认）双向同步：工作区与镜像互相传播增/改/删，冲突按策略（默认修改时间较新者胜出）并备份败方；
 // twoWay=false 退回旧单向（工作区 -> 手机共享存储，只出不进）。点状态栏主图标 = 手动同步一次；保存自动同步可开关。
@@ -12,7 +12,7 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 
 // 当前扩展版本：优先读同目录 package.json，读不到时用常量兜底（各面板页头/标签页显示，一眼确认装的是新版）
-const EXT_VERSION = (() => { try { const p = require('./package.json'); return (p && p.version) || '0.12.1'; } catch (e) { return '0.12.1'; } })();
+const EXT_VERSION = (() => { try { const p = require('./package.json'); return (p && p.version) || '0.12.2'; } catch (e) { return '0.12.2'; } })();
 const DEFAULT_MIRROR_ROOT = '~/storage/shared/CodeMirror';
 const TOL = 2500; // mtime 比较容差(ms)，吸收 FUSE 时间戳精度误差；容差内的疑似改动靠内容比对兜底
 let out, statusBar, context, debounceTimer, syncing = false, pendingSync = false;
@@ -2083,7 +2083,7 @@ const AI_THINK = {
 const CODEX_EFFORT = { off: 'none', low: 'low', medium: 'medium', high: 'high' };
 // 常规预设（Claude Code，Anthropic Messages 兼容端点）；每模型带上下文档位(k)/思考强度/最大输出
 const AI_PRESETS = [
-  { id: 'anthropic', name: 'Anthropic 官方', category: '账号登录', base: 'https://api.anthropic.com', timeoutMs: 600000, fast: 'claude-sonnet-4-5', opus: 'claude-opus-4-5', models: [
+  { id: 'anthropic', name: 'Anthropic 官方', category: '账号登录', base: 'https://api.anthropic.com', official: true, timeoutMs: 600000, fast: 'claude-sonnet-4-5', opus: 'claude-opus-4-5', models: [
     { name: 'claude-sonnet-4-5', contextK: 200, thinking: 'medium', maxOutput: 32000 },
     { name: 'claude-opus-4-5', contextK: 200, thinking: 'high', maxOutput: 32000 } ] },
   { id: 'deepseek', name: 'DeepSeek', category: '模型厂商', base: 'https://api.deepseek.com/anthropic', timeoutMs: 600000, fast: 'deepseek-flash', opus: 'deepseek-v4-pro', models: [
@@ -2465,6 +2465,10 @@ async function writeCodexConfig(p, model, key) {
   if (!codexTomlLooksSane(text)) throw new Error('配置文件 TOML 结构校验失败（~/.codex/config.toml），未写入任何内容');
   let lines = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n');
   if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  const eff = CODEX_EFFORT[p.thinkingOverride || model.thinking] || 'medium';
+  tomlSetTop(lines, 'model_reasoning_effort', tomlQuote(eff));
+  if (model.contextK) tomlSetTop(lines, 'model_context_window', String(Math.round(model.contextK * 1024)));
+  else tomlRemoveTop(lines, 'model_context_window');
   if (p.official) {
     // 官方走 auth.json 的 ChatGPT 登录态：移除 custom 路由并抹掉密钥行，表结构留着给下次切换覆盖
     tomlRemoveTop(lines, 'model_provider');
@@ -2475,10 +2479,6 @@ async function writeCodexConfig(p, model, key) {
     }
   } else {
     tomlSetTop(lines, 'model_provider', '"custom"');
-    const eff = CODEX_EFFORT[p.thinkingOverride || model.thinking] || 'medium';
-    tomlSetTop(lines, 'model_reasoning_effort', tomlQuote(eff));
-    if (model.contextK) tomlSetTop(lines, 'model_context_window', String(Math.round(model.contextK * 1024)));
-    else tomlRemoveTop(lines, 'model_context_window');
     const block = ['[model_providers.custom]', 'name = ' + tomlQuote(p.name), 'base_url = ' + tomlQuote(p.base), 'wire_api = ' + tomlQuote(p.wireApi || 'responses')];
     if (key) block.push('experimental_bearer_token = ' + tomlQuote(key));
     const sec = tomlFindSection(lines, 'model_providers.custom');
@@ -2530,7 +2530,7 @@ async function applyAi(id, modelName, app) {
   if (!model) { const msg = '模型不在该供应商列表内'; postAi({ type: 'error', msg }); return { ok: false, msg }; }
   const keys = context.globalState.get('aiKeys', {});
   const key = keys[p.id];
-  const needKey = app === 'claude' ? (!key && p.id !== 'anthropic') : (!p.official && !key);
+  const needKey = !p.official && !key;
   if (needKey) { const msg = '请先为 ' + p.name + ' 设置 API 密钥'; postAi({ type: 'error', msg }); return { ok: false, msg }; }
   try {
     if (app === 'claude') await writeClaudeConfig(p, model, key);
@@ -2549,36 +2549,68 @@ function httpRequest(method, urlStr, headers, body, timeout) {
     const mod = u.protocol === 'http:' ? require('http') : require('https');
     let done = false;
     const fin = o => { if (!done) { done = true; res(o); } };
+    const secs = Math.round((timeout || 15000) / 1000);
     const req = mod.request(u, { method, timeout: timeout || 15000, headers: Object.assign({}, headers, body ? { 'content-length': Buffer.byteLength(body) } : {}) }, r => {
       let d = ''; r.on('data', c => { d += c; }); r.on('end', () => fin({ status: r.statusCode, text: d }));
     });
-    req.on('timeout', () => { req.destroy(); fin({ err: new Error('超时(15s)'), status: 0, text: '' }); });
+    req.on('timeout', () => { const e = new Error('请求超时（' + secs + ' 秒）'); e.code = 'ETIMEDOUT'; req.destroy(); fin({ err: e, status: 0, text: '' }); });
     req.on('error', e => fin({ err: e, status: 0, text: '' }));
     if (body) req.write(body);
     req.end();
   });
+}
+function aiHttpErrText(err) {
+  const code = err && err.code ? String(err.code) : '';
+  const m = String(err && err.message || err || '');
+  if (code === 'ETIMEDOUT' || /timeout|ETIMEDOUT|超时/i.test(m)) return m && m.includes('超时') ? m : '请求超时（15 秒）';
+  if (code === 'ECONNREFUSED' || /ECONNREFUSED/i.test(m)) return '连接被拒绝（服务未启动或端口未监听）';
+  if (code === 'ENOTFOUND' || /ENOTFOUND/i.test(m)) return '域名解析失败（请检查 base URL 与网络）';
+  if (code === 'ECONNRESET' || /socket hang up|ECONNRESET/i.test(m)) return '连接被重置（服务端提前断开）';
+  if (/certificate|self signed|SSL|TLS/i.test(m)) return 'TLS/证书校验失败：' + m.slice(0, 80);
+  return '网络错误：' + (m || '未知错误');
+}
+function aiHttpBodyMsg(text) {
+  let raw = String(text || '').trim();
+  if (!raw) return '';
+  try {
+    const j = JSON.parse(raw);
+    const e = j && j.error;
+    let msg = (e && (e.message || e.msg || e.detail)) || (j && (j.message || j.msg || j.detail)) || '';
+    if (typeof msg !== 'string') msg = msg ? JSON.stringify(msg) : '';
+    if (msg) raw = msg;
+  } catch (e) { /* 非 JSON：按纯文本处理 */ }
+  raw = raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  return raw.length > 160 ? raw.slice(0, 160) + '…' : raw;
+}
+function aiHttpResult(status, text, okMsg) {
+  if (status === 200) return { ok: true, msg: okMsg || '端点可用' };
+  const m = aiHttpBodyMsg(text);
+  return { ok: false, msg: 'HTTP ' + status + (m ? '：' + m : '') };
 }
 // Anthropic 端点：base 已以 /v1 结尾时不再重复拼 /v1（修复 v0.7.0 OpenRouter 双 /v1 问题）
 function anthropicMessagesUrl(base) { const b = String(base).replace(/\/+$/, ''); return /\/v1$/.test(b) ? b + '/messages' : b + '/v1/messages'; }
 async function aiTest(app, p, key, model) {
   app = aiApp(app);
   if (app === 'claude') {
-    const body = JSON.stringify({ model, max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] });
-    const r = await httpRequest('POST', anthropicMessagesUrl(p.base), { 'content-type': 'application/json', 'x-api-key': key, authorization: 'Bearer ' + key, 'anthropic-version': '2023-06-01' }, body, 15000);
-    if (r.err) return { ok: false, msg: r.err.message };
-    return { ok: r.status === 200, msg: r.status === 200 ? '端点可用' : 'HTTP ' + r.status + ' ' + r.text.slice(0, 120) };
+    if (p.official) return { ok: false, msg: '官方登录态无需 API 端点，请直接运行 claude' };
+    if (!model) return { ok: false, msg: '未找到可测试的模型' };
+    const body = JSON.stringify({ model, max_tokens: 16, messages: [{ role: 'user', content: 'ping' }] });
+    const r = await httpRequest('POST', anthropicMessagesUrl(p.base), { 'content-type': 'application/json', 'x-api-key': key, authorization: 'Bearer ' + key, 'anthropic-version': '2023-06-01', accept: 'application/json' }, body, 15000);
+    if (r.err) return { ok: false, msg: aiHttpErrText(r.err) };
+    return aiHttpResult(r.status, r.text);
   }
   if (app === 'codex') {
-    if (p.official || !p.base) return { ok: false, msg: '官方登录态无需 API 端点，请直接运行 codex' };
+    if (p.official) return { ok: false, msg: '官方登录态无需 API 端点，请直接运行 codex' };
+    if (!p.base) return { ok: false, msg: 'base URL 为空，请先编辑供应商填写端点' };
     const r = await httpRequest('GET', String(p.base).replace(/\/+$/, '') + '/models', { authorization: 'Bearer ' + key, accept: 'application/json' }, null, 15000);
-    if (r.err) return { ok: false, msg: r.err.message };
-    return { ok: r.status === 200, msg: r.status === 200 ? '端点可用' : 'HTTP ' + r.status + ' ' + r.text.slice(0, 120) };
+    if (r.err) return { ok: false, msg: aiHttpErrText(r.err) };
+    return aiHttpResult(r.status, r.text);
   }
   if (p.official) return { ok: false, msg: '官方 OAuth 登录态无需 API 端点，请直接运行 gemini' };
   const base = (p.base || 'https://generativelanguage.googleapis.com').replace(/\/+$/, '');
   const r = await httpRequest('GET', base + '/v1beta/models', { 'x-goog-api-key': key, accept: 'application/json' }, null, 15000);
-  if (r.err) return { ok: false, msg: r.err.message };
-  return { ok: r.status === 200, msg: r.status === 200 ? '端点可用' : 'HTTP ' + r.status + ' ' + r.text.slice(0, 120) };
+  if (r.err) return { ok: false, msg: aiHttpErrText(r.err) };
+  return aiHttpResult(r.status, r.text);
 }
 // v0.9.1：AI 面板的「设密钥 / 添加自定义供应商 / 编辑」改为面板内自绘表单（多字段），提交时字段一并带上来；
 // 这里只做校验与组装（Claude 4 字段；Codex 多一个 wire_api）。不再调用 QuickInput 原生输入框。
@@ -2603,7 +2635,7 @@ function aiFieldsToProvider(app, f) {
       const pre = '第 ' + (i + 1) + ' 个模型：';
       const mn = String(m.name === undefined || m.name === null ? '' : m.name).trim();
       if (!mn) return { err: pre + '模型名称不能为空' };
-      if (/[\s:]/.test(mn)) return { err: pre + '模型名称不能包含空格或冒号' };
+      if (/[\s\u0000-\u001f\u007f]/.test(mn)) return { err: pre + '模型名称不能包含空白字符（空格/换行/制表符）' };
       if (seen[mn]) return { err: pre + '模型名称重复（' + mn + '）' };
       seen[mn] = true;
       const cRaw = m.contextK; const ck = Number(cRaw);
@@ -2651,17 +2683,28 @@ async function aiOp(m) {
   if (m.op === 'test') {
     const p = aiProviders(app).find(x => x.id === m.id); if (!p) return;
     const keys = context.globalState.get('aiKeys', {});
-    if (!keys[m.id] && !p.official) return postAi({ type: 'conn', app, id: m.id, ok: false, msg: '未设置密钥' });
+    const models = p.models || [];
+    let model = String(m.model === undefined || m.model === null ? '' : m.model).trim();
+    if (!model) {
+      const active = await aiActiveOf(app);
+      if (active && active.model && models.some(x => x.name === active.model)) model = active.model;
+      else model = models[0] ? models[0].name : '';
+    }
+    if (p.official) {
+      const offMsg = app === 'claude' ? '官方登录态无需 API 端点，请直接运行 claude' : app === 'codex' ? '官方登录态无需 API 端点，请直接运行 codex' : '官方 OAuth 登录态无需 API 端点，请直接运行 gemini';
+      return postAi({ type: 'conn', app, id: m.id, ok: false, msg: offMsg, model });
+    }
+    if (!keys[m.id]) return postAi({ type: 'conn', app, id: m.id, ok: false, msg: '未设置密钥', model });
     const t0 = Date.now();
-    const r = await aiTest(app, p, keys[m.id] || '', m.model || ((p.models || [])[0] || {}).name || '');
-    return postAi({ type: 'conn', app, id: m.id, ok: r.ok, ms: Date.now() - t0, msg: r.msg });
+    const r = await aiTest(app, p, keys[m.id] || '', model);
+    return postAi({ type: 'conn', app, id: m.id, ok: r.ok, ms: Date.now() - t0, msg: r.msg, model });
   }
   if (m.op === 'addCustom') {
     const r = aiFieldsToProvider(app, m.fields);
     if (r.err) return postAi({ type: 'error', msg: r.err });
     const f = r.value;
     const custom = context.globalState.get(ks.cu, []);
-    custom.push(Object.assign({ id: 'custom-' + app + '-' + Date.now(), category: '自定义', fast: f.models[f.models.length - 1].name, opus: f.models[0].name }, f));
+    custom.push(Object.assign({ id: 'custom-' + app + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6), category: '自定义', fast: f.models[f.models.length - 1].name, opus: f.models[0].name }, f));
     await context.globalState.update(ks.cu, custom);
     postAi({ type: 'ovClose' });
     postAi({ type: 'toast', msg: '已添加自定义供应商 ' + f.name });
@@ -2711,18 +2754,23 @@ async function aiOp(m) {
   }
   if (m.op === 'think') {
     const p = aiProviders(app).find(x => x.id === m.id); if (!p) return;
-    const pick = await vscode.window.showQuickPick([
-      { label: '跟随模型预设', description: '清除覆盖' },
-      { label: 'off', description: '关闭思考（Claude: MAX_THINKING_TOKENS=0 / Codex: none）' },
-      { label: 'low', description: '4096 tokens' },
-      { label: 'medium', description: '10240 tokens' },
-      { label: 'high', description: '31999 tokens' }
-    ], { ignoreFocusOut: true, placeHolder: p.name + ' 思考强度覆盖' });
-    if (!pick) return;
-    const ov = context.globalState.get(ks.ov, {});
-    ov[m.id] = Object.assign({}, p, { thinkingOverride: pick.label === '跟随模型预设' ? '' : pick.label });
-    await context.globalState.update(ks.ov, ov);
-    postAi({ type: 'toast', msg: p.name + ' 思考强度：' + pick.label });
+    const rawVal = m.value === undefined || m.value === null ? '' : String(m.value).trim();
+    const val = (rawVal === 'follow' || rawVal === '__follow__') ? '' : rawVal;
+    if (['', 'off', 'low', 'medium', 'high'].indexOf(val) < 0) return postAi({ type: 'error', msg: '思考强度取值无效（可选：跟随模型预设 / off / low / medium / high）' });
+    if (presets.some(x => x.id === m.id)) {
+      const ov = context.globalState.get(ks.ov, {});
+      ov[m.id] = Object.assign({}, p, { thinkingOverride: val });
+      await context.globalState.update(ks.ov, ov);
+    } else {
+      const custom = context.globalState.get(ks.cu, []);
+      const idx = custom.findIndex(x => x.id === m.id);
+      if (idx >= 0) { custom[idx] = Object.assign({}, custom[idx], { thinkingOverride: val }); await context.globalState.update(ks.cu, custom); }
+      const ov = context.globalState.get(ks.ov, {});
+      if (ov[m.id]) { delete ov[m.id]; await context.globalState.update(ks.ov, ov); }
+    }
+    const label = val ? ({ off: '关', low: '低', medium: '中', high: '高' }[val] || val) : '跟随模型预设';
+    postAi({ type: 'ovClose' });
+    postAi({ type: 'toast', msg: p.name + ' 思考强度：' + label });
     return refreshAi(app);
   }
 }
@@ -2750,7 +2798,7 @@ function aiHtml(cspSource) {
  .models{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}
  .mchip{border:1px solid var(--vscode-panel-border);background:none;color:var(--vscode-foreground);border-radius:12px;padding:3px 12px;cursor:pointer;font-size:12px}
  .mchip.cur{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border-color:transparent}
- .conn{font-size:12px;margin-left:8px}
+ .conn{font-size:12px;margin-left:8px;word-break:break-word;overflow-wrap:anywhere}
  .conn.ok{color:var(--vscode-testing-iconPassed,#3fb950)}
  .conn.bad{color:var(--vscode-testing-iconFailed,#f85149)}
  #toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:var(--vscode-notifications-background);color:var(--vscode-notifications-foreground);border:1px solid var(--vscode-notifications-border);padding:8px 14px;border-radius:6px;display:none;max-width:80%}
@@ -2767,6 +2815,13 @@ function aiHtml(cspSource) {
  .thinkOpt{flex:1 1 0;display:flex;align-items:center;justify-content:center;gap:4px;min-height:42px;padding:8px 4px;border:1px solid var(--vscode-panel-border,#666);border-radius:6px;font-size:14px;cursor:pointer;user-select:none;background:var(--vscode-button-secondaryBackground,transparent);color:var(--vscode-foreground)}
  .thinkOpt input{width:auto;margin:0;pointer-events:none}
  .thinkOpt.on{border-color:var(--vscode-focusBorder,#0e639c);background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff);font-weight:600}
+ .choiceRow{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:6px;margin-top:4px}
+ .choiceOpt{position:relative;display:flex;flex-direction:column;gap:2px;min-height:46px;padding:8px 10px;border:1px solid var(--vscode-panel-border,#666);border-radius:6px;font-size:13px;cursor:pointer;user-select:none;background:var(--vscode-button-secondaryBackground,transparent);color:var(--vscode-foreground)}
+ .choiceOpt input{position:absolute;opacity:0;pointer-events:none}
+ .choiceOpt.on{border-color:var(--vscode-focusBorder,#0e639c);background:var(--vscode-button-background,#0e639c);color:var(--vscode-button-foreground,#fff)}
+ .choiceOpt b{font-size:13px}
+ .choiceOpt small{font-size:11px;opacity:.75;line-height:1.35}
+ .choiceOpt.on small{opacity:.92}
  .mdlFoot{display:flex;justify-content:flex-end}
  .mdlDel{background:none;color:var(--vscode-errorForeground,#f48771);border:1px solid currentColor;border-radius:4px;padding:5px 10px;font-size:12px;cursor:pointer}
  .mdlDel:disabled{opacity:.4;cursor:default}
@@ -2796,16 +2851,24 @@ function aiDefaultModel(){ return { name: '', contextK: 200, thinking: 'medium',
 function aiFields(app, p){
   const isCodex = app === 'codex';
   const fs = [];
-  fs.push({ key: 'name', label: '供应商名称', value: p ? p.name : '' });
-  fs.push({ key: 'base', label: app === 'claude' ? 'Anthropic 兼容端点 base URL（必填）' : isCodex ? 'OpenAI 兼容端点 base URL' : 'Gemini 兼容端点 base URL（留空 = Google 官方端点）', value: p ? (p.base || '') : (app === 'claude' ? 'https://api.example.com/anthropic' : isCodex ? 'https://api.example.com/v1' : '') });
+  fs.push({ key: 'name', label: '供应商名称', value: p ? p.name : '', placeholder: '如 DeepSeek（自定义名称）' });
+  const baseLabel = app === 'claude' ? 'Anthropic 兼容端点 base URL（必填）' : isCodex ? 'OpenAI 兼容端点 base URL' : 'Gemini 兼容端点 base URL（留空 = Google 官方端点）';
+  const basePh = app === 'claude' ? 'https://api.example.com/anthropic' : isCodex ? 'https://api.example.com/v1' : 'https://generativelanguage.googleapis.com（留空 = Google 官方端点）';
+  fs.push({ key: 'base', label: baseLabel, value: p ? (p.base || '') : '', placeholder: basePh });
   if (isCodex) fs.push({ key: 'wireApi', label: 'wire_api', type: 'select', options: ['responses', 'chat'], value: p ? (p.wireApi || 'responses') : 'responses' });
-  const models = (p && Array.isArray(p.models) && p.models.length ? p.models : [aiDefaultModel()]).map(m => ({
-    name: m && m.name !== undefined && m.name !== null ? String(m.name) : '',
-    contextK: m && m.contextK !== undefined && m.contextK !== null && String(m.contextK) !== '' && isFinite(Number(m.contextK)) && Number(m.contextK) > 0 ? Number(m.contextK) : 200,
-    thinking: m && ['off', 'low', 'medium', 'high'].indexOf(String(m.thinking)) >= 0 ? String(m.thinking) : 'medium',
-    maxOutput: m && m.maxOutput !== undefined && m.maxOutput !== null && String(m.maxOutput) !== '' && isFinite(Number(m.maxOutput)) ? Number(m.maxOutput) : 32000
-  }));
-  fs.push({ key: 'models', type: 'models', label: '模型列表（每张卡片一个模型；上下文 / 思考强度 / 最大输出均为点选）', models: models });
+  const models = (p && Array.isArray(p.models) && p.models.length ? p.models : [aiDefaultModel()]).map(m => {
+    const rawCtx = m && m.contextK !== undefined && m.contextK !== null ? Number(m.contextK) : NaN;
+    const rawOut = m && m.maxOutput !== undefined && m.maxOutput !== null ? Number(m.maxOutput) : NaN;
+    return {
+      name: m && m.name !== undefined && m.name !== null ? String(m.name) : '',
+      contextK: isFinite(rawCtx) && rawCtx > 0 ? rawCtx : 200,
+      thinking: m && ['off', 'low', 'medium', 'high'].indexOf(String(m.thinking)) >= 0 ? String(m.thinking) : 'medium',
+      maxOutput: isFinite(rawOut) && rawOut > 0 ? rawOut : 32000
+    };
+  });
+  const hint = '新模型默认：上下文 200k · 思考 中 · 最大输出 32000；可添加多个模型，至少保留 1 个。'
+    + (p && p.thinkingOverride ? ' 当前供应商已设置思考强度覆盖「' + ({ off: '关', low: '低', medium: '中', high: '高' }[p.thinkingOverride] || p.thinkingOverride) + '」，会优先于下方单模型思考设置；可在卡片「思考强度」中改回「跟随模型预设」。' : '');
+  fs.push({ key: 'models', type: 'models', label: '模型列表（每张卡片一个模型；上下文 / 思考强度 / 最大输出均为点选）', models: models, hint: hint });
   let toVal = String(p && p.timeoutMs !== undefined && p.timeoutMs !== null && p.timeoutMs !== '' ? p.timeoutMs : 600000);
   const timeoutOpts = AI_TIMEOUT_OPTS.slice();
   if (!timeoutOpts.some(o => o.v === toVal)) timeoutOpts.push({ v: toVal, t: '当前值（' + toVal + ' ms）' });
@@ -2821,20 +2884,40 @@ function renumberModels(){
     const d = c.querySelector('.mdlDel'); if (d) { const last = cards.length <= 1; d.disabled = last; d.title = last ? '至少保留 1 个模型' : '删除该模型'; }
   });
 }
+function focusNextModelField(cur){
+  const list = $('mdlList'); if (!list) return;
+  const card = cur && cur.closest ? cur.closest('.mdlCard') : null;
+  const scope = card || list;
+  const fields = Array.prototype.filter.call(scope.querySelectorAll('input:not([type="radio"]), select'), x => x.offsetParent !== null);
+  const idx = fields.indexOf(cur);
+  if (idx >= 0 && idx + 1 < fields.length) { try { fields[idx + 1].focus(); } catch (e) {} return; }
+  const cards = Array.prototype.slice.call(list.querySelectorAll('.mdlCard'));
+  const ci = cards.indexOf(card);
+  if (ci >= 0 && ci + 1 < cards.length) { const n = cards[ci + 1].querySelector('[data-role="mname"]'); if (n) { try { n.focus(); } catch (e) {} return; } }
+  const add = $('bAddModel'); if (add) { try { add.focus(); } catch (e) {} }
+}
 function addModelCard(initial){
   const list = $('mdlList'); if (!list) return null;
-  const d = initial || aiDefaultModel();
+  const src = initial || {};
+  const rawCtx = src.contextK !== undefined && src.contextK !== null ? Number(src.contextK) : NaN;
+  const rawOut = src.maxOutput !== undefined && src.maxOutput !== null ? Number(src.maxOutput) : NaN;
+  const d = {
+    name: src.name !== undefined && src.name !== null ? String(src.name) : '',
+    contextK: isFinite(rawCtx) && rawCtx > 0 ? rawCtx : 200,
+    thinking: ['off', 'low', 'medium', 'high'].indexOf(String(src.thinking)) >= 0 ? String(src.thinking) : 'medium',
+    maxOutput: isFinite(rawOut) && rawOut > 0 ? rawOut : 32000
+  };
   const card = el('div', 'mdlCard');
   const uid = 'm' + (++mdlSeq);
   card.dataset.uid = uid;
   const head = el('div', 'mdlHead'); head.appendChild(el('span', 'mdlTitle', '模型')); card.appendChild(head);
-  // ① 模型名称（text；回车直接提交整个表单）
+  // ① 模型名称（text；回车不提交整个表单，跳到下一字段/卡片）
   const nameWrap = el('div', 'mdlField'); const nl = el('label', '', '模型名称'); nl.htmlFor = 'mn_' + uid; nameWrap.appendChild(nl);
-  const ni = el('input'); ni.type = 'text'; ni.id = 'mn_' + uid; ni.dataset.role = 'mname'; ni.value = d.name || ''; ni.placeholder = '如 claude-sonnet-4-5 / gpt-5';
-  ni.setAttribute('enterkeyhint', 'done'); ni.setAttribute('autocomplete', 'off'); ni.setAttribute('autocorrect', 'off'); ni.setAttribute('autocapitalize', 'off'); ni.setAttribute('spellcheck', 'false');
+  const ni = el('input'); ni.type = 'text'; ni.id = 'mn_' + uid; ni.dataset.role = 'mname'; ni.value = d.name || ''; ni.placeholder = '如 claude-sonnet-4-5 / qwen3:32b';
+  ni.setAttribute('enterkeyhint', 'next'); ni.setAttribute('autocomplete', 'off'); ni.setAttribute('autocorrect', 'off'); ni.setAttribute('autocapitalize', 'off'); ni.setAttribute('spellcheck', 'false');
   ni.addEventListener('keydown', e => {
-    if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') ovPendingEnter = true; return; }
-    if (e.key === 'Enter') { e.preventDefault(); ovSubmit(); }
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); focusNextModelField(ni); }
   });
   ni.addEventListener('input', () => { $('ovErr').textContent = ''; });
   nameWrap.appendChild(ni); card.appendChild(nameWrap);
@@ -2846,11 +2929,12 @@ function addModelCard(initial){
   const ctxIsCustom = AI_CTX_OPTS.indexOf(Number(d.contextK)) < 0;
   cs.value = ctxIsCustom ? '__custom__' : String(d.contextK);
   const ci = el('input'); ci.type = 'number'; ci.inputMode = 'numeric'; ci.min = '1'; ci.step = '1'; ci.id = 'ctxc_' + uid; ci.dataset.role = 'ctxCustom'; ci.placeholder = '自定义上下文长度（k，如 300）';
+  ci.setAttribute('enterkeyhint', 'next');
   ci.value = ctxIsCustom ? String(d.contextK) : ''; ci.style.display = ctxIsCustom ? '' : 'none';
   ci.addEventListener('input', () => { $('ovErr').textContent = ''; });
   ci.addEventListener('keydown', e => {
-    if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') ovPendingEnter = true; return; }
-    if (e.key === 'Enter') { e.preventDefault(); ovSubmit(); }
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); focusNextModelField(ci); }
   });
   cs.addEventListener('change', () => {
     const cus = cs.value === '__custom__'; ci.style.display = cus ? '' : 'none';
@@ -2881,11 +2965,12 @@ function addModelCard(initial){
   const maxIsCustom = !AI_OUT_OPTS.some(o => o.v === Number(d.maxOutput));
   ms.value = maxIsCustom ? '__custom__' : String(d.maxOutput);
   const mi = el('input'); mi.type = 'number'; mi.inputMode = 'numeric'; mi.min = '1'; mi.step = '1'; mi.id = 'maxc_' + uid; mi.dataset.role = 'maxCustom'; mi.placeholder = '自定义最大输出（tokens，如 32000）';
+  mi.setAttribute('enterkeyhint', 'next');
   mi.value = maxIsCustom ? String(d.maxOutput) : ''; mi.style.display = maxIsCustom ? '' : 'none';
   mi.addEventListener('input', () => { $('ovErr').textContent = ''; });
   mi.addEventListener('keydown', e => {
-    if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') ovPendingEnter = true; return; }
-    if (e.key === 'Enter') { e.preventDefault(); ovSubmit(); }
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); focusNextModelField(mi); }
   });
   ms.addEventListener('change', () => {
     const cus = ms.value === '__custom__'; mi.style.display = cus ? '' : 'none';
@@ -2917,9 +3002,33 @@ function ovOpen(title, hint, fields, cb){
       add.onclick = () => { const c = addModelCard(aiDefaultModel()); $('ovErr').textContent = ''; if (c) { const inp = c.querySelector('[data-role="mname"]'); if (inp) { try { inp.focus(); } catch (e) {} } } };
       holder.appendChild(add);
       wrap.appendChild(holder);
-      wrap.appendChild(el('div', 'mdlHint', '新模型默认：上下文 200k · 思考 中 · 最大输出 32000；可添加多个模型，至少保留 1 个。'));
+      wrap.appendChild(el('div', 'mdlHint', f.hint || '新模型默认：上下文 200k · 思考 中 · 最大输出 32000；可添加多个模型，至少保留 1 个。'));
       box.appendChild(wrap);
       (f.models && f.models.length ? f.models : [aiDefaultModel()]).forEach(m => addModelCard(m));
+      return;
+    }
+    if (f.type === 'choice') {
+      const wrap = el('div', 'mdlField'); wrap.appendChild(el('label', '', f.label || '请选择'));
+      const row = el('div', 'choiceRow'); row.dataset.key = f.key; row.dataset.type = 'choice';
+      const curVal = String(f.value === undefined || f.value === null ? '' : f.value);
+      const choiceName = 'ovc_' + f.key + '_' + (++mdlSeq); // 同一组单选共用 name（否则各选项互不排斥，:checked 会取到旧值）
+      (f.options || []).forEach(o => {
+        const v = String(o.v === undefined || o.v === null ? '' : o.v);
+        const lab = el('label', 'choiceOpt' + (curVal === v ? ' on' : ''));
+        const r = el('input'); r.type = 'radio'; r.name = choiceName; r.value = v; r.dataset.role = 'choice';
+        if (curVal === v) r.checked = true;
+        r.addEventListener('change', () => {
+          if (!r.checked) return;
+          Array.prototype.forEach.call(row.querySelectorAll('.choiceOpt'), x => x.classList.remove('on'));
+          lab.classList.add('on'); $('ovErr').textContent = '';
+        });
+        lab.append(r, el('b', '', o.t || v || '默认'));
+        if (o.d) lab.append(el('small', '', o.d));
+        row.appendChild(lab);
+      });
+      wrap.appendChild(row);
+      if (f.hint) wrap.appendChild(el('div', 'mdlHint', f.hint));
+      box.appendChild(wrap);
       return;
     }
     const row = el('div', 'ovRow'); const lab = el('label', '', f.label); lab.htmlFor = 'ovf_' + f.key; row.appendChild(lab);
@@ -2932,7 +3041,7 @@ function ovOpen(title, hint, fields, cb){
     } else {
       ctl = el('input'); ctl.type = f.type === 'password' ? 'password' : 'text';
       ctl.setAttribute('enterkeyhint', f.last ? 'done' : 'next'); ctl.setAttribute('autocomplete', 'off'); ctl.setAttribute('autocorrect', 'off'); ctl.setAttribute('autocapitalize', 'off'); ctl.setAttribute('spellcheck', 'false'); ctl.setAttribute('autofocus', '');
-      ctl.value = f.value || '';
+      ctl.value = f.value || ''; ctl.placeholder = f.placeholder || '';
       ctl.addEventListener('input', () => { $('ovErr').textContent = ''; });
       ctl.addEventListener('keydown', e => {
         if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') ovPendingEnter = true; return; }
@@ -2967,7 +3076,7 @@ function validateModelsUi(list){
   for (let i = 0; i < list.length; i++) {
     const m = list[i]; const nm = String(m.name || '').trim(); const pre = '第 ' + (i + 1) + ' 个模型：';
     if (!nm) return pre + '模型名称不能为空';
-    if (/[\\s:]/.test(nm)) return pre + '模型名称不能包含空格或冒号';
+    if (/[\\s]/.test(nm)) return pre + '模型名称不能包含空白字符（空格/换行/制表符）';
     if (seen[nm]) return pre + '模型名称重复（' + nm + '）';
     seen[nm] = true;
     const cRaw = m.contextK; const ck = Number(cRaw);
@@ -2982,6 +3091,7 @@ function ovVals(){
   const o = {};
   $('ovFields').querySelectorAll('[data-key]').forEach(x => {
     if (x.dataset.type === 'models') { o[x.dataset.key] = collectModels(); return; }
+    if (x.dataset.type === 'choice') { const c = x.querySelector('input[type="radio"]:checked'); o[x.dataset.key] = c ? c.value : ''; return; }
     o[x.dataset.key] = x.value;
   });
   return o;
@@ -3000,6 +3110,7 @@ $('ovForm').addEventListener('submit', e => { e.preventDefault(); ovSubmit(); })
 $('ovForm').addEventListener('keydown', e => {
   const t = e.target; if (!t || t.tagName !== 'INPUT') return;
   if (t.type === 'radio') return; // 单选按钮回车不误提交
+  if (t.closest && t.closest('.mdlCard')) { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); } return; } // 模型卡片字段回车不提交整表单
   if (e.isComposing || e.keyCode === 229) { if (e.key === 'Enter') ovPendingEnter = true; return; }
   if (e.key === 'Enter') { e.preventDefault(); ovSubmit(); }
 });
@@ -3007,6 +3118,7 @@ $('ovForm').addEventListener('compositionend', () => { if (ovPendingEnter) { ovP
 $('ovCancel').onclick = ovClose;
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('ov').classList.contains('show')) { e.preventDefault(); ovClose(); } });
 let curApp = 'claude';
+const connState = {};
 function renderTabs(s){
   const tb = $('tabs'); tb.textContent = '';
   (s.apps || []).forEach(a => {
@@ -3021,35 +3133,64 @@ function render(s){
   $('note').textContent = '当前应用：' + s.appLabel + ' · 配置：' + s.file + (s.file2 ? ' + ' + s.file2 : '') + (s.activation ? ' · ' + s.activation : '') + ' · 密钥仅存本机';
   const box = $('cards'); box.textContent = '';
   const TL = { off: '关', low: '低', medium: '中', high: '高' };
+  const appKey = s.app || curApp;
   (s.providers || []).forEach(p => {
     const isActive = !!s.activeId && p.id === s.activeId;
+    const ck = appKey + ':' + p.id;
+    const cst = connState[ck] || null;
     const card = el('div', 'card' + (isActive ? ' active' : ''));
     const head = el('div'); head.appendChild(el('span', 'cname', p.name));
     head.appendChild(el('span', 'badge', p.category));
     if (isActive) head.appendChild(el('span', 'badge on', '当前 ' + (s.active.model || '') + (s.active.contextK ? ' · ' + s.active.contextK + 'k' : '') + (s.active.thinking ? ' · 思考' + (TL[s.active.thinking] || s.active.thinking) : '')));
     if (p.thinkingOverride) head.appendChild(el('span', 'badge', '思考覆盖:' + (TL[p.thinkingOverride] || p.thinkingOverride)));
     head.appendChild(el('span', 'badge', p.official ? '官方登录态' : (p.hasKey ? ('密钥 ' + p.keyMask) : '未设密钥')));
-    const conn = el('span', 'conn'); conn.id = 'conn-' + p.id; head.appendChild(conn);
+    const conn = el('span', 'conn' + (cst && !cst.pending ? (cst.ok ? ' ok' : ' bad') : ''));
+    conn.id = 'conn-' + p.id; conn.dataset.ckey = ck;
+    if (cst) { conn.textContent = cst.pending ? '测试中…' : (cst.ok ? ('✔ ' + cst.ms + 'ms') : ('✘ ' + cst.msg)); if (cst.model) conn.title = '测试模型：' + cst.model; }
+    head.appendChild(conn);
     card.appendChild(head);
     card.appendChild(el('div', 'cbase', (p.base || '官方登录态（不写端点）') + (p.wireApi ? ' · wire_api ' + p.wireApi : '') + '　超时 ' + Math.round((p.timeoutMs || 600000) / 1000) + 's'));
     const ms = el('div', 'models');
     (p.models || []).forEach(m => {
-      const chip = el('button', 'mchip' + (isActive && s.active.model === m.name ? ' cur' : ''), m.name + ' · ' + m.contextK + 'k · 思考' + (TL[p.thinkingOverride || m.thinking] || m.thinking));
-      chip.onclick = () => api.postMessage({ type: 'op', op: 'apply', id: p.id, model: m.name, app: s.app });
+      const ovTag = p.thinkingOverride ? '（覆盖）' : '';
+      const chip = el('button', 'mchip' + (isActive && s.active.model === m.name ? ' cur' : ''), m.name + ' · ' + m.contextK + 'k · 思考' + (TL[p.thinkingOverride || m.thinking] || m.thinking) + ovTag);
+      chip.onclick = () => api.postMessage({ type: 'op', op: 'apply', id: p.id, model: m.name, app: appKey });
       ms.appendChild(chip);
     });
     card.appendChild(ms);
     const acts = el('div');
-    const bk = el('button', 'link', p.hasKey ? '改密钥' : '设密钥');
-    bk.onclick = () => ovOpen(p.name + ' · API 密钥', '密钥仅保存在本机（globalState），不写入对话；输入后点确定或按回车（支持粘贴）。', [{ key: 'key', label: p.name + ' 的 API 密钥', type: 'password', value: '', last: true }], vals => api.postMessage({ type: 'op', op: 'setKey', id: p.id, app: s.app, key: vals.key }));
-    const bt = el('button', 'link', '测连通');
-    bt.onclick = () => api.postMessage({ type: 'op', op: 'test', id: p.id, app: s.app });
-    const bth = el('button', 'link', '思考强度');
-    bth.onclick = () => api.postMessage({ type: 'op', op: 'think', id: p.id, app: s.app });
-    const be = el('button', 'link', '编辑');
-    be.onclick = () => ovOpen('编辑供应商 · ' + p.name, '只改本机保存的参数；输入后点确定或按回车。', aiFields(s.app, p), vals => api.postMessage({ type: 'op', op: 'edit', id: p.id, app: s.app, fields: vals }));
-    const bd = el('button', 'link', '删除');
-    bd.onclick = () => api.postMessage({ type: 'op', op: 'remove', id: p.id, app: s.app });
+    const bk = el('button', 'link', p.hasKey ? '改密钥' : '设密钥'); bk.id = 'bKey-' + p.id;
+    bk.onclick = () => ovOpen(p.name + ' · API 密钥', '密钥仅保存在本机（globalState），不写入对话；输入后点确定或按回车（支持粘贴）。', [{ key: 'key', label: p.name + ' 的 API 密钥', type: 'password', value: '', last: true }], vals => api.postMessage({ type: 'op', op: 'setKey', id: p.id, app: appKey, key: vals.key }));
+    const pkModels = p.models || [];
+    const activeModel = isActive && s.active && s.active.model ? String(s.active.model) : '';
+    const testModel = activeModel && pkModels.some(m => m.name === activeModel) ? activeModel : (pkModels[0] ? pkModels[0].name : '');
+    const bt = el('button', 'link', cst && cst.pending ? '测试中…' : '测连通'); bt.id = 'bTest-' + p.id; bt.dataset.ckey = ck;
+    bt.title = '测试模型：' + (testModel || '未指定');
+    if (cst && cst.pending) bt.disabled = true;
+    bt.onclick = () => {
+      const prev = connState[ck];
+      if (prev && prev.pending) return;
+      const mdl = testModel;
+      connState[ck] = { pending: true, model: mdl, app: appKey };
+      bt.disabled = true; bt.textContent = '测试中…';
+      const cur = $('conn-' + p.id);
+      if (cur && cur.dataset.ckey === ck) { cur.textContent = '测试中…'; cur.className = 'conn'; cur.title = '测试模型：' + (mdl || '未指定'); }
+      api.postMessage({ type: 'op', op: 'test', id: p.id, app: appKey, model: mdl });
+    };
+    const bth = el('button', 'link', '思考强度'); bth.id = 'bThink-' + p.id;
+    bth.onclick = () => ovOpen(p.name + ' · 思考强度', '供应商级思考强度覆盖会优先于单模型设置；选「跟随模型预设」恢复按模型生效。', [
+      { key: 'thinkingOverride', type: 'choice', label: '思考强度', value: p.thinkingOverride || '', options: [
+        { v: '', t: '跟随模型预设', d: '按每个模型自己的思考强度生效' },
+        { v: 'off', t: '关', d: 'Claude: 0 tokens / Codex: none' },
+        { v: 'low', t: '低', d: 'Claude: 4096 tokens / Codex: low' },
+        { v: 'medium', t: '中', d: 'Claude: 10240 tokens / Codex: medium' },
+        { v: 'high', t: '高', d: 'Claude: 31999 tokens / Codex: high' }
+      ] }
+    ], vals => api.postMessage({ type: 'op', op: 'think', id: p.id, app: appKey, value: vals.thinkingOverride }));
+    const be = el('button', 'link', '编辑'); be.id = 'bEdit-' + p.id;
+    be.onclick = () => ovOpen('编辑供应商 · ' + p.name, '只改本机保存的参数；模型字段回车跳到下一项，不提前提交。', aiFields(appKey, p), vals => api.postMessage({ type: 'op', op: 'edit', id: p.id, app: appKey, fields: vals }));
+    const bd = el('button', 'link', '删除'); bd.id = 'bDel-' + p.id;
+    bd.onclick = () => api.postMessage({ type: 'op', op: 'remove', id: p.id, app: appKey });
     acts.append(bk, bt, bth, be, bd);
     card.appendChild(acts);
     box.appendChild(card);
@@ -3057,7 +3198,14 @@ function render(s){
 }
 window.addEventListener('message', e => { const m = e.data;
   if (m.type === 'aiState') render(m);
-  else if (m.type === 'conn'){ const c = $('conn-' + m.id); if (c){ c.textContent = m.ok ? ('✔ ' + m.ms + 'ms') : ('✘ ' + m.msg); c.className = 'conn ' + (m.ok ? 'ok' : 'bad'); } }
+  else if (m.type === 'conn'){
+    const key = (m.app || curApp) + ':' + m.id;
+    connState[key] = { pending: false, ok: !!m.ok, ms: m.ms, msg: m.msg, model: m.model || '' };
+    const c = $('conn-' + m.id);
+    if (c && c.dataset.ckey === key) { c.textContent = m.ok ? ('✔ ' + m.ms + 'ms') : ('✘ ' + m.msg); c.className = 'conn ' + (m.ok ? 'ok' : 'bad'); if (m.model) c.title = '测试模型：' + m.model; }
+    const btn = $('bTest-' + m.id);
+    if (btn && btn.dataset.ckey === key) { btn.disabled = false; btn.textContent = '测连通'; }
+  }
   else if (m.type === 'ovClose') ovClose();
   else if (m.type === 'toast') toast(m.msg);
   else if (m.type === 'error') { if ($('ov').classList.contains('show')) ovErr(m.msg); else toast('⚠ ' + m.msg); }
@@ -4217,7 +4365,7 @@ module.exports = {
   // 供离线单测直接校验的纯函数 / 小工具（VS Code 侧不使用这些导出）
   _test: { gitEnv, gitTestHint, gitStderrKeyLine, gitValidBranchName, gitValidRemoteUrl, expandHomePath, mirrorRootRaw, mirrorRootAbs, mirrorDir, validateMirrorRoot, validateDirectRoot, EXT_VERSION, remoteProtocol, remoteProtocolLabel, remotePlatformFromUrl, platformHost, platformName, githubHttpsToSsh, giteeHttpsToSsh, githubSshToHttps, giteeSshToHttps, isGithubHttpsUrl, isGiteeHttpsUrl, isGithubSshUrl, isGiteeSshUrl, extractRepoFor, extractGithubRepo, extractGiteeRepo, normalizeGitUrl, sshKeyStatus, sshPubInfo, sshGenerateKey, sshGenerateAndCopy, parseSshAuth, sshAuthUser, sshTestText, formatSshProbeLine, sshShouldFallback443, sshProbePlatform, sshProbeAll, sshConfig443State, sshSet443, gitReadIdentity, gitSetIdentity, settingsState, applySettingChange, openSettingsPanel, autoSync: () => autoSync(), isMirrorPolling: () => !!mirrorPollTimer, twoWayOn, pollMs, conflictPolicy, syncStatePath, loadBaseline, saveBaseline, sha256File, atomicCopy, twoWayScan, mirrorSnapshot, snapDiff, mirrorDiffersFromBaseline, getSyncProgress: () => syncProgress, getSyncEvents: () => syncEventsLog.slice(), getLastResult: () => lastTwoWayResult, getHistory: () => syncHistory.slice(),
     // v0.12.0：AI 摘要 / 设置页与 AI 面板跳转 / 旧版代理残留清理
-    openAiPanel, settingsPanelHtml, aiHtml, aiSettingsSummaries,
+    openAiPanel, settingsPanelHtml, aiHtml, aiSettingsSummaries, aiTest, aiFieldsToProvider, aiHttpErrText, aiHttpBodyMsg,
     stripLegacyProxyBlock, readLegacyProxyPid, isLegacyBridgeMihomoProcess, cleanupLegacyProxyResidue,
     LEGACY_PROXY_BLOCK_START, LEGACY_PROXY_BLOCK_END, LEGACY_PROXY_CLEANUP_NOTIFIED_KEY
   }
