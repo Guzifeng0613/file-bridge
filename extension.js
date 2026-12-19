@@ -1,5 +1,5 @@
 'use strict';
-// Termux 文件桥 v0.11.0（设置页加回「AI 模型切换」4 按钮页面跳转；新增「代理（Clash 订阅）」：设置订阅/安装 mihomo 内核/启用代理只监听 127.0.0.1:7890/节点切换/连通测试/环境变量注入；保留 v0.10.4/v0.10.3/v0.10.2/v0.10.1 等全部既有行为）
+// Termux 文件桥 v0.12.0（移除设置页旧版网络转发区块，新增旧版残留一次性清理；设置页 AI 模型切换区块显示当前供应商 / 当前模型摘要；AI 面板页头新增「← 设置」双向跳转；保留 v0.10.4/v0.10.3/v0.10.2/v0.10.1 等全部既有行为）
 // 兼容 v0.9.3 全部图形化：所有输入/确认走面板内自绘弹层，Esc=取消/Enter=确定；Git 面板含 SSH/GitHub/远程仓库管理。
 // twoWay=true（默认）双向同步：工作区与镜像互相传播增/改/删，冲突按策略（默认修改时间较新者胜出）并备份败方；
 // twoWay=false 退回旧单向（工作区 -> 手机共享存储，只出不进）。点状态栏主图标 = 手动同步一次；保存自动同步可开关。
@@ -9,13 +9,10 @@ const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { execFile, spawn } = require('child_process');
-const http = require('http');
-const https = require('https');
-const zlib = require('zlib');
+const { execFile } = require('child_process');
 
 // 当前扩展版本：优先读同目录 package.json，读不到时用常量兜底（各面板页头/标签页显示，一眼确认装的是新版）
-const EXT_VERSION = (() => { try { const p = require('./package.json'); return (p && p.version) || '0.11.0'; } catch (e) { return '0.11.0'; } })();
+const EXT_VERSION = (() => { try { const p = require('./package.json'); return (p && p.version) || '0.12.0'; } catch (e) { return '0.12.0'; } })();
 const DEFAULT_MIRROR_ROOT = '~/storage/shared/CodeMirror';
 const TOL = 2500; // mtime 比较容差(ms)，吸收 FUSE 时间戳精度误差；容差内的疑似改动靠内容比对兜底
 let out, statusBar, context, debounceTimer, syncing = false, pendingSync = false;
@@ -2351,6 +2348,45 @@ async function aiGeminiActive() {
 async function aiActiveOf(app) {
   try { return app === 'claude' ? await aiClaudeActive() : app === 'codex' ? await aiCodexActive() : await aiGeminiActive(); } catch (e) { return null; }
 }
+async function aiSettingsSummaries() {
+  const out = {};
+  for (const app of AI_APP_IDS) {
+    let active = null;
+    try { active = await aiActiveOf(app); } catch (e) { active = null; }
+    let configured = false, provider = '未配置', model = '';
+    if (active) {
+      const modelStr = String(active.model || '').trim();
+      const base = String(active.base || '').trim();
+      const useful = !!(modelStr || base || active.provider || active.official || active.auth || active.keyed);
+      const emptyCodex = app === 'codex' && !modelStr && !base && !active.provider;
+      const emptyGemini = app === 'gemini' && !modelStr && !base && !active.auth && !active.keyed;
+      if (useful && !emptyCodex && !emptyGemini) {
+        configured = true;
+        let prov = '';
+        try {
+          const id = aiActiveId(app, active, aiProviders(app));
+          if (id) { const p = aiProviders(app).find(x => x.id === id); if (p) prov = p.name; }
+        } catch (e) {}
+        if (!prov) {
+          if (active.provider) prov = String(active.provider);
+          else if (active.official) prov = app === 'codex' ? 'OpenAI 官方' : (app === 'gemini' ? 'Google 官方' : '官方登录态');
+          else if (active.keyed) prov = 'Google AI Studio';
+          else if (base) { try { prov = new URL(base).host || base; } catch (e) { prov = base; } }
+          else if (active.auth) prov = 'Google 官方';
+        }
+        if (!prov) prov = '未配置';
+        model = modelStr || '未指定模型';
+        out[app] = { app, label: AI_APPS[app].label, configured: true, provider: prov, model, summary: prov + ' / ' + model };
+      }
+    }
+    if (!configured) out[app] = { app, label: AI_APPS[app].label, configured: false, provider: '未配置', model: '', summary: '未配置' };
+  }
+  const cur = out[aiCurrentApp] || out.claude;
+  out.currentApp = aiCurrentApp;
+  out.currentLabel = AI_APPS[aiCurrentApp].label;
+  out.quick = { app: aiCurrentApp, label: AI_APPS[aiCurrentApp].label, configured: cur.configured, provider: cur.provider, model: cur.model, summary: cur.summary };
+  return out;
+}
 function aiActiveId(app, active, providers) {
   if (!active) return '';
   if (app === 'claude') { const p = providers.find(x => x.base === active.base); return p ? p.id : ''; }
@@ -2739,7 +2775,7 @@ function aiHtml(cspSource) {
 ${OV_CSS}
 </style></head><body>
 <div id="tabs"></div>
-<div id="top"><span class="title">⚡ AI 模型切换 · v${EXT_VERSION}</span><button id="bARefresh">刷新</button><button id="bAAdd">添加自定义供应商</button><button id="bARestore">恢复默认预设</button></div>
+<div id="top"><button id="bABack">← 设置</button><span class="title">⚡ AI 模型切换 · v${EXT_VERSION}</span><button id="bARefresh">刷新</button><button id="bAAdd">添加自定义供应商</button><button id="bARestore">恢复默认预设</button></div>
 <div id="note"></div>
 <div id="cards"></div>
 <div id="toast"></div>${OV_HTML}
@@ -3026,6 +3062,7 @@ window.addEventListener('message', e => { const m = e.data;
   else if (m.type === 'toast') toast(m.msg);
   else if (m.type === 'error') { if ($('ov').classList.contains('show')) ovErr(m.msg); else toast('⚠ ' + m.msg); }
 });
+$('bABack').onclick = () => api.postMessage({ type: 'openSettings' });
 $('bARefresh').onclick = () => api.postMessage({ type: 'refresh', app: curApp });
 $('bAAdd').onclick = () => ovOpen('添加自定义供应商 · ' + curApp, '填写后点确定或按回车；点取消关闭。', aiFields(curApp, null), vals => api.postMessage({ type: 'op', op: 'addCustom', app: curApp, fields: vals }));
 $('bARestore').onclick = () => api.postMessage({ type: 'op', op: 'restore', app: curApp });
@@ -3044,6 +3081,7 @@ function openAiPanel(app, tab) {
   aiPanel.webview.onDidReceiveMessage(async m => {
     try {
       if (m.type === 'ready') await refreshAi(aiCurrentApp);
+      else if (m.type === 'openSettings') await openSettingsPanel();
       else if (m.type === 'refresh') { if (m.app) aiCurrentApp = aiApp(m.app); await refreshAi(aiCurrentApp); }
       else if (m.type === 'app') { aiCurrentApp = aiApp(m.app); await refreshAi(aiCurrentApp); }
       else if (m.type === 'op') await aiOp(m);
@@ -3562,749 +3600,90 @@ function openFolderModalInPanel(kind) {
 }
 
 // ============================================================
-// v0.11.0：代理（Clash 订阅简版，mihomo 内核）
-// 只监听 127.0.0.1:7890（mixed-port）+ 127.0.0.1:9090（external-controller，随机 secret）；
-// 不接管全机 VPN/浏览器，只给读取 HTTP_PROXY/HTTPS_PROXY 的终端与 Claude Code / Codex / Gemini CLI 用。
+// v0.12.0：旧版代理残留一次性清理（v0.11.0 曾写入 ~/.bashrc / ~/.zshrc 环境变量块、~/.termux-file-bridge/proxy、bin/mihomo）
+// 仅在激活时执行：移除自己的标记块；只停 cmdline 确实指向 .termux-file-bridge/bin/mihomo 的进程；删除残留文件；绝不碰 ~/.claude/settings.json。
 // ============================================================
-const PROXY_PORT_DEFAULT = 7890;
-const PROXY_CONTROLLER_PORT_DEFAULT = 9090;
-const PROXY_DNS_PORT_DEFAULT = 1053;
-const PROXY_SUB_UA_PRIMARY = 'clash-verge/v1.7.7';
-const PROXY_SUB_UA_FALLBACK = 'clash.meta';
-const PROXY_TEST_TARGET = 'https://www.gstatic.com/generate_204';
-const MIHOMO_VERSION = 'v1.19.35';
-const MIHOMO_ASSETS = {
-  arm64: {
-    arch: 'arm64', file: 'mihomo-linux-arm64-v1.19.35.gz', bytes: 20698645,
-    sha256: 'c905e5b269be631c0b0335ea23e26693d168f01ffc6bedcd818f6e7fa86fcf94',
-    urls: [
-      'https://aka.doubaocdn.com/s/0IVIpGGdVV',
-      'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-arm64-v1.19.35.gz'
-    ]
-  },
-  x64: {
-    arch: 'x64', file: 'mihomo-linux-amd64-v1.19.35.gz', bytes: 22748602,
-    sha256: '1230ba33f77f9da3a79583a4ebaacf12c4fb61884a4e9f178e96ced3f685f72a',
-    urls: [
-      'https://aka.doubaocdn.com/s/2jAZsMDmIL',
-      'https://github.com/MetaCubeX/mihomo/releases/download/v1.19.35/mihomo-linux-amd64-v1.19.35.gz'
-    ]
+const LEGACY_PROXY_BLOCK_START = '# >>> termux-file-bridge proxy >>>';
+const LEGACY_PROXY_BLOCK_END = '# <<< termux-file-bridge proxy <<<';
+const LEGACY_PROXY_CLEANUP_NOTIFIED_KEY = 'legacyProxyCleanupNotified_v012';
+function stripLegacyProxyBlock(text) {
+  const raw = String(text === undefined || text === null ? '' : text);
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const lines = raw.split(/\r?\n/);
+  const out = [];
+  let inBlock = false, removed = false;
+  for (const line of lines) {
+    const t = line.trim();
+    if (!inBlock && t === LEGACY_PROXY_BLOCK_START) { inBlock = true; removed = true; continue; }
+    if (inBlock) { if (t === LEGACY_PROXY_BLOCK_END) inBlock = false; continue; }
+    out.push(line);
   }
-};
-const PROXY_BLOCK_START = '# >>> termux-file-bridge proxy >>>';
-const PROXY_BLOCK_END = '# <<< termux-file-bridge proxy <<<';
-let proxyChild = null, proxyLastExit = null, proxyLastTest = null, proxyStartingPromise = null;
-
-function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
-function fmtTime(ts) { try { return ts ? new Date(ts).toLocaleString() : '从未'; } catch (e) { return '从未'; } }
-function proxyDirAbs() { return path.join(bridgeDataRoot(), 'proxy'); }
-function proxySubPath() { return path.join(proxyDirAbs(), 'sub.yaml'); }
-function proxyConfigPath() { return path.join(proxyDirAbs(), 'config.yaml'); }
-function proxyStatePath() { return path.join(proxyDirAbs(), 'proxy.json'); }
-function proxyPidPath() { return path.join(proxyDirAbs(), 'mihomo.pid'); }
-function proxyBinDir() { return path.join(bridgeDataRoot(), 'bin'); }
-function proxyBuiltinBin() { return path.join(proxyBinDir(), 'mihomo'); }
-function ensureDirSync(dir) { try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {} }
-function sha256Hex(buf) { return crypto.createHash('sha256').update(buf).digest('hex'); }
-
-// ---------- mihomo 内核文件与下载源 ----------
-function mihomoAssetForArch(arch) { return MIHOMO_ASSETS[arch] || null; }
-function findMihomoBinary() {
-  const builtin = proxyBuiltinBin();
-  try { if (fs.existsSync(builtin) && fs.statSync(builtin).isFile()) return { path: builtin, source: 'builtin' }; } catch (e) {}
-  const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
-  for (const d of dirs) {
-    const p = path.join(d, 'mihomo');
-    try { if (fs.existsSync(p) && fs.statSync(p).isFile()) return { path: p, source: 'path' }; } catch (e) {}
-  }
-  return { path: '', source: '' };
+  if (!removed) return { changed: false, text: raw };
+  return { changed: true, text: out.join(eol) };
 }
-function readMihomoVersion(bin) {
-  return new Promise(res => {
-    if (!bin) return res({ ok: false, version: '', raw: '' });
+function readLegacyProxyPid(proxyDir) {
+  try {
+    const t = String(fs.readFileSync(path.join(proxyDir, 'mihomo.pid'), 'utf8')).trim();
+    const n = parseInt(t, 10);
+    if (isFinite(n) && n > 1) return n;
+  } catch (e) {}
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(proxyDir, 'proxy.json'), 'utf8')) || {};
+    const n = parseInt(j.pid, 10);
+    if (isFinite(n) && n > 1) return n;
+  } catch (e) {}
+  return 0;
+}
+function isLegacyBridgeMihomoProcess(pid, binPath) {
+  if (!pid || !isFinite(pid) || pid <= 1 || pid === process.pid) return false;
+  try {
+    const raw = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8');
+    const cmd = raw.replace(/\0/g, ' ').trim();
+    if (!cmd) return false;
+    const marker = path.join('.termux-file-bridge', 'bin', 'mihomo');
+    if (cmd.includes(marker)) return true;
+    if (binPath && cmd.includes(binPath)) return true;
+    return false;
+  } catch (e) { return false; }
+}
+function cleanupLegacyProxyResidue(homeOpt) {
+  const home = homeOpt || os.homedir();
+  const root = path.join(home, '.termux-file-bridge');
+  const proxyDir = path.join(root, 'proxy');
+  const binDir = path.join(root, 'bin');
+  const binPath = path.join(binDir, 'mihomo');
+  const result = { changed: false, shellFiles: [], killed: [], removedDir: false, removedBin: false, errors: [] };
+  for (const name of ['.bashrc', '.zshrc']) {
+    const f = path.join(home, name);
     try {
-      execFile(bin, ['-v'], { timeout: 5000 }, (err, stdout, stderr) => {
-        const raw = String(stdout || '') + (stderr ? '\n' + String(stderr) : '');
-        if (err) return res({ ok: false, version: '', raw: raw.trim() });
-        const m = raw.match(/v?(\d+\.\d+\.\d+)/);
-        res({ ok: true, version: m ? ('v' + m[1]) : '', raw: raw.trim() });
-      });
-    } catch (e) { res({ ok: false, version: '', raw: '' }); }
-  });
-}
-async function mihomoStatus() {
-  const f = findMihomoBinary();
-  const asset = mihomoAssetForArch(process.arch);
-  let version = '';
-  if (f.path) { const v = await readMihomoVersion(f.path); if (v.ok) version = v.version || ''; }
-  return {
-    installed: !!f.path, path: f.path, pathShort: f.path ? shortPath(f.path) : '', source: f.source,
-    version, arch: process.arch, supported: !!asset,
-    assetName: asset ? asset.file : '', assetSha256: asset ? asset.sha256 : '', assetBytes: asset ? asset.bytes : 0
-  };
-}
-
-// ---------- 通用 HTTP（订阅拉取 / mihomo 控制端口 / 内核下载） ----------
-function httpRequestRaw(method, urlStr, opts) {
-  opts = opts || {};
-  return new Promise((resolve, reject) => {
-    let u;
-    try { u = new URL(urlStr); } catch (e) { return reject(new Error('URL 格式无效：' + urlStr)); }
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return reject(new Error('只支持 http:// 或 https:// 地址'));
-    const mod = u.protocol === 'https:' ? https : http;
-    const headers = Object.assign({}, opts.headers || {});
-    let body = opts.body;
-    if (body !== undefined && body !== null && typeof body !== 'string' && !Buffer.isBuffer(body)) body = JSON.stringify(body);
-    if (body !== undefined && body !== null) {
-      if (!headers['Content-Type'] && !headers['content-type']) headers['Content-Type'] = 'application/json';
-      headers['Content-Length'] = Buffer.byteLength(body);
-    }
-    const req = mod.request(u, { method: method || 'GET', headers }, res => {
-      const chunks = []; let size = 0; const maxBytes = opts.maxBytes || (8 * 1024 * 1024);
-      res.on('data', c => {
-        size += c.length;
-        if (size > maxBytes) { try { req.destroy(new Error('响应内容过大')); } catch (e) {} return; }
-        chunks.push(c);
-      });
-      res.on('end', () => resolve({ status: res.statusCode || 0, headers: res.headers || {}, body: Buffer.concat(chunks) }));
-      res.on('error', reject);
-    });
-    req.setTimeout(opts.timeoutMs || 10000, () => { try { req.destroy(new Error('请求超时')); } catch (e) {} });
-    req.on('error', reject);
-    if (body !== undefined && body !== null) req.write(body);
-    req.end();
-  });
-}
-async function httpGetBuffer(urlStr, opts) {
-  opts = opts || {};
-  let cur = String(urlStr || ''); const maxR = opts.maxRedirects === undefined ? 5 : opts.maxRedirects;
-  for (let i = 0; i <= maxR; i++) {
-    const r = await httpRequestRaw('GET', cur, opts);
-    if ([301, 302, 303, 307, 308].includes(r.status) && r.headers && r.headers.location) {
-      cur = new URL(String(r.headers.location), cur).href;
-      continue;
-    }
-    return r;
-  }
-  throw new Error('重定向次数过多');
-}
-function friendlyNetErr(e) {
-  const m = String((e && e.message) || e || '');
-  const code = e && e.code;
-  if (/超时|timed? ?out/i.test(m) || code === 'ETIMEDOUT') return '请求超时，请检查网络或订阅链接';
-  if (code === 'ENOTFOUND' || /ENOTFOUND|getaddrinfo/i.test(m)) return '域名解析失败，请检查链接是否正确';
-  if (code === 'ECONNREFUSED' || /ECONNREFUSED/.test(m)) return '连接被拒绝（目标服务器未响应）';
-  if (code === 'ECONNRESET' || /ECONNRESET|socket hang up/i.test(m)) return '连接被重置';
-  if (/只支持 http|URL 格式无效/.test(m)) return m;
-  return m.slice(0, 180);
-}
-
-// ---------- 订阅解析：Clash YAML 直用 / base64 分享链接转换常见 vmess/vless/trojan/ss ----------
-function isClashYaml(text) { return /^\s*proxies\s*:/m.test(String(text || '')); }
-function ensureTrailingNewline(s) { s = String(s || ''); return s.endsWith('\n') ? s : s + '\n'; }
-function countClashProxies(yaml) {
-  const m = String(yaml || '').match(/^\s*-\s*(?:\{[^}\n]*\bname["']?\s*:|name\s*:)/gm);
-  if (m && m.length) return m.length;
-  const flow = String(yaml || '').match(/["']?name["']?\s*:/g);
-  return flow ? flow.length : 0;
-}
-function tryBase64Text(s) {
-  const clean = String(s || '').replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
-  if (!clean || !/^[A-Za-z0-9+/=]+$/.test(clean)) return '';
-  try {
-    const b = Buffer.from(clean, 'base64');
-    if (!b.length) return '';
-    const t = b.toString('utf8');
-    if (t.includes('\ufffd')) return '';
-    return t;
-  } catch (e) { return ''; }
-}
-function parseVmessUri(uri) {
-  try {
-    const rest = String(uri).slice('vmess://'.length).split('#')[0];
-    const txt = tryBase64Text(rest) || Buffer.from(rest, 'base64').toString('utf8');
-    const j = JSON.parse(txt);
-    if (!j || !j.add || !j.port || !j.id) return null;
-    const node = { name: String(j.ps || j.add), type: 'vmess', server: String(j.add), port: Number(j.port), uuid: String(j.id), alterId: Number(j.aid || 0), cipher: String(j.scy || 'auto'), udp: true };
-    if (String(j.tls) === 'tls' || j.tls === true) { node.tls = true; node.servername = String(j.sni || j.host || j.add); }
-    const net = String(j.net || 'tcp');
-    if (net === 'ws') { node.network = 'ws'; node['ws-opts'] = { path: String(j.path || '/') }; if (j.host) node['ws-opts'].headers = { Host: String(j.host) }; }
-    else if (net === 'grpc') { node.network = 'grpc'; node['grpc-opts'] = { 'grpc-service-name': String(j.path || '') }; }
-    else if (net === 'h2') { node.network = 'h2'; node['h2-opts'] = { host: j.host ? [String(j.host)] : [], path: String(j.path || '/') }; }
-    return node;
-  } catch (e) { return null; }
-}
-function parseVlessUri(uri) {
-  try {
-    const u = new URL(uri); if (!u.username || !u.hostname || !u.port) return null;
-    const q = u.searchParams; const name = decodeURIComponent((u.hash || '').replace(/^#/, '')) || u.hostname;
-    const node = { name, type: 'vless', server: u.hostname, port: Number(u.port), uuid: decodeURIComponent(u.username), udp: true };
-    const sec = q.get('security') || q.get('tls') || '';
-    if (sec === 'tls' || sec === 'reality' || sec === 'xtls') {
-      node.tls = true; node.servername = q.get('sni') || q.get('host') || u.hostname;
-      if (q.get('allowInsecure') === '1') node['skip-cert-verify'] = true;
-      if (sec === 'reality') { node['reality-opts'] = { 'public-key': q.get('pbk') || '', 'short-id': q.get('sid') || '' }; node['client-fingerprint'] = q.get('fp') || 'chrome'; }
-    }
-    if (q.get('flow')) node.flow = q.get('flow');
-    const net = q.get('type') || 'tcp';
-    if (net === 'ws') { node.network = 'ws'; node['ws-opts'] = { path: q.get('path') || '/' }; if (q.get('host')) node['ws-opts'].headers = { Host: q.get('host') }; }
-    else if (net === 'grpc') { node.network = 'grpc'; node['grpc-opts'] = { 'grpc-service-name': q.get('serviceName') || q.get('path') || '' }; }
-    return node;
-  } catch (e) { return null; }
-}
-function parseTrojanUri(uri) {
-  try {
-    const u = new URL(uri); if (!u.username || !u.hostname || !u.port) return null;
-    const q = u.searchParams; const name = decodeURIComponent((u.hash || '').replace(/^#/, '')) || u.hostname;
-    const node = { name, type: 'trojan', server: u.hostname, port: Number(u.port), password: decodeURIComponent(u.username), skipCertVerify: true, udp: true };
-    node.sni = q.get('sni') || q.get('peer') || u.hostname;
-    if (q.get('allowInsecure') === '1') node['skip-cert-verify'] = true;
-    const net = q.get('type') || 'tcp';
-    if (net === 'ws') { node.network = 'ws'; node['ws-opts'] = { path: q.get('path') || '/' }; if (q.get('host')) node['ws-opts'].headers = { Host: q.get('host') }; }
-    else if (net === 'grpc') { node.network = 'grpc'; node['grpc-opts'] = { 'grpc-service-name': q.get('serviceName') || q.get('path') || '' }; }
-    return node;
-  } catch (e) { return null; }
-}
-function parseSsUri(uri) {
-  try {
-    const raw = String(uri).slice('ss://'.length);
-    const hashIdx = raw.indexOf('#'); const body = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
-    const name = hashIdx >= 0 ? (decodeURIComponent(raw.slice(hashIdx + 1)) || 'SS') : 'SS';
-    let method = '', password = '', hostport = '';
-    const at = body.lastIndexOf('@');
-    if (at >= 0) {
-      let userinfo = body.slice(0, at); hostport = body.slice(at + 1);
-      let dec = tryBase64Text(userinfo);
-      const plain = dec && dec.includes(':') ? dec : decodeURIComponent(userinfo);
-      const i = plain.indexOf(':');
-      if (i < 0) return null;
-      method = plain.slice(0, i); password = plain.slice(i + 1);
-    } else {
-      const dec = tryBase64Text(body); if (!dec) return null;
-      const at2 = dec.lastIndexOf('@'); if (at2 < 0) return null;
-      const i = dec.indexOf(':'); if (i < 0) return null;
-      method = dec.slice(0, i); password = dec.slice(i + 1, at2); hostport = dec.slice(at2 + 1);
-    }
-    if (hostport.includes('?')) hostport = hostport.split('?')[0];
-    const u = new URL('http://' + hostport);
-    if (!u.hostname || !u.port || !method || !password) return null;
-    return { name, type: 'ss', server: u.hostname, port: Number(u.port), cipher: method, password, udp: true };
-  } catch (e) { return null; }
-}
-function parseShareLinks(text) {
-  const out = []; const seen = {};
-  for (const rawLine of String(text || '').split(/\r?\n/)) {
-    const line = rawLine.trim(); if (!line) continue;
-    const low = line.toLowerCase();
-    let node = null;
-    if (low.startsWith('vmess://')) node = parseVmessUri(line);
-    else if (low.startsWith('vless://')) node = parseVlessUri(line);
-    else if (low.startsWith('trojan://')) node = parseTrojanUri(line);
-    else if (low.startsWith('ss://')) node = parseSsUri(line);
-    if (!node) continue;
-    let nm = String(node.name || node.server || '节点').trim() || '节点';
-    let base = nm, k = 2; while (seen[nm]) { nm = base + ' ' + (k++); } seen[nm] = true; node.name = nm;
-    out.push(node);
-  }
-  return out;
-}
-function normalizeSubscription(raw) {
-  const text = String(raw || '').replace(/^\uFEFF/, '').trim();
-  if (!text) return { ok: false, msg: '订阅内容为空：请检查订阅地址是否正确' };
-  if (/^(<!doctype html|<html|<\?xml)/i.test(text.slice(0, 300)) || /<html[\s>]/i.test(text.slice(0, 500))) {
-    return { ok: false, msg: '订阅返回的是网页而不是 Clash 配置：请在机场后台复制 Clash 格式订阅地址（或检查链接是否过期）' };
-  }
-  if (isClashYaml(text)) {
-    const count = countClashProxies(text);
-    if (count <= 0) return { ok: false, msg: 'Clash 订阅里没有找到可用节点（proxies 为空）' };
-    return { ok: true, format: 'clash', yaml: ensureTrailingNewline(text), count };
-  }
-  const decoded = tryBase64Text(text);
-  if (decoded && isClashYaml(decoded)) {
-    const count = countClashProxies(decoded);
-    if (count > 0) return { ok: true, format: 'clash', yaml: ensureTrailingNewline(decoded), count };
-  }
-  const nodes = parseShareLinks(decoded || text);
-  if (nodes.length) return { ok: true, format: 'base64', yaml: 'proxies:\n' + JSON.stringify(nodes, null, 2) + '\n', count: nodes.length, nodes };
-  return { ok: false, msg: '订阅内容无法识别：请在机场后台复制 Clash 格式订阅地址（返回 Clash YAML，或 vmess/vless/trojan/ss 分享链接列表）' };
-}
-async function fetchSubscriptionNormalized(url) {
-  let lastMsg = '';
-  for (const ua of [PROXY_SUB_UA_PRIMARY, PROXY_SUB_UA_FALLBACK]) {
-    try {
-      const r = await httpGetBuffer(url, { headers: { 'User-Agent': ua, 'Accept': '*/*' }, timeoutMs: 20000, maxBytes: 16 * 1024 * 1024 });
-      if (r.status < 200 || r.status >= 300) { lastMsg = '订阅服务器返回 HTTP ' + r.status; continue; }
-      const n = normalizeSubscription(r.body.toString('utf8'));
-      if (n.ok) return Object.assign({ ok: true, ua }, n);
-      lastMsg = n.msg;
-    } catch (e) { lastMsg = '订阅拉取失败：' + friendlyNetErr(e); }
-  }
-  return { ok: false, msg: lastMsg || '订阅拉取失败' };
-}
-
-// ---------- 配置与状态存储 ~/.termux-file-bridge/proxy/ + 内核 ~/.termux-file-bridge/bin/mihomo ----------
-function proxyDefaultConfig() {
-  return { subUrl: '', port: PROXY_PORT_DEFAULT, controllerPort: PROXY_CONTROLLER_PORT_DEFAULT, selectedNode: '', secret: '', enabled: false, updateTime: 0, subFormat: '', nodeCount: 0, pid: 0 };
-}
-function readProxyConfig() {
-  const d = proxyDefaultConfig();
-  try {
-    const o = JSON.parse(fs.readFileSync(proxyStatePath(), 'utf8')) || {};
-    const out = Object.assign(d, o);
-    out.port = (Number(out.port) >= 1024 && Number(out.port) <= 65535) ? Number(out.port) : PROXY_PORT_DEFAULT;
-    out.controllerPort = (Number(out.controllerPort) >= 1024 && Number(out.controllerPort) <= 65535) ? Number(out.controllerPort) : PROXY_CONTROLLER_PORT_DEFAULT;
-    out.secret = String(out.secret || '');
-    out.subUrl = String(out.subUrl || '');
-    out.selectedNode = String(out.selectedNode || '');
-    out.enabled = out.enabled === true;
-    out.pid = Number(out.pid) > 1 ? Number(out.pid) : 0;
-    out.updateTime = Number(out.updateTime) || 0;
-    out.nodeCount = Number(out.nodeCount) || 0;
-    out.subFormat = String(out.subFormat || '');
-    return out;
-  } catch (e) { return d; }
-}
-function writeProxyConfig(st) {
-  try { ensureDirSync(proxyDirAbs()); fs.writeFileSync(proxyStatePath(), JSON.stringify(st || {}, null, 2)); } catch (e) { log('写入 proxy.json 失败：' + ((e && e.message) || e)); }
-}
-function ensureProxyConfig() {
-  const st = readProxyConfig(); let changed = false;
-  if (!st.secret) { st.secret = crypto.randomBytes(16).toString('hex'); changed = true; }
-  if (!fs.existsSync(proxyStatePath())) changed = true;
-  if (changed) writeProxyConfig(st);
-  return st;
-}
-function generateMihomoConfig(st) {
-  const port = (st && st.port) || PROXY_PORT_DEFAULT;
-  const cp = (st && st.controllerPort) || PROXY_CONTROLLER_PORT_DEFAULT;
-  const secret = String((st && st.secret) || '');
-  return [
-    '# 由 Termux 文件桥 v' + EXT_VERSION + ' 自动生成；修改订阅/节点/端口后会重写',
-    'mixed-port: ' + port,
-    'allow-lan: false',
-    'bind-address: 127.0.0.1',
-    'mode: rule',
-    'log-level: info',
-    'ipv6: false',
-    'external-controller: 127.0.0.1:' + cp,
-    'secret: "' + secret + '"',
-    'dns:',
-    '  enable: true',
-    '  ipv6: false',
-    '  listen: 127.0.0.1:' + PROXY_DNS_PORT_DEFAULT,
-    '  enhanced-mode: fake-ip',
-    '  fake-ip-range: 198.18.0.1/16',
-    '  default-nameserver:',
-    '    - 223.5.5.5',
-    '    - 119.29.29.29',
-    '  nameserver:',
-    '    - 223.5.5.5',
-    '    - 119.29.29.29',
-    'proxy-providers:',
-    '  sub:',
-    '    type: file',
-    '    path: ./sub.yaml',
-    '    health-check:',
-    '      enable: false',
-    'proxy-groups:',
-    '  - name: PROXY',
-    '    type: select',
-    '    use:',
-    '      - sub',
-    'rules:',
-    '  - MATCH,PROXY',
-    ''
-  ].join('\n');
-}
-function writeMihomoConfigFile(st) {
-  ensureDirSync(proxyDirAbs());
-  atomicWriteSync(proxyConfigPath(), generateMihomoConfig(st));
-}
-function atomicWriteSync(file, content) {
-  try { ensureDirSync(path.dirname(file)); const tmp = file + '.tmp-' + process.pid; fs.writeFileSync(tmp, content); fs.renameSync(tmp, file); return true; }
-  catch (e) { try { fs.writeFileSync(file, content); return true; } catch (e2) { return false; } }
-}
-function readPidFile() { try { const n = parseInt(String(fs.readFileSync(proxyPidPath(), 'utf8')).trim(), 10); return (isFinite(n) && n > 1) ? n : 0; } catch (e) { return 0; } }
-function writePidFile(pid) { try { ensureDirSync(proxyDirAbs()); fs.writeFileSync(proxyPidPath(), String(pid)); } catch (e) {} }
-function removePidFile() { try { fs.unlinkSync(proxyPidPath()); } catch (e) {} }
-function currentProxyPid() { const p = readPidFile(); if (p) return p; const st = readProxyConfig(); return st.pid || 0; }
-function isPidAlive(pid) {
-  pid = Number(pid); if (!isFinite(pid) || pid <= 1 || pid === process.pid) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return e && e.code === 'EPERM'; }
-}
-
-// ---------- mihomo 控制端口 API ----------
-async function proxyApi(method, apiPath, body, opts) {
-  const st = readProxyConfig(); const base = 'http://127.0.0.1:' + (st.controllerPort || PROXY_CONTROLLER_PORT_DEFAULT);
-  try {
-    const r = await httpRequestRaw(method, base + apiPath, { headers: { Authorization: 'Bearer ' + (st.secret || '') }, body, timeoutMs: (opts && opts.timeoutMs) || 1500 });
-    let data = null;
-    if (r.body && r.body.length) { try { data = JSON.parse(r.body.toString('utf8')); } catch (e) { data = null; } }
-    if (r.status >= 200 && r.status < 300) return { ok: true, status: r.status, data: data || {} };
-    const m = (data && (data.message || data.error)) || ('HTTP ' + r.status);
-    return { ok: false, status: r.status, msg: m, data };
-  } catch (e) {
-    const raw = String((e && e.message) || e || '');
-    let msg = 'mihomo 控制端口请求失败：' + raw.slice(0, 120);
-    if (/超时/.test(raw)) msg = 'mihomo 控制端口响应超时';
-    else if ((e && e.code === 'ECONNREFUSED') || /ECONNREFUSED/.test(raw)) msg = '无法连接 mihomo 控制端口（内核未运行）';
-    return { ok: false, status: 0, msg };
-  }
-}
-async function proxyNodes() {
-  const r = await proxyApi('GET', '/proxies/PROXY');
-  if (!r.ok) return { ok: false, msg: '读取节点失败：' + r.msg };
-  const all = Array.isArray(r.data && r.data.all) ? r.data.all.map(String) : [];
-  const now = String((r.data && r.data.now) || '');
-  return { ok: true, all, now };
-}
-
-// ---------- 内核安装（下载 → SHA-256 校验 → gzip 解压 → chmod 755） ----------
-async function installMihomoKernel() {
-  const asset = mihomoAssetForArch(process.arch);
-  if (!asset) return { ok: false, msg: '当前 CPU 架构 ' + process.arch + ' 暂不支持自动安装 mihomo 内核（支持 arm64 / x64）' };
-  let lastErr = '';
-  let goodBuf = null, fromUrl = '';
-  for (const url of asset.urls) {
-    try {
-      const r = await httpGetBuffer(url, { headers: { 'User-Agent': 'termux-file-bridge/' + EXT_VERSION }, timeoutMs: 180000, maxBytes: 80 * 1024 * 1024 });
-      if (r.status < 200 || r.status >= 300) { lastErr = 'HTTP ' + r.status; continue; }
-      const hex = sha256Hex(r.body);
-      if (hex !== asset.sha256) { lastErr = 'SHA-256 校验失败（下载到 ' + hex.slice(0, 12) + '…，期望 ' + asset.sha256.slice(0, 12) + '…）'; continue; }
-      if (r.body.length !== asset.bytes) { lastErr = '文件大小不符（' + r.body.length + ' 字节，期望 ' + asset.bytes + ' 字节）'; continue; }
-      goodBuf = r.body; fromUrl = url; break;
-    } catch (e) { lastErr = friendlyNetErr(e); }
-  }
-  if (!goodBuf) return { ok: false, msg: '下载 mihomo 内核失败（默认源与 GitHub 均不可用）：' + (lastErr || '未知错误') };
-  let binBuf;
-  try { binBuf = zlib.gunzipSync(goodBuf); } catch (e) { return { ok: false, msg: '解压 mihomo 内核失败：' + ((e && e.message) || e) }; }
-  try {
-    ensureDirSync(proxyBinDir());
-    const dest = proxyBuiltinBin(); const tmp = dest + '.tmp-' + process.pid;
-    fs.writeFileSync(tmp, binBuf); fs.chmodSync(tmp, 0o755); fs.renameSync(tmp, dest);
-  } catch (e) { return { ok: false, msg: '写入 mihomo 内核失败：' + ((e && e.message) || e) }; }
-  const ver = await readMihomoVersion(proxyBuiltinBin());
-  const host = (() => { try { return new URL(fromUrl).host; } catch (e) { return '下载源'; } })();
-  log('mihomo 内核已安装：' + proxyBuiltinBin() + '（' + host + '，sha256 校验通过）');
-  return { ok: true, msg: 'mihomo 内核安装成功（' + (ver.version || MIHOMO_VERSION) + '，SHA-256 校验通过，来源 ' + host + '）', version: ver.version || '', path: proxyBuiltinBin(), sourceUrl: fromUrl };
-}
-
-// ---------- shell 环境变量块（~/.bashrc + 存在时的 ~/.zshrc） ----------
-function shellProxyBlock(port) {
-  const u = 'http://127.0.0.1:' + (port || PROXY_PORT_DEFAULT);
-  return [
-    PROXY_BLOCK_START,
-    '# 由 Termux 文件桥代理设置自动写入；停用代理会移除此块（不接管全机 VPN，仅终端 / AI CLI 读取这些变量）',
-    'export HTTP_PROXY="' + u + '"',
-    'export HTTPS_PROXY="' + u + '"',
-    'export ALL_PROXY="' + u + '"',
-    'export NO_PROXY="localhost,127.0.0.1,::1"',
-    'export http_proxy="' + u + '"',
-    'export https_proxy="' + u + '"',
-    'export all_proxy="' + u + '"',
-    'export no_proxy="localhost,127.0.0.1,::1"',
-    PROXY_BLOCK_END
-  ].join('\n');
-}
-function applyShellBlockText(content, block) {
-  let t = String(content === undefined || content === null ? '' : content);
-  const re = /\n?# >>> termux-file-bridge proxy >>>[\s\S]*?# <<< termux-file-bridge proxy <<<\n?/g;
-  t = t.replace(re, '\n').replace(/^\n+/, '').replace(/\n{3,}/g, '\n\n').replace(/\n{2,}$/, '\n');
-  if (t && !t.endsWith('\n')) t += '\n';
-  if (!block) return t.replace(/\n+$/, '\n');
-  if (t) t += '\n';
-  return t + block + '\n';
-}
-function shellRcFiles() {
-  const home = os.homedir(); const out = [path.join(home, '.bashrc')];
-  const z = path.join(home, '.zshrc');
-  if (fs.existsSync(z)) out.push(z);
-  return out;
-}
-function updateShellProxyBlocks(enable, port) {
-  const block = enable ? shellProxyBlock(port) : '';
-  const files = []; let err = '';
-  for (const p of shellRcFiles()) {
-    try {
-      if (!enable && !fs.existsSync(p)) continue;
-      let old = ''; try { old = fs.readFileSync(p, 'utf8'); } catch (e) { old = ''; }
-      const next = applyShellBlockText(old, block);
-      atomicWriteSync(p, next);
-      files.push(p);
-    } catch (e) { err = String((e && e.message) || e); }
-  }
-  return { ok: !err, files, msg: err };
-}
-
-// ---------- 启动 / 停止 / 状态 / 启用开关 ----------
-async function startProxy(opts) {
-  if (proxyStartingPromise) return proxyStartingPromise;
-  proxyStartingPromise = startProxyInner(opts || {}).catch(e => ({ ok: false, msg: '启动 mihomo 失败：' + ((e && e.message) || e) })).finally(() => { proxyStartingPromise = null; });
-  return proxyStartingPromise;
-}
-async function startProxyInner(opts) {
-  const st = ensureProxyConfig();
-  if (!st.subUrl || !fs.existsSync(proxySubPath())) return { ok: false, msg: '尚未配置订阅：请先点「设置订阅地址」并更新订阅' };
-  const ms = await mihomoStatus();
-  if (!ms.installed) return { ok: false, msg: '未安装 mihomo 内核：请先点「安装 mihomo 内核」' };
-  const oldPid = currentProxyPid();
-  if (oldPid && isPidAlive(oldPid)) {
-    if (!opts.restart) {
-      const v = await proxyApi('GET', '/version', null, { timeoutMs: 800 });
-      if (v.ok) {
-        const pn = await proxyNodes();
-        st.pid = oldPid; writeProxyConfig(st);
-        return { ok: true, already: true, msg: '代理已在运行（127.0.0.1:' + st.port + '）', nodes: pn.ok ? pn.all : [], current: pn.ok ? pn.now : '' };
+      if (!fs.existsSync(f)) continue;
+      const raw = fs.readFileSync(f, 'utf8');
+      const r = stripLegacyProxyBlock(raw);
+      if (r.changed) {
+        fs.writeFileSync(f, r.text);
+        result.shellFiles.push(f);
+        result.changed = true;
       }
-    }
-    try { process.kill(oldPid, 'SIGTERM'); } catch (e) {}
-    let waited = 0; while (waited < 1500 && isPidAlive(oldPid)) { await sleep(100); waited += 100; }
-    if (isPidAlive(oldPid)) { try { process.kill(oldPid, 'SIGKILL'); } catch (e) {} await sleep(200); }
-    removePidFile(); st.pid = 0; writeProxyConfig(st);
-  } else if (oldPid && !isPidAlive(oldPid)) { removePidFile(); st.pid = 0; writeProxyConfig(st); }
-  writeMihomoConfigFile(st);
-  const dir = proxyDirAbs(); ensureDirSync(dir);
-  const logPath = path.join(dir, 'mihomo.log'); let fd = -1;
-  try { fd = fs.openSync(logPath, 'a'); } catch (e) { fd = -1; }
-  let child;
-  try {
-    child = spawn(ms.path, ['-d', dir, '-f', path.join(dir, 'config.yaml')], {
-      cwd: dir, detached: true,
-      stdio: ['ignore', fd >= 0 ? fd : 'ignore', fd >= 0 ? fd : 'ignore'],
-      env: Object.assign({}, process.env, { HOME: os.homedir() })
-    });
-  } catch (e) {
-    if (fd >= 0) { try { fs.closeSync(fd); } catch (e2) {} }
-    return { ok: false, msg: '启动 mihomo 失败：' + ((e && e.message) || e) };
+    } catch (e) { const m = '清理 ' + name + ' 旧版环境变量块失败：' + ((e && e.message) || e); result.errors.push(m); log(m); }
   }
-  if (fd >= 0) { try { fs.closeSync(fd); } catch (e) {} }
-  proxyChild = child; proxyLastExit = null;
-  child.on('exit', (code, signal) => {
-    proxyLastExit = { code, signal, at: Date.now(), pid: child.pid };
-    if (proxyChild === child) proxyChild = null;
+  if (fs.existsSync(proxyDir)) {
     try {
-      if (readPidFile() === child.pid) {
-        removePidFile(); const s2 = readProxyConfig();
-        if (s2.pid === child.pid) { s2.pid = 0; writeProxyConfig(s2); }
+      const pid = readLegacyProxyPid(proxyDir);
+      if (pid && isLegacyBridgeMihomoProcess(pid, binPath)) {
+        try { process.kill(pid, 'SIGTERM'); result.killed.push(pid); }
+        catch (e) { if (!e || e.code !== 'ESRCH') { const m = '停止旧版内核进程失败（pid ' + pid + '）：' + ((e && e.message) || e); result.errors.push(m); log(m); } }
       }
-    } catch (e) {}
-    log('mihomo 进程退出 pid=' + child.pid + ' code=' + code + (signal ? (' signal=' + signal) : ''));
-  });
-  child.on('error', (e) => { proxyLastExit = { error: String((e && e.message) || e), at: Date.now(), pid: child.pid }; });
-  try { child.unref(); } catch (e) {}
-  st.pid = child.pid; writePidFile(child.pid); writeProxyConfig(st);
-  const t0 = Date.now(); let ready = false;
-  while (Date.now() - t0 < (opts.readyTimeoutMs || 10000)) {
-    if (proxyLastExit && !isPidAlive(child.pid)) break;
-    if (!isPidAlive(child.pid)) { await sleep(100); if (proxyLastExit) break; }
-    const v = await proxyApi('GET', '/version', null, { timeoutMs: 500 });
-    if (v.ok) { ready = true; break; }
-    await sleep(250);
+    } catch (e) { const m = '读取旧版代理进程记录失败：' + ((e && e.message) || e); result.errors.push(m); log(m); }
+    try { fs.rmSync(proxyDir, { recursive: true, force: true }); result.removedDir = true; result.changed = true; }
+    catch (e) { const m = '删除旧版代理目录失败：' + ((e && e.message) || e); result.errors.push(m); log(m); }
   }
-  if (!ready) {
-    let tail = ''; try { const b = fs.readFileSync(logPath, 'utf8'); tail = b.slice(-800).trim(); } catch (e) {}
-    try { if (isPidAlive(child.pid)) process.kill(child.pid, 'SIGKILL'); } catch (e) {}
-    if (proxyChild === child) proxyChild = null;
-    removePidFile(); const s3 = readProxyConfig(); if (s3.pid === child.pid) { s3.pid = 0; writeProxyConfig(s3); }
-    let why = '启动超时（10 秒内控制端口未就绪）';
-    if (proxyLastExit) why = proxyLastExit.error ? ('进程启动失败：' + proxyLastExit.error) : ('进程退出（退出码 ' + proxyLastExit.code + (proxyLastExit.signal ? '，信号 ' + proxyLastExit.signal : '') + '）');
-    return { ok: false, msg: 'mihomo 启动失败：' + why + (tail ? '；日志：' + tail.replace(/\s+/g, ' ').slice(-280) : ''), logTail: tail.slice(-600) };
+  if (fs.existsSync(binPath)) {
+    try { fs.rmSync(binPath, { force: true }); result.removedBin = true; result.changed = true; }
+    catch (e) { const m = '删除旧版内核文件失败：' + ((e && e.message) || e); result.errors.push(m); log(m); }
   }
-  let pn = await proxyNodes();
-  if (pn.ok) {
-    if (st.selectedNode && pn.all.includes(st.selectedNode) && pn.now !== st.selectedNode) { await proxyApi('PUT', '/proxies/PROXY', { name: st.selectedNode }); pn = await proxyNodes(); }
-    const s4 = readProxyConfig(); if (pn.ok && pn.now) { s4.selectedNode = pn.now; writeProxyConfig(s4); }
-  }
-  return { ok: true, msg: 'mihomo 已启动（127.0.0.1:' + st.port + '）', nodes: pn.ok ? pn.all : [], current: pn.ok ? pn.now : '' };
-}
-async function stopProxy() {
-  const st = readProxyConfig(); const pid = currentProxyPid();
-  let wasRunning = false;
-  if (pid && isPidAlive(pid)) {
-    wasRunning = true;
-    try { process.kill(pid, 'SIGTERM'); } catch (e) {}
-    let waited = 0; while (waited < 3000 && isPidAlive(pid)) { await sleep(100); waited += 100; }
-    if (isPidAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch (e) {} await sleep(300); }
-  }
-  removePidFile(); st.pid = 0; writeProxyConfig(st); proxyChild = null;
-  return { ok: true, wasRunning, msg: wasRunning ? '已停止 mihomo' : '代理未在运行' };
-}
-async function restartProxy() {
-  const st = readProxyConfig();
-  await stopProxy();
-  const r = await startProxy({ restart: true });
-  if (r.ok && st.enabled) { /* 保持 enabled=true（stopProxy 不会改 enabled） */ }
-  return r;
-}
-async function setProxyEnabled(enable) {
-  const on = enable === true || enable === 'true';
-  let st = ensureProxyConfig();
-  if (on) {
-    if (!st.subUrl || !fs.existsSync(proxySubPath())) return { ok: false, msg: '请先设置并更新订阅地址，再启用代理' };
-    if (!fs.existsSync(proxyBuiltinBin()) && !findMihomoBinary().path) return { ok: false, msg: '未安装 mihomo 内核：请先点「安装 mihomo 内核」' };
-    const r = await startProxy({ restart: false });
-    if (!r.ok) return r;
-    st = ensureProxyConfig(); st.enabled = true; writeProxyConfig(st);
-    const sh = updateShellProxyBlocks(true, st.port);
-    if (!sh.ok) log('写入 shell 代理环境变量失败：' + sh.msg);
-    return { ok: true, msg: '已开启代理（127.0.0.1:' + st.port + '，已写入 ' + sh.files.map(shortPath).join(' / ') + ' 的代理环境变量；仅对读取这些环境变量的终端 / AI CLI 生效，不接管全机 VPN）', nodes: r.nodes || [], current: r.current || '' };
-  }
-  const sp = await stopProxy();
-  st = ensureProxyConfig(); st.enabled = false; st.pid = 0; writeProxyConfig(st);
-  const sh = updateShellProxyBlocks(false, st.port);
-  return { ok: true, msg: '已关闭代理（已停止 mihomo，并移除 ~/.bashrc 里的文件桥代理环境变量块）', wasRunning: !!sp.wasRunning };
-}
-async function proxyRuntimeStatus() {
-  const st = readProxyConfig();
-  const pid = currentProxyPid();
-  const alive = !!(pid && isPidAlive(pid));
-  let running = false, controllerOk = false, current = '', nodes = [], version = '', stale = false;
-  if (alive) {
-    const v = await proxyApi('GET', '/version', null, { timeoutMs: 800 });
-    if (v.ok) {
-      controllerOk = true; running = true; version = String((v.data && v.data.version) || '');
-      const pn = await proxyNodes();
-      if (pn.ok) { nodes = pn.all; current = pn.now; }
-      else stale = true;
-    } else stale = true;
-  }
-  let statusText, statusMessage = '';
-  if (running) { statusText = '运行中'; statusMessage = '运行中（127.0.0.1:' + st.port + '，当前节点：' + (current || '未选择') + '）'; }
-  else if (st.enabled) {
-    stale = true;
-    statusText = '异常：已启用但内核未运行';
-    statusMessage = alive ? '代理进程无响应（异常状态），可点「重启代理」' : '已启用但 mihomo 进程未运行（可能异常退出），可点「重启代理」或先关闭再重新开启';
-  } else { statusText = '已停止'; statusMessage = '已停止（未启用代理）'; }
-  return { running, stale, alive, pid: pid || 0, controllerOk, current, nodes, version, statusText, statusMessage };
-}
-function maskSubUrl(url) {
-  const s = String(url || '').trim();
-  if (!s) return '未设置订阅地址';
-  try {
-    const u = new URL(s);
-    const tail = (u.pathname || '') + (u.search || '');
-    if (!tail || tail === '/') return u.protocol + '//' + u.host + '/…***';
-    const keep = tail.length > 10 ? tail.slice(0, 10) + '…***' : tail.slice(0, 3) + '***';
-    return u.protocol + '//' + u.host + keep;
-  } catch (e) { return s.slice(0, 8) + '…***'; }
-}
-function validateSubUrl(raw) {
-  const s = String(raw === undefined || raw === null ? '' : raw).trim();
-  if (!s) return { ok: false, msg: '订阅地址不能为空' };
-  if (!/^https?:\/\//i.test(s)) return { ok: false, msg: '订阅地址无效：必须是 http:// 或 https:// 开头的完整链接' };
-  try { const u = new URL(s); if (!u.hostname) throw new Error('no host'); return { ok: true, url: s }; }
-  catch (e) { return { ok: false, msg: '订阅地址无效：链接格式不正确' }; }
-}
-async function saveProxySubscription(rawUrl) {
-  const v = validateSubUrl(rawUrl);
-  if (!v.ok) return v;
-  const f = await fetchSubscriptionNormalized(v.url);
-  if (!f.ok) return { ok: false, msg: f.msg };
-  ensureDirSync(proxyDirAbs());
-  if (!atomicWriteSync(proxySubPath(), f.yaml)) return { ok: false, msg: '保存订阅文件失败：无法写入 ~/.termux-file-bridge/proxy/sub.yaml' };
-  let st = ensureProxyConfig();
-  st.subUrl = v.url; st.updateTime = Date.now(); st.subFormat = f.format; st.nodeCount = f.count;
-  try {
-    writeProxyConfig(st);
-    writeMihomoConfigFile(st);
-    let pn = null;
-    if (st.enabled) {
-      await stopProxy();
-      const r = await startProxy({ restart: true });
-      if (r.ok) pn = await proxyNodes(); else log('订阅更新后重启 mihomo 失败：' + r.msg);
-    }
-    const extra = (st.enabled && pn && pn.ok) ? '，已重新加载 mihomo' : '';
-    return { ok: true, msg: '订阅已保存并更新（' + f.count + ' 个节点，格式 ' + (f.format === 'clash' ? 'Clash YAML' : '分享链接已转换') + '，时间 ' + fmtTime(st.updateTime) + extra + '）', count: f.count, format: f.format };
-  } catch (e) {
-    return { ok: false, msg: '写入代理配置失败：' + ((e && e.message) || e) };
-  }
-}
-async function updateProxySubscription() {
-  const st = readProxyConfig();
-  if (!st.subUrl) return { ok: false, msg: '尚未设置订阅地址：请先点「设置订阅地址」' };
-  return saveProxySubscription(st.subUrl);
-}
-async function proxySelectNode(name) {
-  const nm = String(name || '').trim();
-  if (!nm) return { ok: false, msg: '节点名称不能为空' };
-  const rt = await proxyRuntimeStatus();
-  if (!rt.running) return { ok: false, msg: '代理未运行：请先启用代理并等待 mihomo 启动后再选择节点' };
-  const pn = await proxyNodes();
-  if (!pn.ok) return { ok: false, msg: pn.msg };
-  if (!pn.all.includes(nm)) return { ok: false, msg: '节点不存在：' + nm + '（可能订阅已更新，请刷新后重选）' };
-  const r = await proxyApi('PUT', '/proxies/PROXY', { name: nm });
-  if (!r.ok) return { ok: false, msg: '切换节点失败：' + r.msg };
-  const st = ensureProxyConfig(); st.selectedNode = nm; writeProxyConfig(st);
-  return { ok: true, msg: '已切换节点：' + nm };
-}
-function proxyTestVerdict(res) {
-  res = res || {};
-  const ms = Number(res.ms) || 0; const code = String(res.httpCode === undefined || res.httpCode === null ? '' : res.httpCode).trim();
-  if (code === '204') return { ok: true, httpCode: code, ms, msg: '代理连通正常：HTTP 204（' + ms + ' ms）' };
-  const raw = String(res.errText || '') + ' ' + String(res.error || '') + ' exit ' + String(res.exitCode === undefined ? '' : res.exitCode);
-  let why = '无法通过代理访问外网（节点不可用或网络不通）';
-  if (res.timedOut || /code 28|timed out|超时|exit 28/.test(raw)) why = '连接超时';
-  else if (code && code !== '000') why = '目标返回 HTTP ' + code;
-  else if (/code 35|SSL connect error|TLS|OpenSSL|exit 35/i.test(raw)) why = 'TLS/SSL 握手失败（节点不可用或节点协议错误）';
-  else if (/code 7|Failed to connect|Could not connect|Connection refused|exit 7/i.test(raw)) why = '无法连接代理或节点不可用';
-  else if (/code 97|proxy handshake|SOCKS|exit 97/i.test(raw)) why = '代理握手失败（节点协议错误）';
-  else if (/code 56|CONNECT tunnel failed|Recv failure|exit 56/i.test(raw)) why = '节点拒绝连接或隧道建立失败（节点不可用）';
-  const brief = String(res.errText || '').replace(/\s+/g, ' ').trim().slice(0, 140);
-  return { ok: false, httpCode: code || '000', ms, msg: '代理连通失败：' + why + '（' + ms + ' ms）' + (brief ? '；' + brief : '') };
-}
-async function proxyTestConnectivity() {
-  const rt = await proxyRuntimeStatus();
-  if (!rt.running) {
-    const r = { ok: false, httpCode: '000', ms: 0, msg: rt.stale ? '代理未运行（mihomo 未运行或异常退出）：请先点「重启代理」再测试' : '代理未运行：请先启用代理' };
-    proxyLastTest = Object.assign({ at: Date.now() }, r); return proxyLastTest;
-  }
-  const st = readProxyConfig();
-  const target = process.env.BRIDGE_PROXY_TEST_TARGET || PROXY_TEST_TARGET;
-  const args = ['-x', 'http://127.0.0.1:' + st.port, '-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '10', target];
-  const t0 = Date.now();
-  const run = await new Promise(res => {
-    execFile('curl', args, { timeout: 12500 }, (err, stdout, stderr) => {
-      res({ err, stdout: String(stdout || ''), stderr: String(stderr || ''), ms: Date.now() - t0 });
-    });
-  });
-  const verdict = proxyTestVerdict({
-    httpCode: run.stdout.trim().split(/\s+/).pop(), ms: run.ms,
-    exitCode: run.err ? run.err.code : 0,
-    timedOut: !!(run.err && (run.err.killed || run.err.code === 28 || /code 28/.test(run.stderr || ''))),
-    errText: run.stderr || '', error: run.err ? ((run.err.code === 'ENOENT' ? '未找到 curl（Termux 可执行 pkg install curl）' : run.err.message) || '') : ''
-  });
-  if (run.err && run.err.code === 'ENOENT') { verdict.ok = false; verdict.msg = '代理连通测试失败：未找到 curl（Termux 可执行 pkg install curl）'; }
-  proxyLastTest = Object.assign({ at: Date.now(), target }, verdict);
-  return proxyLastTest;
-}
-async function proxyUiState() {
-  let st; try { st = readProxyConfig(); } catch (e) { st = proxyDefaultConfig(); }
-  let ms = { installed: false, path: '', pathShort: '', version: '', source: '', arch: process.arch, supported: !!mihomoAssetForArch(process.arch), assetName: '', assetSha256: '', assetBytes: 0 };
-  try { ms = await mihomoStatus(); } catch (e) {}
-  let rt = { running: false, stale: false, alive: false, pid: 0, current: '', nodes: [], version: '', statusText: '已停止', statusMessage: '已停止（未启用代理）' };
-  try { rt = await proxyRuntimeStatus(); } catch (e) {}
-  return {
-    enabled: st.enabled, running: rt.running, stale: rt.stale, pid: rt.pid || 0,
-    port: st.port, controllerPort: st.controllerPort,
-    selectedNode: st.selectedNode || rt.current || '', currentNode: rt.current || '', nodes: rt.nodes || [],
-    statusText: rt.statusText || (rt.running ? '运行中' : '已停止'), statusMessage: rt.statusMessage || '',
-    subUrlMasked: maskSubUrl(st.subUrl), hasSubUrl: !!st.subUrl, hasSub: fs.existsSync(proxySubPath()),
-    updateTime: st.updateTime, updateTimeText: fmtTime(st.updateTime), nodeCount: st.nodeCount || 0,
-    kernel: ms, lastTest: proxyLastTest,
-    shellFiles: shellRcFiles().map(shortPath),
-    logTail: (() => { try { return fs.readFileSync(path.join(proxyDirAbs(), 'mihomo.log'), 'utf8').slice(-600); } catch (e) { return ''; } })()
-  };
-}
-async function resumeProxyIfEnabled() {
-  try {
-    const st = readProxyConfig();
-    if (!st.enabled) return { ok: false, skipped: true };
-    const ms = await mihomoStatus();
-    if (!ms.installed || !fs.existsSync(proxySubPath())) return { ok: false, skipped: true };
-    const pid = currentProxyPid();
-    if (pid && isPidAlive(pid)) { const rt = await proxyRuntimeStatus(); if (rt.running) return { ok: true, already: true }; }
-    return await startProxy({ restart: false });
-  } catch (e) { return { ok: false, msg: String((e && e.message) || e) }; }
+  try { if (fs.existsSync(binDir) && fs.readdirSync(binDir).length === 0) fs.rmdirSync(binDir); } catch (e) {}
+  if (result.changed) log('已清理旧版代理残留：' + JSON.stringify({ shellFiles: result.shellFiles.length, killed: result.killed, removedDir: result.removedDir, removedBin: result.removedBin, errors: result.errors.length }));
+  return result;
 }
 // ============================================================
 // v0.10.4：⚙ 设置页面（独立 Webview 面板，取代 QuickPick 菜单；每项改动先弹确认再写入）
@@ -4357,7 +3736,7 @@ async function settingsState() {
     syncing: !!syncing,
     lastSync: ls ? new Date(ls).toLocaleString() : '从未',
     syncMessage: syncProgress && syncProgress.message ? syncProgress.message : '',
-    proxy: await proxyUiState()
+    ai: await aiSettingsSummaries()
   };
 }
 
@@ -4435,6 +3814,12 @@ function settingsPanelHtml(cspSource) {
  .setInfo.ok{color:var(--vscode-testing-iconPassed,#3fb950);opacity:1}
  .setInfo.bad{color:var(--vscode-errorForeground,#f48771);opacity:1}
  .setInfo.busy{opacity:.8}
+ .aiEntries{display:flex;flex-direction:column;gap:8px;margin:8px 0 4px}
+ .aiEntry{display:flex;align-items:center;gap:10px;padding:9px 10px;border:1px solid var(--vscode-panel-border);border-radius:8px;background:var(--vscode-editor-background);flex-wrap:wrap}
+ .aiEntryInfo{flex:1 1 180px;min-width:0}
+ .aiEntryInfo b{font-size:13px;display:block;margin-bottom:2px}
+ .aiSummary{font-size:12px;opacity:.82;line-height:1.5;word-break:break-all}
+ .aiEntry .setBtn{min-width:98px;flex:0 0 auto}
  #toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:var(--vscode-notifications-background);color:var(--vscode-notifications-foreground);border:1px solid var(--vscode-notifications-border);padding:8px 14px;border-radius:6px;display:none;max-width:86%;z-index:120}
 ${OV_CSS}
 </style></head><body>
@@ -4483,38 +3868,24 @@ ${OV_CSS}
  <div class="setBtns"><button id="bOpenFolderMgr" class="setBtn">打开工作区管理</button><button id="bOpenManager" class="setBtn">打开手机文件管理面板</button><button id="bOpenGit" class="setBtn">打开 Git 仓库面板</button></div>
 </div>
 
-<div class="setSection" id="secAi">
- <h3>C. AI 模型切换</h3>
- <div class="setItemTxt" style="margin:4px 0 8px"><small>直接跳转到「AI 模型切换」页面（Webview 面板）并落到对应应用标签，不再弹命令选择菜单；切换供应商 / 模型仍只改该应用的关键字段。</small></div>
- <div class="setBtns">
-  <button id="bAiClaude" class="setBtn">Claude Code</button>
-  <button id="bAiCodex" class="setBtn">Codex</button>
-  <button id="bAiGemini" class="setBtn">Gemini CLI</button>
-  <button id="bAiQuick" class="setBtn primary">一键切换</button>
- </div>
- <div id="setFoot">Claude Code / Codex / Gemini CLI 直接打开 AI 面板对应标签；「一键切换」直接打开 AI 面板（当前标签）查看供应商和模型列表，不再弹出 QuickPick 选单。</div>
-</div>
-
-<div class="setSection" id="secProxy">
- <h3>D. 代理（Clash 订阅）</h3>
- <div class="setItemTxt" style="margin:4px 0 8px"><small>粘贴机场 Clash 订阅链接，由文件桥自带 mihomo 内核提供本机代理（只监听 127.0.0.1:${PROXY_PORT_DEFAULT}，不接管全机 VPN）；主要用于让终端里的 Claude Code / Codex / Gemini CLI 连上外网 API。修改任何选项都会先弹确认框。</small></div>
- <div class="setPath"><div id="vProxySub" class="setPathTxt"></div><button id="bProxySub" class="setBtn">设置订阅地址</button><button id="bProxyUpdateSub" class="setBtn">更新订阅</button></div>
- <div class="setPath"><div id="vProxyKernel" class="setPathTxt"></div><button id="bProxyInstall" class="setBtn">安装 mihomo 内核</button></div>
- <label class="setItem" for="tProxyEnabled"><input type="checkbox" id="tProxyEnabled"><span class="setItemTxt"><b>启用代理（Clash 订阅 → 127.0.0.1 本机代理）</b>
-  <small><b>开</b>：启动 mihomo 只监听 127.0.0.1:${PROXY_PORT_DEFAULT}（allow-lan=false，不接管全机 VPN），并把 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY（大小写两份）写入 ~/.bashrc（有 ~/.zshrc 也写），供终端和 Claude Code / Codex / Gemini CLI 走代理</small>
-  <small><b>关</b>：停止 mihomo 进程，并只删除文件桥写进 ~/.bashrc / ~/.zshrc 的代理环境变量标记块（不动其他内容，也不动 ~/.claude/settings.json）</small></span></label>
- <div class="setPath"><div id="vProxyNode" class="setPathTxt"></div><button id="bProxyNode" class="setBtn">选择节点</button></div>
- <div class="setPath"><div id="vProxyStatus" class="setPathTxt"></div><button id="bProxyRestart" class="setBtn">重启代理</button></div>
- <div class="setBtns"><button id="bProxyTest" class="setBtn">测试代理连通</button><button id="bProxyRefresh" class="setBtn">刷新代理状态</button></div>
- <div id="setProxyTestInfo" class="setInfo"></div>
- <div id="setFoot">订阅原文保存在 ~/.termux-file-bridge/proxy/sub.yaml，自动生成 config.yaml（mixed-port ${PROXY_PORT_DEFAULT}、external-controller 127.0.0.1:9090 + 随机 secret、DNS 223.5.5.5 / 119.29.29.29、规则仅 MATCH,PROXY）；内核 ~/.termux-file-bridge/bin/mihomo。只代理读取上述环境变量的终端程序，不接管浏览器和全机流量。</div>
-</div>
-
-<div class="setSection">
- <h3>E. 其他</h3>
+<div class="setSection" id="secOther">
+ <h3>C. 其他</h3>
  <div class="setBtns"><button id="bOpenSettingsUi" class="setBtn">在 VS Code 设置页查看全部文件桥设置</button></div>
  <div id="setFoot">pollMs（镜像轮询间隔，默认 2500ms）与 exclude（排除目录，默认 .git / node_modules）等高级设置可在上面的 VS Code 设置页查看或编辑。</div>
 </div>
+
+<div class="setSection" id="secAi">
+ <h3>AI 模型切换</h3>
+ <div class="setItemTxt" style="margin:4px 0 8px"><small>每个入口显示当前供应商 / 当前模型（从 Claude Code / Codex / Gemini CLI 现有配置读取，未配置时显示「未配置」）。点击直接跳转到「AI 模型切换」页面（Webview 面板）并落到对应应用标签，不再弹命令选择菜单。AI 面板页头有「← 设置」按钮可跳回本页。</small></div>
+ <div class="aiEntries">
+  <div class="aiEntry"><div class="aiEntryInfo"><b>Claude Code</b><div id="vAiClaude" class="aiSummary">当前供应商 / 当前模型：未配置</div></div><button id="bAiClaude" class="setBtn">Claude Code</button></div>
+  <div class="aiEntry"><div class="aiEntryInfo"><b>Codex</b><div id="vAiCodex" class="aiSummary">当前供应商 / 当前模型：未配置</div></div><button id="bAiCodex" class="setBtn">Codex</button></div>
+  <div class="aiEntry"><div class="aiEntryInfo"><b>Gemini CLI</b><div id="vAiGemini" class="aiSummary">当前供应商 / 当前模型：未配置</div></div><button id="bAiGemini" class="setBtn">Gemini CLI</button></div>
+  <div class="aiEntry"><div class="aiEntryInfo"><b>一键切换</b><div id="vAiQuick" class="aiSummary">当前标签：未配置</div></div><button id="bAiQuick" class="setBtn primary">一键切换</button></div>
+ </div>
+ <div id="setFoot">Claude Code / Codex / Gemini CLI 直接打开 AI 面板对应标签；「一键切换」直接打开 AI 面板（当前标签）查看供应商和模型列表，不再弹出 QuickPick 选单；AI 面板里点「← 设置」可回到本设置页。</div>
+</div>
+
 <div id="setVer" style="font-size:12px;opacity:.7">文件桥 · v${EXT_VERSION}</div>
 <div id="toast"></div>${OV_HTML}
 <script nonce="${nonce}">
@@ -4543,30 +3914,6 @@ function ovOpenF(title, hint, fields, cb){
   $('ovErr').textContent = ''; $('ov').classList.add('show');
   setTimeout(() => { try { const first = box.querySelector('input'); if (first) { first.focus(); if (first.select) first.select(); } } catch (e) {} }, 30);
 }
-// 自绘单选弹层（节点选择）：大号 tap 区域，Enter/确定 提交、Esc/取消关闭
-function ovOpenPick(title, hint, options, current, cb){
-  ovCb = () => {
-    const sel = document.querySelector('#ovFields input[name="ovPick"]:checked');
-    if (!sel) { ovErr('请先选择一个选项'); return; }
-    cb(sel.value);
-  };
-  ovBusy = false; ovPendingEnter = false;
-  $('ovTitle').textContent = title; $('ovHint').textContent = hint;
-  const box = $('ovFields'); box.textContent = '';
-  const wrap = el('div', 'ovRadios');
-  (options || []).forEach((name, i) => {
-    const lab = el('label', 'ovRadio');
-    const r = el('input'); r.type = 'radio'; r.name = 'ovPick'; r.value = String(name); r.id = 'ovPick_' + i; if (String(name) === String(current)) r.checked = true;
-    r.addEventListener('change', () => { $('ovErr').textContent = ''; });
-    r.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); ovSubmit(); } });
-    lab.htmlFor = r.id;
-    const sp = el('span', 'ovRadioTxt'); const b = el('b', '', String(name)); sp.appendChild(b);
-    if (String(name) === String(current)) sp.appendChild(el('small', '', '当前节点'));
-    lab.append(r, sp); wrap.appendChild(lab);
-  });
-  box.appendChild(wrap);
-  $('ovErr').textContent = ''; $('ov').classList.add('show');
-}
 function ovClose(){ $('ov').classList.remove('show'); ovCb = null; ovBusy = false; ovPendingEnter = false; }
 function ovErr(msg){ $('ovErr').textContent = msg || ''; ovBusy = false; }
 function ovSubmit(){
@@ -4592,18 +3939,13 @@ function render(s){
   $('vModeEff').textContent = '当前生效模式：' + s.modeEffective + (s.modeOverride ? '（工作区覆盖=' + s.modeOverride + '）' : '');
   $('setSyncInfo').textContent = s.syncing ? ('同步中：' + (s.syncMessage || '正在同步…')) : ('上次同步：' + (s.lastSync || '从未'));
   const b = $('bSetSyncNow'); if (b) { b.disabled = !!s.syncing; b.textContent = s.syncing ? '同步中…' : '立即同步'; }
-  const p = s.proxy || {}; const k = p.kernel || {};
-  setChk('tProxyEnabled', p.enabled);
-  $('vProxySub').textContent = '订阅地址：' + (p.subUrlMasked || '未设置订阅地址') + '（' + (p.hasSub ? ('节点数 ' + (p.nodeCount || 0) + '，最近更新：' + (p.updateTimeText || '从未')) : (p.hasSubUrl ? '尚未拉取订阅，请点「更新订阅」' : '尚未设置订阅')) + '）';
-  $('vProxyKernel').textContent = k.installed ? ('mihomo 内核：已安装 ' + (k.version || '') + ' · ' + (k.pathShort || k.path || '') + '（来源 ' + (k.source === 'builtin' ? '插件目录 ~/.termux-file-bridge/bin' : (k.source === 'path' ? 'PATH' : '未知')) + '）') : ('mihomo 内核：未安装（当前架构 ' + (k.arch || '?') + (k.supported ? '，可点「安装 mihomo 内核」自动下载 ' + (k.assetName || '') : '，暂不支持自动安装') + '）');
-  const bi = $('bProxyInstall'); if (bi && !bi.disabled) bi.textContent = k.installed ? '重新安装 mihomo 内核' : '安装 mihomo 内核';
-  $('vProxyNode').textContent = '当前节点：' + (p.currentNode || p.selectedNode || '未选择') + ((p.nodes && p.nodes.length) ? '（共 ' + p.nodes.length + ' 个，点「选择节点」切换）' : '（启用代理并更新订阅后可选择）');
-  $('vProxyStatus').textContent = '代理状态：' + (p.statusText || '已停止') + ' · 端口 127.0.0.1:' + (p.port || 7890) + ' · ' + (p.statusMessage || '');
-  const bn = $('bProxyNode'); if (bn) bn.disabled = !p.running;
-  const br = $('bProxyRestart'); if (br) br.disabled = !p.enabled;
-  const ti = $('setProxyTestInfo');
-  if (p.lastTest) { ti.textContent = '最近测试：' + p.lastTest.msg; ti.className = 'setInfo ' + (p.lastTest.ok ? 'ok' : 'bad'); }
-  else { ti.textContent = '尚未测试代理连通（开启代理后点「测试代理连通」，会通过 127.0.0.1 代理访问 gstatic.com/generate_204）'; ti.className = 'setInfo'; }
+  const ai = s.ai || {};
+  const aiTxt = a => (a && a.configured) ? ('当前供应商：' + a.provider + ' · 当前模型：' + a.model) : '当前供应商 / 当前模型：未配置';
+  $('vAiClaude').textContent = aiTxt(ai.claude);
+  $('vAiCodex').textContent = aiTxt(ai.codex);
+  $('vAiGemini').textContent = aiTxt(ai.gemini);
+  const q = ai.quick || {};
+  $('vAiQuick').textContent = '当前标签 ' + (q.label || ai.currentLabel || '') + '：' + (q.configured ? ('当前供应商：' + q.provider + ' · 当前模型：' + q.model) : '未配置');
   $('setVer').textContent = '文件桥 · v' + s.version;
 }
 function bindToggle(id, key, label, onTxt, offTxt){
@@ -4622,18 +3964,6 @@ bindToggle('tAutoSync', 'autoSync', '变更自动同步', '保存 / 手机侧变
 bindToggle('tSyncOnStartup', 'syncOnStartup', '进入 VS Code 时自动校验并同步', '每次进入自动全量校验 + 双向同步一次，并显示进度条 / 打开进度面板', '进入时不自动同步，需手动点同步');
 bindToggle('tAutoOpenWorkspace', 'autoOpenWorkspace', '启动时自动打开干净工作区', '没有打开文件夹 / 打开的是家目录时，自动打开工作区目录', '不自动打开，需手动选择项目');
 bindToggle('tAppendProjectName', 'appendProjectName', '项目名子文件夹', '镜像落到 mirrorRoot/<项目名>/（每个项目独立）', '直接落 mirrorRoot 本身（多项目会互相覆盖，慎用）');
-// v0.11.0 代理启用开关：确认弹框写清开启/关闭效果；取消回弹不生效
-(function(){
-  const input = $('tProxyEnabled');
-  input.addEventListener('change', () => {
-    const prev = !!(st && st.proxy && st.proxy.enabled); const next = !!input.checked;
-    if (next === prev) return;
-    input.checked = prev;
-    const title = next ? '启用代理（Clash 订阅）？' : '关闭代理？';
-    const hint = '代理（Clash 订阅）\\n开启后：启动 mihomo 只监听 127.0.0.1:7890（allow-lan=false，仅本机可连，不接管全机 VPN），并把 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY 写入 ~/.bashrc（有 ~/.zshrc 也写），终端里的 Claude Code / Codex / Gemini CLI 等读取环境变量的程序走代理；\\n关闭后：停止 mihomo 进程，并移除 ~/.bashrc / ~/.zshrc 里文件桥写入的代理环境变量块（不动其他内容与 ~/.claude/settings.json）。\\n\\n点确定后才会保存并生效；点取消保持原值不变。';
-    ovOpenF(title, hint, [], () => { api.postMessage({ type: 'setProxyEnabled', enabled: next }); });
-  });
-})();
 function bindRadio(name, key, label, labelFn, descFn){
   document.querySelectorAll('input[name="' + name + '"]').forEach(r => {
     r.addEventListener('change', () => {
@@ -4662,36 +3992,16 @@ $('bOpenFolderMgr').onclick = () => api.postMessage({ type: 'openFolder' });
 $('bOpenManager').onclick = () => api.postMessage({ type: 'openManager' });
 $('bOpenGit').onclick = () => api.postMessage({ type: 'openGit' });
 $('bOpenSettingsUi').onclick = () => api.postMessage({ type: 'openSettingsUi' });
-// C. AI 模型切换：页面跳转（打开 AI 面板对应 tab，不是 QuickPick）
+// AI 模型切换：页面跳转（打开 AI 面板对应 tab，不是 QuickPick）
 $('bAiClaude').onclick = () => api.postMessage({ type: 'openAi', tab: 'claude' });
 $('bAiCodex').onclick = () => api.postMessage({ type: 'openAi', tab: 'codex' });
 $('bAiGemini').onclick = () => api.postMessage({ type: 'openAi', tab: 'gemini' });
 $('bAiQuick').onclick = () => api.postMessage({ type: 'openAi', tab: 'quick' });
-// D. 代理：订阅 / 内核 / 节点 / 测试
-$('bProxySub').onclick = () => {
-  const cur = (st && st.proxy && st.proxy.hasSubUrl) ? ('当前：' + st.proxy.subUrlMasked + '（重新粘贴会替换旧订阅）。 ') : '';
-  ovOpenF('设置订阅地址', '粘贴机场订阅链接（优先 Clash 格式订阅地址；也支持 vmess / vless / trojan / ss 分享链接列表）。' + cur + '保存后会立即拉取并校验订阅；点确定或按回车，点取消关闭。', [{ key: 'url', value: '' }], vals => api.postMessage({ type: 'proxySub', value: vals.url }));
-};
-$('bProxyUpdateSub').onclick = () => api.postMessage({ type: 'proxyUpdateSub' });
-$('bProxyInstall').onclick = () => api.postMessage({ type: 'proxyInstall' });
-$('bProxyNode').onclick = () => {
-  const p = st && st.proxy ? st.proxy : {}; const nodes = p.nodes || [];
-  if (!p.running || !nodes.length) { toast('请先启用代理并更新订阅，待 mihomo 启动后再选择节点'); return; }
-  ovOpenPick('选择节点', '当前节点：' + (p.currentNode || p.selectedNode || '未选择') + '。点「确定」切换并记住选择；点「取消」保持不变。', nodes, p.currentNode || p.selectedNode || '', name => { api.postMessage({ type: 'proxyNode', name: name }); });
-};
-$('bProxyRestart').onclick = () => api.postMessage({ type: 'proxyRestart' });
-$('bProxyTest').onclick = () => api.postMessage({ type: 'proxyTest' });
-$('bProxyRefresh').onclick = () => api.postMessage({ type: 'refresh' });
 window.addEventListener('message', e => {
   const m = e.data || {};
   if (m.type === 'settingsState') render(m.state || {});
   else if (m.type === 'syncProgress') { const s = m.state || {}; const b = $('bSetSyncNow'); if (b) { b.disabled = !!s.running; b.textContent = s.running ? '同步中…' : '立即同步'; } if (s.running) $('setSyncInfo').textContent = '同步中：' + (s.message || '正在同步…'); }
   else if (m.type === 'syncBusy') { const b = $('bSetSyncNow'); if (b) { b.disabled = !!m.busy; b.textContent = m.busy ? '同步中…' : '立即同步'; } }
-  else if (m.type === 'proxyBusy') {
-    ['bProxyInstall', 'bProxyUpdateSub', 'bProxySub', 'bProxyTest', 'bProxyRestart'].forEach(id => { const x = $(id); if (x) x.disabled = !!m.busy; });
-    const x = $('bProxyInstall'); if (x) x.textContent = m.busy ? (m.kind === 'install' ? '内核下载安装中…' : (m.kind === 'sub' ? '正在拉取订阅…' : '处理中…')) : ((st && st.proxy && st.proxy.kernel && st.proxy.kernel.installed) ? '重新安装 mihomo 内核' : '安装 mihomo 内核');
-    if (m.busy) toast(m.kind === 'install' ? '正在下载 mihomo 内核并校验 SHA-256…' : '正在处理代理请求…');
-  }
   else if (m.type === 'ovClose') ovClose();
   else if (m.type === 'toast') toast(m.msg);
   else if (m.type === 'error') { if ($('ov').classList.contains('show')) ovErr(m.msg); else toast('⚠ ' + m.msg); }
@@ -4749,61 +4059,6 @@ async function openSettingsPanel() {
         else await openAiPanel(); // 一键切换：直接打开 AI 面板当前标签，不弹 QuickPick
         return;
       }
-      if (m.type === 'setProxyEnabled') {
-        const r = await setProxyEnabled(m.enabled);
-        if (!r.ok) return postSettings({ type: 'error', msg: r.msg });
-        postSettings({ type: 'ovClose' });
-        postSettings({ type: 'toast', msg: r.msg });
-        await refreshSettings();
-        return;
-      }
-      if (m.type === 'proxySub') {
-        postSettings({ type: 'proxyBusy', busy: true, kind: 'sub' });
-        let r; try { r = await saveProxySubscription(m.value); } finally { postSettings({ type: 'proxyBusy', busy: false, kind: 'sub' }); }
-        if (!r.ok) { postSettings({ type: 'error', msg: r.msg }); await refreshSettings(); return; }
-        postSettings({ type: 'ovClose' });
-        postSettings({ type: 'toast', msg: r.msg });
-        await refreshSettings();
-        return;
-      }
-      if (m.type === 'proxyUpdateSub') {
-        postSettings({ type: 'proxyBusy', busy: true, kind: 'sub' });
-        let r; try { r = await updateProxySubscription(); } finally { postSettings({ type: 'proxyBusy', busy: false, kind: 'sub' }); }
-        if (!r.ok) { postSettings({ type: 'error', msg: r.msg }); await refreshSettings(); return; }
-        postSettings({ type: 'toast', msg: r.msg });
-        await refreshSettings();
-        return;
-      }
-      if (m.type === 'proxyInstall') {
-        postSettings({ type: 'proxyBusy', busy: true, kind: 'install' });
-        let r; try { r = await installMihomoKernel(); } finally { postSettings({ type: 'proxyBusy', busy: false, kind: 'install' }); }
-        if (!r.ok) { postSettings({ type: 'error', msg: r.msg }); await refreshSettings(); return; }
-        postSettings({ type: 'toast', msg: r.msg });
-        await refreshSettings();
-        return;
-      }
-      if (m.type === 'proxyNode') {
-        const r = await proxySelectNode(m.name);
-        if (!r.ok) return postSettings({ type: 'error', msg: r.msg });
-        postSettings({ type: 'ovClose' });
-        postSettings({ type: 'toast', msg: r.msg });
-        await refreshSettings();
-        return;
-      }
-      if (m.type === 'proxyRestart') {
-        postSettings({ type: 'proxyBusy', busy: true, kind: 'restart' });
-        let r; try { r = await restartProxy(); } finally { postSettings({ type: 'proxyBusy', busy: false, kind: 'restart' }); }
-        if (!r.ok) { postSettings({ type: 'error', msg: r.msg }); await refreshSettings(); return; }
-        postSettings({ type: 'toast', msg: '代理已重启（' + r.msg + '）' });
-        await refreshSettings();
-        return;
-      }
-      if (m.type === 'proxyTest') {
-        const r = await proxyTestConnectivity();
-        postSettings({ type: 'toast', msg: r.msg });
-        await refreshSettings();
-        return;
-      }
     } catch (e) { postSettings({ type: 'error', msg: (e && e.message) || String(e) }); }
   });
   await refreshSettings();
@@ -4824,7 +4079,7 @@ function activate(ctx) {
   const setBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
   setBar.text = '$(gear) 设置';
   setBar.command = 'termuxFileBridge.openSettings';
-  setBar.tooltip = '文件桥 · 设置页面（同步 / 工作区与目录 / AI 模型切换 / Clash 代理）';
+  setBar.tooltip = '文件桥 · 设置页面（同步 / 工作区与目录 / 其他 / AI 模型切换）';
   setBar.show();
   ctx.subscriptions.push(setBar);
   const gitBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 98);
@@ -4930,36 +4185,31 @@ function activate(ctx) {
     return null;
   }).then(() => { startupAutoValidate(); }).catch(e => log('工作区目录初始化失败：' + e.message));
   log('文件桥已激活，模式=' + mode() + '，twoWay=' + twoWayOn());
-  // v0.11.0：上次启用了代理（proxy.json enabled=true）时自动把 mihomo 拉起来；不阻塞启动
+  // v0.12.0：激活时一次性清理 v0.11.0 旧版代理残留（幂等；无残留静默；失败仅记日志，不阻塞激活）
   try {
-    if (readProxyConfig().enabled) {
-      setTimeout(() => {
-        resumeProxyIfEnabled().then(r => {
-          if (r && r.ok) log('代理已自动恢复：' + (r.msg || '')); else if (r && r.msg) log('代理自动恢复失败：' + r.msg);
-          refreshSettings().catch(() => {});
-        }).catch(e => log('代理自动恢复异常：' + ((e && e.message) || e)));
-      }, 300);
+    const lc = cleanupLegacyProxyResidue();
+    if (lc && lc.changed) {
+      let notified = false;
+      try { notified = !!(ctx.globalState && ctx.globalState.get && ctx.globalState.get(LEGACY_PROXY_CLEANUP_NOTIFIED_KEY, false)); } catch (e) {}
+      if (!notified) {
+        try { if (ctx.globalState && ctx.globalState.update) ctx.globalState.update(LEGACY_PROXY_CLEANUP_NOTIFIED_KEY, true); } catch (e) {}
+        try { vscode.window.showInformationMessage('已移除旧版代理设置'); } catch (e) {}
+      }
     }
-  } catch (e) { /* 代理状态读取失败不影响主流程 */ }
+  } catch (e) { log('旧版代理残留清理异常：' + ((e && e.message) || e)); }
 }
 
 function deactivate() {
   clearTimeout(debounceTimer); clearTimeout(gitTimer); clearInterval(gitPoll); stopMirrorPolling();
-  // v0.11.0：停用时停掉本扩展拉起的 mihomo（proxy.json 保留 enabled=true，下次激活自动恢复）
-  try { const p = currentProxyPid(); if (p && isPidAlive(p)) stopProxy().catch(() => {}); } catch (e) {}
 }
 
 module.exports = {
   activate, deactivate,
   // 供离线单测直接校验的纯函数 / 小工具（VS Code 侧不使用这些导出）
   _test: { gitEnv, gitTestHint, gitStderrKeyLine, gitValidBranchName, gitValidRemoteUrl, expandHomePath, mirrorRootRaw, mirrorRootAbs, mirrorDir, validateMirrorRoot, validateDirectRoot, EXT_VERSION, remoteProtocol, remoteProtocolLabel, remotePlatformFromUrl, platformHost, platformName, githubHttpsToSsh, giteeHttpsToSsh, githubSshToHttps, giteeSshToHttps, isGithubHttpsUrl, isGiteeHttpsUrl, isGithubSshUrl, isGiteeSshUrl, extractRepoFor, extractGithubRepo, extractGiteeRepo, normalizeGitUrl, sshKeyStatus, sshPubInfo, sshGenerateKey, sshGenerateAndCopy, parseSshAuth, sshAuthUser, sshTestText, formatSshProbeLine, sshShouldFallback443, sshProbePlatform, sshProbeAll, sshConfig443State, sshSet443, gitReadIdentity, gitSetIdentity, settingsState, applySettingChange, openSettingsPanel, autoSync: () => autoSync(), isMirrorPolling: () => !!mirrorPollTimer, twoWayOn, pollMs, conflictPolicy, syncStatePath, loadBaseline, saveBaseline, sha256File, atomicCopy, twoWayScan, mirrorSnapshot, snapDiff, mirrorDiffersFromBaseline, getSyncProgress: () => syncProgress, getSyncEvents: () => syncEventsLog.slice(), getLastResult: () => lastTwoWayResult, getHistory: () => syncHistory.slice(),
-    // v0.11.0 代理（Clash 订阅）+ 设置页 AI 跳转
-    openAiPanel, settingsPanelHtml, aiHtml, MIHOMO_VERSION, MIHOMO_ASSETS, mihomoAssetForArch, findMihomoBinary, mihomoStatus, installMihomoKernel,
-    proxyDefaultConfig, readProxyConfig, writeProxyConfig, ensureProxyConfig, generateMihomoConfig, writeMihomoConfigFile,
-    proxyDirAbs, proxySubPath, proxyConfigPath, proxyStatePath, proxyPidPath, proxyBuiltinBin,
-    normalizeSubscription, parseShareLinks, parseVmessUri, parseVlessUri, parseTrojanUri, parseSsUri, isClashYaml, countClashProxies, tryBase64Text, maskSubUrl, validateSubUrl,
-    fetchSubscriptionNormalized, saveProxySubscription, updateProxySubscription, proxySelectNode, proxyNodes,
-    shellProxyBlock, applyShellBlockText, shellRcFiles, updateShellProxyBlocks,
-    startProxy, stopProxy, restartProxy, setProxyEnabled, proxyRuntimeStatus, proxyTestVerdict, proxyTestConnectivity, proxyUiState, resumeProxyIfEnabled,
-    proxyApi, getProxyLastTest: () => proxyLastTest, isPidAlive, currentProxyPid }
+    // v0.12.0：AI 摘要 / 设置页与 AI 面板跳转 / 旧版代理残留清理
+    openAiPanel, settingsPanelHtml, aiHtml, aiSettingsSummaries,
+    stripLegacyProxyBlock, readLegacyProxyPid, isLegacyBridgeMihomoProcess, cleanupLegacyProxyResidue,
+    LEGACY_PROXY_BLOCK_START, LEGACY_PROXY_BLOCK_END, LEGACY_PROXY_CLEANUP_NOTIFIED_KEY
+  }
 };

@@ -1,4 +1,4 @@
-# Termux 文件桥（termux-file-bridge）v0.11.0
+# Termux 文件桥（termux-file-bridge）v0.12.0
 
 为 Termux + code-server（骁龙安卓平板免 root 场景）设计的一体化文件 / 工作区 / Git / AI 供应商管理扩展。
 
@@ -7,20 +7,18 @@
 
 ---
 
-## 零点零零五、v0.11.0：设置页加回「AI 模型切换」页面跳转 + 内置 mihomo 的「代理（Clash 订阅）」
+## 零点零零六、v0.12.0：移除内置代理 + 旧版残留一次性清理 + 设置页 AI 摘要 / AI 面板「← 设置」闭环
 
-- **设置页「C. AI 模型切换」**：Claude Code / Codex / Gemini CLI / 一键切换 4 个按钮，点击不是 QuickPick，而是直接打开现有「AI 模型切换」Webview 面板并落到对应应用标签（`openAiPanel(app, tab)` 兼容旧调用）；命令面板原有 5 条 AI 命令保持不变。
-- **设置页「D. 代理（Clash 订阅）」**：粘贴机场订阅链接（Clash YAML 直接存 `sub.yaml`，base64 分享链接自动转换常见 vmess/vless/trojan/ss）；一键下载安装 mihomo 内核 v1.19.35（arm64 / x64 自动选择，CDN 主源 + GitHub 回退，SHA-256 写死校验，解压到 `~/.termux-file-bridge/bin/mihomo`）；启用代理只监听 `127.0.0.1:7890`（`allow-lan=false`、随机 secret 的 `127.0.0.1:9090` 控制端口、DNS 223.5.5.5 / 119.29.29.29、规则仅 `MATCH,PROXY`），不接管全机 VPN；节点选择自绘单选弹层并持久化；测试代理连通；进程异常退出检测与「重启代理」；订阅 URL 在界面打码显示。启用时向 `~/.bashrc`（存在 `~/.zshrc` 也写）写入 `# >>> termux-file-bridge proxy >>>` 标记块（HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY 大小写），关闭只移除自己的标记块，不动 `~/.claude/settings.json`。
-- **代理 UI 与操作（全中文 · 大号 tap · 自绘弹层）**：
-  - 订阅地址：打码截断显示（不显示 token）+「设置订阅地址」自绘输入弹层（保存即拉取并校验）+「更新订阅」；拉取 UA 用 `clash-verge/v1.7.7`（失败自动重试 `clash.meta`），超时 20s，失败给中文原因；订阅原文保存 `~/.termux-file-bridge/proxy/sub.yaml`（含 `proxies:` 的 Clash YAML 直接用；base64 分享链接列表可转换常见 vmess/vless/trojan/ss 并自动重名去重；返回 HTML 网页/无法识别时提示「请在机场后台复制 Clash 格式订阅地址」）。
-  - 内核状态（路径/版本/未安装）+「安装 mihomo 内核 / 重新安装 mihomo 内核」：按 `process.arch` 自动选 arm64 / x64，下载 → 写死 SHA-256 校验 → 大小校验 → gzip 解压 → `chmod 755` 到 `~/.termux-file-bridge/bin/mihomo`；CDN 主源失败自动回退 GitHub；也检测 `PATH` 里的 `mihomo`。
-  - ☑「启用代理」：先弹自绘确认框（写明开 = 启动 mihomo + 写 shell 环境变量、关 = 停进程 + 只删文件桥块；取消控件回弹不生效）；勾选确定后生成 `~/.termux-file-bridge/proxy/config.yaml`（`mixed-port: 7890`、`allow-lan: false`、`bind-address: 127.0.0.1`、`external-controller: 127.0.0.1:9090` + 随机 secret、`dns.enable: true` + nameserver 223.5.5.5 / 119.29.29.29 + 127.0.0.1:1053、`proxy-providers.sub (type file, path ./sub.yaml)`、`proxy-groups: PROXY (select, use: [sub])`、`rules: MATCH,PROXY`，无 GEOIP/mmdb）并 detached 启动 `mihomo -d <dir> -f config.yaml`，轮询控制端口 `/version`、`/proxies/PROXY` 直到就绪。
-  - 节点选择：`GET /proxies/PROXY` 取 `all/now` → 自绘单选弹层（大号 tap）→ `PUT /proxies/PROXY {name}` 并把 `selectedNode` 持久化到 `proxy.json`；mihomo 重启后自动恢复上次节点。
-  - 状态行：运行中 / 已停止 / 异常（已启用但 mihomo 进程未运行或控制端口无响应，提示可点「重启代理」）；显示当前节点、端口 127.0.0.1:7890、订阅节点数与更新时间。
-  - 「测试代理连通」：`curl -x http://127.0.0.1:7890 -s -o /dev/null -w '%{http_code}' --max-time 10 https://www.gstatic.com/generate_204`，成功显示 `代理连通正常：HTTP 204（xx ms）`，失败按超时 / TLS 握手 / HTTP 非 204 / 节点拒绝连接 / 代理握手失败给中文原因并显示耗时；未启用/内核异常退出时给中文提示。
-  - 安全：mihomo 只监听 `127.0.0.1`（mixed 7890、controller 9090、DNS 1053），`allow-lan=false`，controller 带随机 32 位 hex secret（`Authorization: Bearer`）；UI 与 `settingsState` 只给订阅 URL 打码串，不下发原始 URL / secret；环境变量只写 shell rc 标记块，不修改 `~/.claude/settings.json`。
-  - 停用只删自己的标记块；`deactivate` 停掉本扩展拉起的 mihomo，下次激活若 `proxy.json` 里 `enabled=true` 自动恢复（`resumeProxyIfEnabled`）。
-- 改任何代理选项先弹自绘确认/输入弹层（Enter/确定提交、Esc/取消、错误内联不关弹层）；版本 `0.11.0`，全量 `node test_extension.js` **567 项断言全绿**（原 512 项适配保留 + 新增 S128–S134）；code-server 4.104.0 + 无头 Chromium E2E 全流程通过（详见 `docs/15-v0.11.0-验收记录.md`）：设置页 AI/代理区块渲染、订阅保存与界面打码、更新订阅、CDN 下载安装 mihomo v1.19.35、启用确认（取消回弹 / 确定启动）、运行中状态与 controller 校验、节点单选弹层切换并持久化、连通测试中文失败原因、SIGKILL 异常退出检测与重启、关闭代理后进程退出且 `~/.bashrc` 只移除文件桥块、4 个 AI 按钮页面跳转打开对应标签（无 QuickPick）。
+- **移除内置代理**：旧版设置页代理区块、全部代理 Webview HTML/JS/CSS、message 协议、命令/配置项、状态栏项与 `extension.js` 里的全部旧版代理 helper（内核、环境变量写入等）已彻底删除；面板内自绘弹层规范保持不变（全扩展仍 0 处 `showInputBox`）。设置页现为 **A. 同步 / B. 工作区与目录 / C. 其他 / AI 模型切换** 四个区块，排版与页脚统一。
+- **旧版残留清理（激活时自动、幂等）**：针对手机上装过 v0.11.0 的用户：
+  - 从 `~/.bashrc` 与 `~/.zshrc`（存在才处理）移除旧版写入的 shell 代理环境变量标记块（起始 / 结束标记两行及其间内容），其余内容、空行与换行风格原样保留；没有标记块不重写文件。
+  - 若 `~/.termux-file-bridge/` 下的旧版代理数据目录存在：读取其中 pid 记录，**只**在 `/proc/<pid>/cmdline` 确认命令行指向本扩展 `~/.termux-file-bridge/bin/` 下旧内核文件时发 `SIGTERM`，绝不误杀手机自带或用户自己的其它代理客户端进程。
+  - 删除旧版代理数据目录与 `~/.termux-file-bridge/bin/` 下的旧内核文件（`bin/` 空了也一并删除）。
+  - 有旧痕迹并清理时提示一次通知「已移除旧版代理设置」；无旧痕迹完全静默；任何失败只写输出日志，不阻塞插件激活；**绝不读写 `~/.claude/settings.json`**。
+- **AI 模型切换区块打磨**：
+  - 设置页 4 个入口（Claude Code / Codex / Gemini CLI / 一键切换）各自显示「当前供应商 / 当前模型」摘要（从各应用真实配置文件读取：Claude `~/.claude/settings.json` 的 env、Codex `~/.codex/config.toml`、Gemini `~/.gemini/.env` + `settings.json`；没有配置显示「未配置」，一键切换显示当前标签的摘要）。
+  - 4 个按钮仍是页面跳转（打开现有 AI 模型切换 Webview 面板并落到对应 tab，不是 QuickPick）；AI 面板页头新增「← 设置」按钮，点了打开/复用「文件桥·设置」面板，形成设置页 ↔ AI 面板双向导航闭环；旧 5 条 AI 命令全部保留。
+- 版本 `0.12.0`，全量 `node test_extension.js` **556 项断言全绿**；code-server 4.104.0 + 无头 Chromium E2E 全流程通过（详见 `docs/16-v0.12.0-验收记录.md`）。
 
 ---
 
@@ -198,7 +196,7 @@
 - 安全护栏：镜像 == 工作区、镜像位于工作区内部（不自我复制）、**镜像被设成工作区的上级目录**（防误删兄弟项目）都会被拒绝。
 - 同步状态基线文件：`~/.termux-file-bridge/sync-state/<工作区路径hash>.json`；冲突备份：`~/.termux-file-bridge/conflicts/<时间戳>/<相对路径>`。
 
-### 已知局限（v0.11.0）
+### 已知局限（v0.12.0）
 1. **镜像侧轮询延迟**：Android FUSE/shared 上 `fs.watch` 不可靠，靠轮询（默认 2.5s）感知，手机侧改完保存到写回工作区通常 2–4 秒（大项目/大量变更更久）；想更快可调小 `pollMs`（不建议低于 1000ms）。
 2. **冲突策略**：默认 `newer` 按文件 mtime 判断，FUSE 时间戳精度/回拨或同毫秒修改可能判断偏差，可改 `workspace`/`mirror` 明确指定；一边删一边改默认保留仍存在（被修改）的一方；败方备份在 `~/.termux-file-bridge/conflicts/<时间戳>/<相对路径>`，不会自动合并文本，需手动处理。
 3. **首次全量较慢**：首次升级 / 换镜像目录需要全量握手（每个文件读一遍算 sha256），文件多或体积大时需要等待；后续走 stat 快路径，只对 mtime/size 变了的文件算 hash。
@@ -220,14 +218,12 @@
 19. **syncOnStartup 只影响进入 VS Code 时的自动校验**：设为 `false` 后插件激活不自动校验/同步、不显示启动校验进度条/进度面板；状态栏手动同步、同步进度面板「立即同步」、命令面板「立即同步」、设置页面「立即同步」按钮均照常可用；`autoSync` 默认仍为 `false`。
 20. **设置页面修改模式 `mode`**：写入全局 `termuxFileBridge.mode` 并清掉旧的工作区 `modeOverride`，之后的模式统一以设置为准；`autoOpenWorkspace`/`appendProjectName`/`directRoot` 等修改保存后立即刷新状态，但已打开的项目不会自动迁移，直连迁移仍需命令面板「迁移当前项目到共享存储」。
 
-#### 代理与 AI 设置页新增（v0.11.0）
-21. **代理只对读取环境变量的终端 / AI CLI 生效**：mihomo 只监听 `127.0.0.1:7890`，不接管全机 VPN，也不自动设置浏览器 / 其他 App / 已有 VS Code 扩展宿主进程的代理；需要新开终端或 `source ~/.bashrc` 后运行的 Claude Code / Codex / Gemini CLI 等程序才会读到 `HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY`。`~/.claude/settings.json` 由 AI 面板维护的 env 不会被代理设置改动（两套配置互不覆盖）。Termux 里建议用 `bash`（或已存在的 `zsh`）启动 CLI；其他 shell（fish 等）不会自动写。
-22. **mihomo 内核需下载且未内置于 VSIX**：Termux 官方仓库没有 mihomo/clash 包，首次使用需点「安装 mihomo 内核」下载约 20 MB（arm64 gz 20,698,645 字节；x64 22,748,602 字节），需要网络；默认 CDN 源失败会自动回退 GitHub（国内网络 GitHub 可能很慢/失败，可重试）；SHA-256 写死校验（arm64 `c905e5b…`、x64 `1230ba3…`）。只支持 linux arm64 / x64；其他架构会中文提示暂不支持。也可自行把 `mihomo` 放进 `~/.termux-file-bridge/bin/mihomo` 或 `PATH`（本扩展会检测并使用）。
-23. **订阅格式限制**：Clash YAML（含 `proxies:`）原样保存最稳；base64 分享链接仅转换常见 vmess/vless/trojan/ss 字段（ws/grpc/tls/sni 等基础项），复杂插件（ss plugin、hysteria/tuic/wireguard、reality 完整参数等）或不支持的协议会报错/缺省，请在机场后台复制标准 Clash 订阅地址。订阅 URL 可能包含私人 token，本扩展只在 `proxy.json` 本地保存、界面与状态消息仅传打码串；请勿把 `proxy.json` 分享给他人。
-24. **代理连通测试依赖 curl 与外部网络**：需已安装 `curl`（未装提示 `pkg install curl`），并访问 `https://www.gstatic.com/generate_204`；测试结果受节点、机场和网络环境影响（假节点/失效节点会显示 TLS 握手失败、连接超时或 HTTP 非 204 等中文原因）；E2E 用本地假订阅（socks5 指向本机未监听端口）验证了失败文案与流程，未用真实付费机场节点实测成功连通。
-25. **mihomo 版本与配置口径**：固定使用 v1.19.35（官方 release 二进制），不提供自定义内核/自定义规则/分流；规则仅 `MATCH,PROXY`，DNS 使用国内 223.5.5.5 / 119.29.29.29 与 127.0.0.1:1053 的 fake-ip，不做 GEOIP/mmdb 下载；端口固定 7890/9090/1053（若与其他程序冲突，需等后续版本提供自定义端口）；`deactivate` 时停掉 mihomo，下次激活若 `enabled=true` 在 300ms 后自动恢复（不阻塞启动）。
-26. **PC / 桌面 E2E 用 x64 内核验证**：真机（Termux arm64）下载路径与校验常量已按 arm64 正式 release 写死（20,698,645 字节），但真机端 arm64 二进制实际运行、Android 后台杀进程/重启行为未在实体平板逐项实测；无头 Chromium + code-server 4.104.0 E2E 只验证了 x64 内核与本地假订阅流程。
-27. **AI 设置页跳转与一键切换**：设置页「Claude Code / Codex / Gemini CLI」三个按钮直接打开 AI 模型切换 Webview 面板并落到对应标签；「一键切换」同样打开 AI 面板并保持当前标签（不再弹 QuickPick 选应用），原命令面板 `termuxFileBridge.quickSwitchAi` 三步点选命令仍保留不变；两个 Webview 面板同时存在时由 VS Code 编辑器标签切换，无快速选单。
+#### 旧版清理与 AI 设置页新增（v0.12.0）
+21. **旧版残留清理只在激活时自动跑一次**：清理是幂等的；如果清理时 `~/.bashrc` / `~/.zshrc` 被其它程序占用导致写入失败，只记日志，下次启动仍会重试（提示只发一次）。仅移除本扩展旧版带标记块的写入内容；用户自己手动添加的代理环境变量或其它工具写的块不会动。
+22. **只停止确认属于本扩展的旧内核进程**：通过 `/proc/<pid>/cmdline` 校验命令行指向 `.termux-file-bridge/bin/` 下旧内核文件；若手机系统限制了 `/proc` 读取或 pid 已被复用，会放弃结束进程（只删目录/文件），不会误杀用户自己的代理客户端。
+23. **AI 摘要读取现有配置，不主动创建配置**：Claude 只认 `~/.claude/settings.json` 的 `env.ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL`；只登录官方账号而未写该配置时显示「未配置」；Codex 官方登录态可能显示「OpenAI 官方 / 模型名」；自定义端点识别不到预设供应商时显示端点域名；摘要为只读，修改仍需进 AI 面板。
+24. **AI 面板「← 设置」不关闭 AI 面板**：点击后打开或复用「文件桥·设置」Webview 面板（与 AI 面板并列为编辑器标签），可用 VS Code 标签切回 AI 面板；不会退出登录态，也不改任何配置。
+25. **旧版清理通知**：使用 VS Code 信息通知（右下角 toast）而非 Webview 内 toast；无旧痕迹静默；清理成功后写入 globalState 标记，后续启动即便再出现残留也不会重复弹同一条提示。清理不会触碰 `~/.claude/settings.json`。
 
 ## 二、直连模式（direct）
 - 工作区本身放共享存储（`~/storage/shared/Code/<项目名>`），文件管理器与 git 同目录。
@@ -318,7 +314,7 @@
 - **预设**：Claude Code 8 家；Codex 7 家（OpenAI 官方 / DeepSeek / Kimi / 智谱 GLM / 豆包 Coding Plan / 通义千问 Coding / OpenRouter）；Gemini CLI 3 家（Google 官方 / Google AI Studio / OpenRouter）。同一供应商密钥多应用共用（设一次即可）。
 - **模型芯片**：每个模型带 上下文档位(k) · 思考强度 · 最大输出；点芯片即切换。
 - **每个供应商可**：设/改密钥（仅存 globalState 本机，面板只显 `sk-x…1234` 掩码）、测连通、思考强度覆盖、编辑、删除；「恢复默认预设」；「添加自定义供应商」。
-- **入口（v0.11.0）**：状态栏 ⚡ 仍不恢复（状态栏保持 4 个文件桥图标）；**⚙ 设置页面「C. AI 模型切换」**有 4 个页面跳转按钮：Claude Code / Codex / Gemini CLI / 一键切换（直接打开 AI 模型切换 Webview 面板对应标签，不是 QuickPick）；命令面板的 5 条旧命令（`打开 AI 模型切换面板（三应用）`、`AI 模型切换 · Claude Code / Codex / Gemini CLI` 三个直达命令、`AI 一键切换（选应用→供应商→模型）`）全部保留。
+- **入口（v0.12.0）**：状态栏 ⚡ 仍不恢复（状态栏保持 4 个文件桥图标）；**⚙ 设置页面「AI 模型切换」**区块有 4 个页面跳转入口：Claude Code / Codex / Gemini CLI / 一键切换（每个入口显示当前供应商 / 当前模型摘要，未配置显示「未配置」；直接打开 AI 模型切换 Webview 面板对应标签，不是 QuickPick）；AI 面板页头有「← 设置」按钮跳回设置页；命令面板的 5 条旧命令（`打开 AI 模型切换面板（三应用）`、`AI 模型切换 · Claude Code / Codex / Gemini CLI` 三个直达命令、`AI 一键切换（选应用→供应商→模型）`）全部保留。
 - **输入方式（v0.9.1 / v0.10.2）**：设/改密钥、编辑供应商、添加自定义供应商都走面板内自绘表单弹层（密钥为 password 输入框；供应商为多字段表单：名称 / base URL / wire_api(Codex，下拉) / **模型列表（v0.10.2 结构化编辑器：每模型一张卡片，模型名称文本 + 上下文长度下拉/自定义 + 思考强度横向单选 关/低/中/高 + 最大输出下拉/自定义 + 删除该模型；底部＋添加模型，至少 1 个，新行默认 200k/中/32000）** / 请求超时下拉 1/5/10/20 分钟）；回车 / 软键盘确定 / 点「确定」均可提交（radio/select 不误提交），校验失败弹层内报错且不关闭、已输内容保留；弹层内部可滚动、确定/取消按钮始终可点。
 - **生效方式**：Claude Code 新开会话热重载生效；Codex / Gemini CLI 需重启。
 - **安全与容错**：写前校验；首次写已存在配置文件前字节级备份到 `~/.termux-file-bridge/backups/ai-first-write/`（`*.bak` + `.source`）；原子写（临时文件 + rename）+ 0600 权限；带写锁。
@@ -343,14 +339,14 @@
 Termux 中执行一次 `termux-setup-storage` 并点 ALLOW。
 
 ```bash
-code-server --install-extension termux-file-bridge-0.11.0.vsix
+code-server --install-extension termux-file-bridge-0.12.0.vsix
 ```
 重启 code-server 或刷新浏览器。扩展跑在 code-server 的 Node 扩展宿主（`extensionKind=workspace`）。
-从 0.9.x / 0.10.0 / 0.10.1 / 0.10.2 / 0.10.3 / 0.10.4 升到 0.11.0：直接装新 vsix **覆盖**即可，设置、项目目录、镜像目录、已保存的 AI 自定义供应商、全局/本项目 Git 身份都不动；装完**重启 code-server 并强刷页面**，看面板页头出现 `· v0.11.0` 即新版生效。升级不会自动改 shell 配置或启动代理：首次使用请到 ⚙ 设置页面「D. 代理（Clash 订阅）」设置订阅 → 安装 mihomo 内核 → 勾选「启用代理」。v0.11.0 起 AI 面板可从 ⚙ 设置页面「C. AI 模型切换」直接跳转（也仍可从命令面板进入）。首次启动仍自动做一次全量校验（按内容握手，不会把手机里已有文件当删除），并弹出「文件桥·同步进度」面板与通知进度条（可在 ⚙ 设置页面「进入 VS Code 时自动校验并同步」关掉，`termuxFileBridge.syncOnStartup=false`）；**v0.10.1 起之后默认手动同步**不变——改完手机文件或工作区文件后，点状态栏云图标 / 同步面板「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若想恢复「保存/镜像变动自动同步」，到 ⚙ 设置页面勾选「变更自动同步」或设置 `termuxFileBridge.autoSync=true`。
+从 0.9.x / 0.10.x / 0.11.0 升到 0.12.0：直接装新 vsix **覆盖**即可，设置、项目目录、镜像目录、已保存的 AI 自定义供应商、全局/本项目 Git 身份都不动；装完**重启 code-server 并强刷页面**，看面板页头出现 `· v0.12.0` 即新版生效。从 v0.11.0 升级后首次激活会自动清理旧版代理残留（移除 shell 标记块、停止确认属于本扩展的旧内核进程、删除旧数据目录与内核文件），清理到东西时提示一次「已移除旧版代理设置」；`~/.claude/settings.json` 不会被改动。v0.12.0 起 AI 面板可从 ⚙ 设置页面「AI 模型切换」直接跳转（也仍可从命令面板进入），AI 面板页头「← 设置」可跳回设置页。首次启动仍自动做一次全量校验（按内容握手，不会把手机里已有文件当删除），并弹出「文件桥·同步进度」面板与通知进度条（可在 ⚙ 设置页面「进入 VS Code 时自动校验并同步」关掉，`termuxFileBridge.syncOnStartup=false`）；**v0.10.1 起之后默认手动同步**不变——改完手机文件或工作区文件后，点状态栏云图标 / 同步面板「立即同步」按钮 / 命令面板「立即同步」才双向同步一次。若想恢复「保存/镜像变动自动同步」，到 ⚙ 设置页面勾选「变更自动同步」或设置 `termuxFileBridge.autoSync=true`。
 升级到 0.9.0 后首次启动：若没开文件夹或开的是家目录，会自动打开 `~/projects`（带一份 `README.md` 引导），点左下角 📂 图标即可新建/打开项目。
 
 ## 十二、开发 / 自测 / 重新打包
 ```bash
-node test_extension.js   # mock vscode API，实跑扩展逻辑（当前 567 项断言）
-python3 build_vsix.py    # 产出上级目录 termux-file-bridge-0.11.0.vsix
+node test_extension.js   # mock vscode API，实跑扩展逻辑（当前 556 项断言）
+python3 build_vsix.py    # 产出上级目录 termux-file-bridge-0.12.0.vsix
 ```
