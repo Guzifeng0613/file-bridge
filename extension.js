@@ -1,5 +1,5 @@
 'use strict';
-// Termux 文件桥 v0.12.0（移除设置页旧版网络转发区块，新增旧版残留一次性清理；设置页 AI 模型切换区块显示当前供应商 / 当前模型摘要；AI 面板页头新增「← 设置」双向跳转；保留 v0.10.4/v0.10.3/v0.10.2/v0.10.1 等全部既有行为）
+// Termux 文件桥 v0.12.1（⚙ 设置页 UI 精简与视觉优化：去冗余说明/内部键名、自绘 switch 与卡片单选、AI 整卡入口；保留 v0.12.0 移除内置代理与旧版残留清理、v0.10.4 独立设置页及全部既有行为）
 // 兼容 v0.9.3 全部图形化：所有输入/确认走面板内自绘弹层，Esc=取消/Enter=确定；Git 面板含 SSH/GitHub/远程仓库管理。
 // twoWay=true（默认）双向同步：工作区与镜像互相传播增/改/删，冲突按策略（默认修改时间较新者胜出）并备份败方；
 // twoWay=false 退回旧单向（工作区 -> 手机共享存储，只出不进）。点状态栏主图标 = 手动同步一次；保存自动同步可开关。
@@ -12,7 +12,7 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 
 // 当前扩展版本：优先读同目录 package.json，读不到时用常量兜底（各面板页头/标签页显示，一眼确认装的是新版）
-const EXT_VERSION = (() => { try { const p = require('./package.json'); return (p && p.version) || '0.12.0'; } catch (e) { return '0.12.0'; } })();
+const EXT_VERSION = (() => { try { const p = require('./package.json'); return (p && p.version) || '0.12.1'; } catch (e) { return '0.12.1'; } })();
 const DEFAULT_MIRROR_ROOT = '~/storage/shared/CodeMirror';
 const TOL = 2500; // mtime 比较容差(ms)，吸收 FUSE 时间戳精度误差；容差内的疑似改动靠内容比对兜底
 let out, statusBar, context, debounceTimer, syncing = false, pendingSync = false;
@@ -3018,7 +3018,7 @@ function renderTabs(s){
 function render(s){
   curApp = s.app || 'claude';
   renderTabs(s);
-  $('note').textContent = '当前应用：' + s.appLabel + '（配置文件 ' + s.file + (s.file2 ? ' + ' + s.file2 : '') + '）。切换只改该应用的关键字段（cc-switch 直连机制），其余配置原样保留；' + (s.activation || '') + '；密钥仅存本机；点模型芯片即切换。';
+  $('note').textContent = '当前应用：' + s.appLabel + ' · 配置：' + s.file + (s.file2 ? ' + ' + s.file2 : '') + (s.activation ? ' · ' + s.activation : '') + ' · 密钥仅存本机';
   const box = $('cards'); box.textContent = '';
   const TL = { off: '关', low: '低', medium: '中', high: '高' };
   (s.providers || []).forEach(p => {
@@ -3695,8 +3695,8 @@ const SETTING_BOOL_LABELS = {
   autoOpenWorkspace: '启动时自动打开干净工作区',
   appendProjectName: '项目名子文件夹'
 };
-const SETTING_CONFLICT_LABELS = { newer: '修改时间较新者胜出（newer，默认）', workspace: '工作区胜出（workspace）', mirror: '镜像胜出（mirror）' };
-const SETTING_MODE_LABELS = { auto: '自动判断（auto）', mirror: '镜像模式（mirror）', direct: '直连模式（direct）' };
+const SETTING_CONFLICT_LABELS = { newer: '修改时间较新者胜出', workspace: '工作区胜出', mirror: '镜像胜出' };
+const SETTING_MODE_LABELS = { auto: '自动判断', mirror: '镜像到手机', direct: '直连（共享存储）' };
 
 async function settingsState() {
   const c = cfg();
@@ -3779,114 +3779,119 @@ function settingsPanelHtml(cspSource) {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src ${cspSource} 'nonce-${nonce}';">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
- body{font-family:var(--vscode-font-family);color:var(--vscode-editor-foreground);background:var(--vscode-editor-background);margin:0;padding:10px 12px 24px;font-size:13px;line-height:1.5}
- #top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;position:sticky;top:0;background:var(--vscode-editor-background);padding:8px 0;z-index:3;border-bottom:1px solid var(--vscode-panel-border);margin-bottom:8px}
- .title{font-size:16px;font-weight:700;margin-right:auto}
- button{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border:none;border-radius:4px;padding:5px 10px;cursor:pointer;font-size:12px}
- button:hover{background:var(--vscode-button-hoverBackground)}
- button:disabled{opacity:.55;cursor:not-allowed}
- button.link{background:none;color:var(--vscode-textLink-foreground);padding:2px 6px}
- #note{opacity:.78;font-size:12px;line-height:1.6;margin:8px 0 12px}
- .setSection{border:1px solid var(--vscode-panel-border);border-radius:8px;padding:10px;margin:0 0 12px;background:var(--vscode-editorWidget-background,rgba(127,127,127,.08))}
- .setSection h3{margin:2px 0 8px;font-size:14px}
- .setItem{display:flex;align-items:flex-start;gap:10px;padding:10px;margin:8px 0;border:1px solid var(--vscode-panel-border);border-radius:8px;cursor:pointer;min-height:48px;box-sizing:border-box;background:var(--vscode-editor-background)}
+ body{font-family:var(--vscode-font-family);color:var(--vscode-editor-foreground);background:var(--vscode-editor-background);margin:0;padding:10px 12px 28px;font-size:13px;line-height:1.5}
+ *{box-sizing:border-box}
+ #top{display:flex;align-items:center;gap:8px;flex-wrap:wrap;position:sticky;top:0;background:var(--vscode-editor-background);padding:8px 0 10px;z-index:3;border-bottom:1px solid var(--vscode-panel-border);margin-bottom:12px}
+ .title{font-size:16px;font-weight:700;margin-right:auto;min-width:0;flex:1 1 140px;overflow-wrap:anywhere;line-height:1.35}
+ button{font-family:inherit;font-size:13px;min-height:40px;max-width:100%;padding:0 14px;border-radius:8px;border:1px solid var(--vscode-panel-border);background:var(--vscode-button-secondaryBackground,var(--vscode-button-background));color:var(--vscode-button-secondaryForeground,var(--vscode-button-foreground));cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background .12s,border-color .12s,opacity .12s}
+ button:hover{background:var(--vscode-button-secondaryHoverBackground,var(--vscode-button-hoverBackground))}
+ button:focus-visible{outline:2px solid var(--vscode-focusBorder,#0e639c);outline-offset:2px}
+ button:disabled{opacity:.5;cursor:not-allowed}
+ button.primary{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border-color:transparent;font-weight:600}
+ button.primary:hover{background:var(--vscode-button-hoverBackground)}
+ #bSetRefresh{min-height:40px;padding:0 12px;font-size:13px}
+ .setSection{border:1px solid var(--vscode-panel-border);border-radius:10px;padding:12px;margin:0 0 12px;background:var(--vscode-editorWidget-background,rgba(127,127,127,.06))}
+ .setSection h3{margin:0 0 10px;font-size:14px;font-weight:700;letter-spacing:.01em}
+ .setItem{display:flex;align-items:center;gap:12px;padding:10px 12px;margin:8px 0;border:1px solid var(--vscode-panel-border);border-radius:10px;cursor:pointer;min-height:52px;background:var(--vscode-editor-background);transition:border-color .12s,background .12s}
+ .setItem:hover{border-color:var(--vscode-focusBorder,var(--vscode-panel-border))}
  .setItem:active{background:var(--vscode-list-activeSelectionBackground)}
- .setItem input[type=checkbox]{width:24px;height:24px;margin:2px 0 0;flex:0 0 auto;accent-color:var(--vscode-button-background,#0e639c)}
- .setItemTxt{display:flex;flex-direction:column;gap:3px;min-width:0}
- .setItemTxt b{font-size:14px}
- .setItemTxt small{font-size:12px;opacity:.8;line-height:1.55}
- .setItemTxt small b{font-size:12px;display:inline}
- .setSub{margin:6px 0 4px;font-size:13px;font-weight:600}
- .setRadios{display:flex;flex-direction:column;gap:6px}
- .setRadio{display:flex;align-items:flex-start;gap:9px;padding:9px 10px;border:1px solid var(--vscode-panel-border);border-radius:8px;cursor:pointer;min-height:42px;box-sizing:border-box;background:var(--vscode-editor-background)}
- .setRadio input[type=radio]{width:20px;height:20px;margin:2px 0 0;flex:0 0 auto;accent-color:var(--vscode-button-background,#0e639c)}
- .setRadio span{display:flex;flex-direction:column;gap:2px}
- .setRadio small{opacity:.8;font-size:12px;line-height:1.5}
- .setPath{display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px dashed var(--vscode-panel-border);flex-wrap:wrap}
- .setPath:last-of-type{border-bottom:none}
- .setPathTxt{flex:1 1 200px;min-width:0;font-size:12px;word-break:break-all;line-height:1.55}
- .setBtns{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}
- .setBtn{padding:9px 14px;font-size:13px;font-weight:600;min-height:38px}
+ .setItem input[type=checkbox]{-webkit-appearance:none;appearance:none;width:44px;height:26px;margin:0;flex:0 0 44px;border-radius:999px;border:1px solid var(--vscode-panel-border);background:var(--vscode-input-background,rgba(127,127,127,.25));position:relative;cursor:pointer;outline:none;transition:background .15s,border-color .15s}
+ .setItem input[type=checkbox]::after{content:'';position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;background:var(--vscode-foreground);opacity:.7;transition:transform .15s,opacity .15s,background .15s}
+ .setItem input[type=checkbox]:checked{background:var(--vscode-button-background);border-color:var(--vscode-button-background)}
+ .setItem input[type=checkbox]:checked::after{transform:translateX(18px);background:var(--vscode-button-foreground);opacity:1}
+ .setItem input[type=checkbox]:focus-visible{box-shadow:0 0 0 2px var(--vscode-focusBorder,#0e639c)}
+ .setItemTxt{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+ .setItemTxt b{font-size:14px;font-weight:600;line-height:1.35}
+ .setItemTxt small{font-size:12px;opacity:.66;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .setSub{margin:12px 0 6px;font-size:12px;font-weight:600;opacity:.72}
+ .setRadios{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr));gap:8px}
+ .setRadio{min-width:0;display:flex;align-items:flex-start;gap:8px;padding:10px 11px;border:1px solid var(--vscode-panel-border);border-radius:10px;cursor:pointer;min-height:52px;background:var(--vscode-editor-background);transition:border-color .12s,background .12s}
+ .setRadio:hover{border-color:var(--vscode-focusBorder,var(--vscode-panel-border))}
+ .setRadio.on{border-color:var(--vscode-button-background);background:var(--vscode-list-activeSelectionBackground,rgba(14,99,156,.12));box-shadow:inset 0 0 0 1px var(--vscode-button-background)}
+ .setRadio input[type=radio]{-webkit-appearance:none;appearance:none;width:18px;height:18px;margin:2px 0 0;flex:0 0 18px;border-radius:50%;border:1px solid var(--vscode-panel-border);background:transparent;position:relative;cursor:pointer;outline:none}
+ .setRadio input[type=radio]:focus-visible{box-shadow:0 0 0 2px var(--vscode-focusBorder,#0e639c)}
+ .setRadio.on input[type=radio]{border-color:var(--vscode-button-background);background:var(--vscode-button-background)}
+ .setRadio.on input[type=radio]::after{content:'';position:absolute;left:5px;top:5px;width:6px;height:6px;border-radius:50%;background:var(--vscode-button-foreground)}
+ .setRadio>span{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+ .setRadio b{font-size:13px;font-weight:600;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .setRadio small{opacity:.66;font-size:12px;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .setPath{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px dashed var(--vscode-panel-border);flex-wrap:wrap}
+ .setPath.last{border-bottom:none;padding-bottom:2px}
+ .setPathInfo{flex:1 1 180px;min-width:0}
+ .setPathLabel{display:block;font-size:12px;opacity:.62;margin-bottom:2px}
+ .setPathTxt{font-size:12px;opacity:.9;word-break:break-all;line-height:1.45}
+ .setPath .setBtn{flex:0 0 auto;min-height:40px;padding:0 14px;font-weight:500}
+ .setBtns{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 0}
+ .setBtns .setBtn{flex:1 1 96px;min-width:0;padding:0 10px}
+ .setBtn{min-height:42px;padding:0 16px;font-size:13px;font-weight:600}
  .setBtn.primary{min-width:120px}
- #setSyncInfo{font-size:12px;opacity:.8;margin:6px 0}
- #setFoot{font-size:12px;opacity:.65;margin-top:12px;line-height:1.6}
+ #setSyncInfo{font-size:12px;opacity:.68;margin:8px 0 0}
+ #vModeEff{font-size:12px;opacity:.68;margin:8px 0 0;line-height:1.45}
  .setInfo{font-size:12px;opacity:.9;margin:6px 0;line-height:1.55;word-break:break-all}
  .setInfo.ok{color:var(--vscode-testing-iconPassed,#3fb950);opacity:1}
  .setInfo.bad{color:var(--vscode-errorForeground,#f48771);opacity:1}
  .setInfo.busy{opacity:.8}
- .aiEntries{display:flex;flex-direction:column;gap:8px;margin:8px 0 4px}
- .aiEntry{display:flex;align-items:center;gap:10px;padding:9px 10px;border:1px solid var(--vscode-panel-border);border-radius:8px;background:var(--vscode-editor-background);flex-wrap:wrap}
- .aiEntryInfo{flex:1 1 180px;min-width:0}
- .aiEntryInfo b{font-size:13px;display:block;margin-bottom:2px}
- .aiSummary{font-size:12px;opacity:.82;line-height:1.5;word-break:break-all}
- .aiEntry .setBtn{min-width:98px;flex:0 0 auto}
+ .aiEntries{display:flex;flex-direction:column;gap:8px}
+ .aiCard{display:flex;align-items:center;gap:10px;width:100%;min-height:58px;padding:10px 12px;border:1px solid var(--vscode-panel-border);border-radius:10px;background:var(--vscode-editor-background);color:var(--vscode-editor-foreground);text-align:left;font:inherit;cursor:pointer;white-space:normal;transition:border-color .12s,background .12s}
+ .aiCard:hover{background:var(--vscode-list-hoverBackground,var(--vscode-editor-background));border-color:var(--vscode-focusBorder,var(--vscode-panel-border))}
+ .aiCard:active{background:var(--vscode-list-activeSelectionBackground)}
+ .aiEntryInfo{display:flex;flex-direction:column;gap:3px;flex:1;min-width:0}
+ .aiEntryInfo b{font-size:14px;font-weight:600;line-height:1.3}
+ .aiSummary{font-size:12px;opacity:.68;line-height:1.4;word-break:break-all}
+ .aiGo{flex:0 0 auto;font-size:12px;font-weight:600;color:var(--vscode-textLink-foreground);white-space:nowrap}
+ @media (max-width:420px){body{padding:8px 8px 24px}.setSection{padding:10px}.setItem{padding:9px 10px;gap:10px}.setRadios{grid-template-columns:1fr}.setBtns .setBtn{flex:1 1 calc(50% - 4px)}.setPath{gap:8px}}
  #toast{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:var(--vscode-notifications-background);color:var(--vscode-notifications-foreground);border:1px solid var(--vscode-notifications-border);padding:8px 14px;border-radius:6px;display:none;max-width:86%;z-index:120}
 ${OV_CSS}
 </style></head><body>
-<div id="top"><span class="title">⚙ 文件桥·设置 · v${EXT_VERSION}</span><button id="bSetRefresh">刷新</button></div>
-<div id="note">每一处改动都会先弹出确认框，点「确定」才会保存生效，点「取消」保持原值不变。开关项都写明了开启 / 关闭后的效果。</div>
+<div id="top"><span class="title">⚙ 文件桥·设置 · v${EXT_VERSION}</span><button id="bSetRefresh" type="button">刷新</button></div>
 
-<div class="setSection">
- <h3>A. 同步</h3>
- <label class="setItem" for="tTwoWay"><input type="checkbox" id="tTwoWay"><span class="setItemTxt"><b>双向同步（twoWay）</b>
-  <small><b>开</b>：工作区 ↔ 手机镜像 双向同步（改 / 增 / 删都互相传播）</small>
-  <small><b>关</b>：退回旧单向 工作区 → 手机镜像（手机侧改动不回传）</small></span></label>
- <label class="setItem" for="tAutoSync"><input type="checkbox" id="tAutoSync"><span class="setItemTxt"><b>变更自动同步（autoSync，默认关）</b>
-  <small><b>开</b>：保存 / 手机侧变动后自动同步（镜像轮询 2.5s，保存防抖约 0.9s）</small>
-  <small><b>关</b>：仅手动点击状态栏云图标 / 同步进度面板「立即同步」才同步</small></span></label>
- <label class="setItem" for="tSyncOnStartup"><input type="checkbox" id="tSyncOnStartup"><span class="setItemTxt"><b>进入 VS Code 时自动校验并同步（syncOnStartup）</b>
-  <small><b>开</b>：每次进入自动全量校验 + 双向同步一次，并显示进度条 / 打开进度面板</small>
-  <small><b>关</b>：进入时不自动同步，需手动点同步</small></span></label>
- <div class="setSub">冲突策略（conflictPolicy）</div>
+<div class="setSection" id="secSync">
+ <h3>同步</h3>
+ <label class="setItem" for="tTwoWay"><input type="checkbox" id="tTwoWay"><span class="setItemTxt"><b>双向同步</b><small>工作区 ↔ 手机镜像</small></span></label>
+ <label class="setItem" for="tAutoSync"><input type="checkbox" id="tAutoSync"><span class="setItemTxt"><b>变更自动同步</b><small>关 = 仅手动同步</small></span></label>
+ <label class="setItem" for="tSyncOnStartup"><input type="checkbox" id="tSyncOnStartup"><span class="setItemTxt"><b>自动校验并同步</b><small>进 VS Code 自动同步一次</small></span></label>
+ <div class="setSub">冲突策略</div>
  <div class="setRadios">
-  <label class="setRadio"><input type="radio" name="conflictPolicy" value="newer"><span><b>修改时间较新者胜出（newer，默认）</b><small>两侧都改且内容不同时，mtime 较新的一方胜出；败方备份到 conflicts/</small></span></label>
-  <label class="setRadio"><input type="radio" name="conflictPolicy" value="workspace"><span><b>工作区胜出（workspace）</b><small>两侧都改时以 VS Code 工作区为准；败方备份到 conflicts/</small></span></label>
-  <label class="setRadio"><input type="radio" name="conflictPolicy" value="mirror"><span><b>镜像胜出（mirror）</b><small>两侧都改时以手机镜像为准；败方备份到 conflicts/</small></span></label>
+  <label class="setRadio"><input type="radio" name="conflictPolicy" value="newer"><span><b>修改时间较新者胜出</b><small>默认 · 较新一方胜出，败方备份</small></span></label>
+  <label class="setRadio"><input type="radio" name="conflictPolicy" value="workspace"><span><b>工作区胜出</b><small>以工作区为准，败方备份</small></span></label>
+  <label class="setRadio"><input type="radio" name="conflictPolicy" value="mirror"><span><b>镜像胜出</b><small>以手机镜像为准，败方备份</small></span></label>
  </div>
- <div class="setBtns"><button id="bSetSyncNow" class="setBtn primary">立即同步</button><button id="bSetSyncPanel" class="setBtn">查看同步记录/进度</button></div>
+ <div class="setBtns"><button id="bSetSyncNow" class="setBtn primary" type="button">立即同步</button><button id="bSetSyncPanel" class="setBtn" type="button">同步记录</button></div>
  <div id="setSyncInfo"></div>
 </div>
 
-<div class="setSection">
- <h3>B. 工作区与目录</h3>
- <div class="setPath"><div id="vWsRoot" class="setPathTxt"></div><button id="bModWs" class="setBtn">修改</button></div>
- <label class="setItem" for="tAutoOpenWorkspace"><input type="checkbox" id="tAutoOpenWorkspace"><span class="setItemTxt"><b>启动时自动打开干净工作区（autoOpenWorkspace）</b>
-  <small><b>开</b>：没有打开文件夹 / 打开的是家目录时，自动打开工作区目录</small>
-  <small><b>关</b>：不自动打开，需手动选择项目</small></span></label>
- <div class="setPath"><div id="vMirrorRoot" class="setPathTxt"></div><button id="bModMirror" class="setBtn">修改</button></div>
- <label class="setItem" for="tAppendProjectName"><input type="checkbox" id="tAppendProjectName"><span class="setItemTxt"><b>项目名子文件夹（appendProjectName）</b>
-  <small><b>开</b>：镜像落到 mirrorRoot/&lt;项目名&gt;/（每个项目独立）</small>
-  <small><b>关</b>：直接落 mirrorRoot 本身（多项目会互相覆盖，慎用）</small></span></label>
- <div class="setPath"><div id="vDirectRoot" class="setPathTxt"></div><button id="bModDirect" class="setBtn">修改</button></div>
- <div class="setSub">存储模式（mode）</div>
+<div class="setSection" id="secWork">
+ <h3>工作区与目录</h3>
+ <div class="setPath"><div class="setPathInfo"><span class="setPathLabel">工作区目录</span><div id="vWsRoot" class="setPathTxt"></div></div><button id="bModWs" class="setBtn" type="button">修改</button></div>
+ <label class="setItem" for="tAutoOpenWorkspace"><input type="checkbox" id="tAutoOpenWorkspace"><span class="setItemTxt"><b>自动打开工作区</b><small>无文件夹时自动打开工作区</small></span></label>
+ <div class="setPath"><div class="setPathInfo"><span class="setPathLabel">镜像目录</span><div id="vMirrorRoot" class="setPathTxt"></div></div><button id="bModMirror" class="setBtn" type="button">修改</button></div>
+ <label class="setItem" for="tAppendProjectName"><input type="checkbox" id="tAppendProjectName"><span class="setItemTxt"><b>项目名子文件夹</b><small>镜像落到 &lt;项目名&gt;/ 子目录</small></span></label>
+ <div class="setPath last"><div class="setPathInfo"><span class="setPathLabel">直连目录</span><div id="vDirectRoot" class="setPathTxt"></div></div><button id="bModDirect" class="setBtn" type="button">修改</button></div>
+ <div class="setSub">存储模式</div>
  <div class="setRadios">
-  <label class="setRadio"><input type="radio" name="mode" value="auto"><span><b>auto 自动判断</b><small>工作区在共享存储 = 直连，否则镜像</small></span></label>
-  <label class="setRadio"><input type="radio" name="mode" value="mirror"><span><b>mirror 镜像</b><small>工作区留家目录，镜像到手机共享存储（推荐）</small></span></label>
-  <label class="setRadio"><input type="radio" name="mode" value="direct"><span><b>direct 直连</b><small>工作区本身在共享存储，文件管理器与 git 同目录</small></span></label>
+  <label class="setRadio"><input type="radio" name="mode" value="auto"><span><b>自动判断</b><small>共享存储直连，否则镜像</small></span></label>
+  <label class="setRadio"><input type="radio" name="mode" value="mirror"><span><b>镜像到手机</b><small>工作区留家目录，推荐</small></span></label>
+  <label class="setRadio"><input type="radio" name="mode" value="direct"><span><b>直连（共享存储）</b><small>工作区就在共享存储</small></span></label>
  </div>
  <div id="vModeEff"></div>
- <div class="setBtns"><button id="bOpenFolderMgr" class="setBtn">打开工作区管理</button><button id="bOpenManager" class="setBtn">打开手机文件管理面板</button><button id="bOpenGit" class="setBtn">打开 Git 仓库面板</button></div>
+ <div class="setBtns"><button id="bOpenFolderMgr" class="setBtn" type="button">工作区管理</button><button id="bOpenManager" class="setBtn" type="button">手机文件</button><button id="bOpenGit" class="setBtn" type="button">Git 面板</button></div>
 </div>
 
 <div class="setSection" id="secOther">
- <h3>C. 其他</h3>
- <div class="setBtns"><button id="bOpenSettingsUi" class="setBtn">在 VS Code 设置页查看全部文件桥设置</button></div>
- <div id="setFoot">pollMs（镜像轮询间隔，默认 2500ms）与 exclude（排除目录，默认 .git / node_modules）等高级设置可在上面的 VS Code 设置页查看或编辑。</div>
+ <h3>其他</h3>
+ <div class="setBtns"><button id="bOpenSettingsUi" class="setBtn" type="button">打开 VS Code 设置页</button></div>
 </div>
 
 <div class="setSection" id="secAi">
  <h3>AI 模型切换</h3>
- <div class="setItemTxt" style="margin:4px 0 8px"><small>每个入口显示当前供应商 / 当前模型（从 Claude Code / Codex / Gemini CLI 现有配置读取，未配置时显示「未配置」）。点击直接跳转到「AI 模型切换」页面（Webview 面板）并落到对应应用标签，不再弹命令选择菜单。AI 面板页头有「← 设置」按钮可跳回本页。</small></div>
  <div class="aiEntries">
-  <div class="aiEntry"><div class="aiEntryInfo"><b>Claude Code</b><div id="vAiClaude" class="aiSummary">当前供应商 / 当前模型：未配置</div></div><button id="bAiClaude" class="setBtn">Claude Code</button></div>
-  <div class="aiEntry"><div class="aiEntryInfo"><b>Codex</b><div id="vAiCodex" class="aiSummary">当前供应商 / 当前模型：未配置</div></div><button id="bAiCodex" class="setBtn">Codex</button></div>
-  <div class="aiEntry"><div class="aiEntryInfo"><b>Gemini CLI</b><div id="vAiGemini" class="aiSummary">当前供应商 / 当前模型：未配置</div></div><button id="bAiGemini" class="setBtn">Gemini CLI</button></div>
-  <div class="aiEntry"><div class="aiEntryInfo"><b>一键切换</b><div id="vAiQuick" class="aiSummary">当前标签：未配置</div></div><button id="bAiQuick" class="setBtn primary">一键切换</button></div>
+  <button type="button" id="bAiClaude" class="aiCard"><span class="aiEntryInfo"><b>Claude Code</b><span id="vAiClaude" class="aiSummary">未配置</span></span><span class="aiGo">打开 ›</span></button>
+  <button type="button" id="bAiCodex" class="aiCard"><span class="aiEntryInfo"><b>Codex</b><span id="vAiCodex" class="aiSummary">未配置</span></span><span class="aiGo">打开 ›</span></button>
+  <button type="button" id="bAiGemini" class="aiCard"><span class="aiEntryInfo"><b>Gemini CLI</b><span id="vAiGemini" class="aiSummary">未配置</span></span><span class="aiGo">打开 ›</span></button>
+  <button type="button" id="bAiQuick" class="aiCard"><span class="aiEntryInfo"><b>一键切换</b><span id="vAiQuick" class="aiSummary">当前标签：未配置</span></span><span class="aiGo">打开 ›</span></button>
  </div>
- <div id="setFoot">Claude Code / Codex / Gemini CLI 直接打开 AI 面板对应标签；「一键切换」直接打开 AI 面板（当前标签）查看供应商和模型列表，不再弹出 QuickPick 选单；AI 面板里点「← 设置」可回到本设置页。</div>
 </div>
 
-<div id="setVer" style="font-size:12px;opacity:.7">文件桥 · v${EXT_VERSION}</div>
 <div id="toast"></div>${OV_HTML}
 <script nonce="${nonce}">
 const api = acquireVsCodeApi();
@@ -3926,6 +3931,9 @@ $('ovForm').addEventListener('submit', e => { e.preventDefault(); ovSubmit(); })
 $('ovCancel').onclick = ovClose;
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('ov').classList.contains('show')) { e.preventDefault(); ovClose(); } });
 
+function paintChoices(){
+  document.querySelectorAll('.setRadio').forEach(l => { const r = l.querySelector('input[type=radio]'); if (r) l.classList.toggle('on', !!r.checked); });
+}
 function render(s){
   st = s;
   const setChk = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
@@ -3933,20 +3941,20 @@ function render(s){
   setChk('tAutoOpenWorkspace', s.autoOpenWorkspace); setChk('tAppendProjectName', s.appendProjectName);
   document.querySelectorAll('input[name="conflictPolicy"]').forEach(r => { r.checked = (r.value === s.conflictPolicy); });
   document.querySelectorAll('input[name="mode"]').forEach(r => { r.checked = (r.value === s.mode); });
-  $('vWsRoot').textContent = '当前工作区目录：' + s.wsRootShort + (s.currentWorkspace ? '（当前已打开：' + s.currentWorkspace + '）' : '（当前没有打开文件夹）');
-  $('vMirrorRoot').textContent = '当前镜像目录：' + s.mirrorShort + '（mirrorRoot=' + s.mirrorBaseShort + '，' + (s.appendProjectName ? '项目名子文件夹：开' : '项目名子文件夹：关') + '）';
-  $('vDirectRoot').textContent = '当前直连落点：' + s.directShort;
-  $('vModeEff').textContent = '当前生效模式：' + s.modeEffective + (s.modeOverride ? '（工作区覆盖=' + s.modeOverride + '）' : '');
+  paintChoices();
+  $('vWsRoot').textContent = s.wsRootShort + (s.currentWorkspace ? ' · 当前打开 ' + s.currentWorkspace : ' · 当前未打开项目');
+  $('vMirrorRoot').textContent = s.mirrorShort + ' · 基目录 ' + s.mirrorBaseShort;
+  $('vDirectRoot').textContent = s.directShort;
+  $('vModeEff').textContent = '生效模式：' + s.modeEffective + (s.modeOverride ? '（工作区覆盖：' + s.modeOverride + '）' : '');
   $('setSyncInfo').textContent = s.syncing ? ('同步中：' + (s.syncMessage || '正在同步…')) : ('上次同步：' + (s.lastSync || '从未'));
   const b = $('bSetSyncNow'); if (b) { b.disabled = !!s.syncing; b.textContent = s.syncing ? '同步中…' : '立即同步'; }
   const ai = s.ai || {};
-  const aiTxt = a => (a && a.configured) ? ('当前供应商：' + a.provider + ' · 当前模型：' + a.model) : '当前供应商 / 当前模型：未配置';
+  const aiTxt = a => (a && a.configured) ? ('当前：' + a.provider + ' · ' + a.model) : '未配置';
   $('vAiClaude').textContent = aiTxt(ai.claude);
   $('vAiCodex').textContent = aiTxt(ai.codex);
   $('vAiGemini').textContent = aiTxt(ai.gemini);
   const q = ai.quick || {};
-  $('vAiQuick').textContent = '当前标签 ' + (q.label || ai.currentLabel || '') + '：' + (q.configured ? ('当前供应商：' + q.provider + ' · 当前模型：' + q.model) : '未配置');
-  $('setVer').textContent = '文件桥 · v' + s.version;
+  $('vAiQuick').textContent = '当前标签 ' + (q.label || ai.currentLabel || '') + '：' + (q.configured ? (q.provider + ' · ' + q.model) : '未配置');
 }
 function bindToggle(id, key, label, onTxt, offTxt){
   const input = $(id);
@@ -3971,14 +3979,15 @@ function bindRadio(name, key, label, labelFn, descFn){
       const prev = st ? st[key] : ''; const next = r.value;
       if (next === prev) return;
       document.querySelectorAll('input[name="' + name + '"]').forEach(x => { x.checked = (x.value === prev); }); // 取消回弹
+      paintChoices();
       const title = '切换 ' + label + '为「' + labelFn(next) + '」？';
       const hint = '当前：' + labelFn(prev) + '\\n改为：' + labelFn(next) + '\\n开启 / 选择后会怎样：' + descFn(next) + '\\n取消则保持「' + labelFn(prev) + '」不变。';
       ovOpenF(title, hint, [], () => { api.postMessage({ type: 'setConfig', key: key, value: next }); });
     });
   });
 }
-bindRadio('conflictPolicy', 'conflictPolicy', '冲突策略', v => (v === 'workspace' ? '工作区胜出（workspace）' : v === 'mirror' ? '镜像胜出（mirror）' : '修改时间较新者胜出（newer，默认）'), v => (v === 'workspace' ? '两侧都改且内容不同时以工作区（VS Code）为准，败方备份到 conflicts/' : v === 'mirror' ? '两侧都改且内容不同时以手机镜像为准，败方备份到 conflicts/' : '两侧都改且内容不同时以修改时间较新的一方为准，败方备份到 conflicts/'));
-bindRadio('mode', 'mode', '存储模式', v => (v === 'mirror' ? '镜像模式（mirror）' : v === 'direct' ? '直连模式（direct）' : '自动判断（auto）'), v => (v === 'mirror' ? '工作区留家目录，镜像到手机共享存储；git 健康，推荐' : v === 'direct' ? '工作区本身位于共享存储，文件管理器与 git 同目录（无执行位/符号链接）' : '工作区位于共享存储时直连，否则镜像'));
+bindRadio('conflictPolicy', 'conflictPolicy', '冲突策略', v => (v === 'workspace' ? '工作区胜出' : v === 'mirror' ? '镜像胜出' : '修改时间较新者胜出'), v => (v === 'workspace' ? '两侧都改且内容不同时以工作区（VS Code）为准，败方备份到 conflicts/' : v === 'mirror' ? '两侧都改且内容不同时以手机镜像为准，败方备份到 conflicts/' : '两侧都改且内容不同时以修改时间较新的一方为准，败方备份到 conflicts/'));
+bindRadio('mode', 'mode', '存储模式', v => (v === 'mirror' ? '镜像到手机' : v === 'direct' ? '直连（共享存储）' : '自动判断'), v => (v === 'mirror' ? '工作区留家目录，镜像到手机共享存储；git 健康，推荐' : v === 'direct' ? '工作区本身位于共享存储，文件管理器与 git 同目录（无执行位/符号链接）' : '工作区位于共享存储时直连，否则镜像'));
 function openPathModal(kind, title, hint, val){
   ovOpenF(title, hint + ' 输入后点确定或按回车。', [{ key: 'value', value: val }], vals => api.postMessage({ type: 'setPath', kind: kind, value: vals.value }));
 }
